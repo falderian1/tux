@@ -1,0 +1,28 @@
+---
+source: tests/tui.rs
+expression: self.screen()
+---
+" tux │ demo   ● 1 running  ○ 1 idle  ✕ 1 missing                         ? help "
+"┌───────────────────────────┐╔═════════════════════════════════════════════════╗"
+"│ services     focus output │║                                                 ║"
+"│───────────────────────────│║ 02/03  ○ idle [zsh]                         tmp ║"
+"│ 01 ● alpha         [node] │║ beta                                            ║"
+"│▌02 ○ beta           [zsh] │║  cmd  npm run dev                               ║"
+"│ 03 ✕ gamma         [gone] │║                                                 ║"
+"│            ╔ kill session ═════════════════════════════════════╗ following ┐ ║"
+"│            ║ Kill session and all services?                    ║           │ ║"
+"│            ║ This closes session demo and all 3 tmux windows.  ║           │ ║"
+"│            ║ Their processes will not keep running.            ║           │ ║"
+"│            ║                                                   ║           │ ║"
+"│            ║                                                   ║           │ ║"
+"│            ║                                                   ║           │ ║"
+"│            ║  Kill everything  y     Keep services  esc        ║           │ ║"
+"│            ╚═══════════════════════════════════════════════════╝           │ ║"
+"│                           │║ │                                             │ ║"
+"│                           │║ │                                             │ ║"
+"│                           │║ │                                             │ ║"
+"│                           │║ └─────────────────────────────────────────────┘ ║"
+"│                           │║ enter type · r restart · x stop · s start       ║"
+"│ tux.yaml · 3 services     │║                                                 ║"
+"└───────────────────────────┘╚═════════════════════════════════════════════════╝"
+" j/k scroll  PgUp/PgDn page  enter type  ? help  q quit            session demo "

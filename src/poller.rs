@@ -1,0 +1,278 @@
+use crate::state::{plain_text_to_text, strip_ansi, trim_trailing_blanks};
+use crate::tmux::{PaneObs, Tmux};
+use ratatui::text::Text;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+pub enum PollMsg {
+    Panes(Vec<PaneObs>),
+    SessionLost,
+    Capture {
+        pane_id: String,
+        text: Text<'static>,
+        lines: usize,
+        history_delta: usize,
+    },
+    CaptureError(String),
+    Warning(String),
+    Error(String),
+}
+
+pub enum PollCmd {
+    Select { window_id: String, pane_id: String },
+    Resize { cols: u16, rows: u16 },
+    Pause(Sender<()>),
+    Resume,
+    Shutdown,
+    CaptureNow,
+}
+
+const PANES_INTERVAL: Duration = Duration::from_millis(500);
+const CAPTURE_INTERVAL: Duration = Duration::from_millis(200);
+
+pub fn spawn(
+    tmux: Tmux,
+    session: String,
+    preview_lines: usize,
+    rx_cmd: Receiver<PollCmd>,
+    tx_msg: Sender<PollMsg>,
+) -> JoinHandle<()> {
+    thread::spawn(move || {
+        let mut paused = false;
+        let mut selected: Option<(String, String)> = None;
+        let mut size: (u16, u16) = (0, 0);
+
+        let mut next_panes = Instant::now();
+        let mut next_capture = Instant::now();
+        let mut force_capture = true;
+        let mut last_pane: Option<String> = None;
+        let mut last_bytes: Vec<u8> = Vec::new();
+        let mut last_history: usize = 0;
+        let mut last_capture_error: Option<String> = None;
+        let mut session_lost_sent = false;
+
+        loop {
+            let now = Instant::now();
+            let timeout = if paused {
+                Duration::from_millis(100)
+            } else {
+                let np = next_panes.saturating_duration_since(now);
+                let nc = next_capture.saturating_duration_since(now);
+                np.min(nc)
+            };
+
+            let first = match rx_cmd.recv_timeout(timeout) {
+                Ok(c) => Some(c),
+                Err(RecvTimeoutError::Timeout) => None,
+                Err(RecvTimeoutError::Disconnected) => break,
+            };
+            let mut cmds = Vec::new();
+            if let Some(c) = first {
+                cmds.push(c);
+            }
+            while let Ok(c) = rx_cmd.try_recv() {
+                cmds.push(c);
+            }
+            let mut shutdown = false;
+            for cmd in cmds {
+                match cmd {
+                    PollCmd::Select { window_id, pane_id } => {
+                        selected = Some((window_id, pane_id));
+                        force_capture = true;
+                        next_capture = Instant::now();
+                        last_capture_error = None;
+                        session_lost_sent = false;
+                        if size.0 > 0 && size.1 > 0 {
+                            if let Some((w, _)) = &selected {
+                                if let Err(e) = tmux.resize_window(w, size.0, size.1) {
+                                    let _ = tx_msg.send(PollMsg::Warning(e.to_string()));
+                                }
+                            }
+                        }
+                    }
+                    PollCmd::Resize { cols, rows } => {
+                        size = (cols, rows);
+                        force_capture = true;
+                        next_capture = Instant::now();
+                        if cols > 0 && rows > 0 {
+                            if let Some((w, _)) = &selected {
+                                if let Err(e) = tmux.resize_window(w, cols, rows) {
+                                    let _ = tx_msg.send(PollMsg::Warning(e.to_string()));
+                                }
+                            }
+                        }
+                    }
+                    PollCmd::Pause(ack) => {
+                        paused = true;
+                        let _ = ack.send(());
+                    }
+                    PollCmd::Resume => {
+                        paused = false;
+                        next_panes = Instant::now();
+                        next_capture = Instant::now();
+                        force_capture = true;
+                        last_bytes.clear();
+                        last_pane = None;
+                        last_history = 0;
+                        last_capture_error = None;
+                        session_lost_sent = false;
+                    }
+                    PollCmd::Shutdown => {
+                        shutdown = true;
+                    }
+                    PollCmd::CaptureNow => {
+                        next_capture = Instant::now();
+                        force_capture = true;
+                    }
+                }
+            }
+            if shutdown {
+                break;
+            }
+            if paused {
+                continue;
+            }
+
+            let now = Instant::now();
+            if now >= next_panes {
+                next_panes = now + PANES_INTERVAL;
+                match tmux.poll_panes(&session) {
+                    Ok(panes) => {
+                        session_lost_sent = false;
+                        let _ = tx_msg.send(PollMsg::Panes(panes));
+                    }
+                    Err(e) => {
+                        // Session killed externally: distinguish confirmed
+                        // session loss from a missing single window.
+                        match tmux.has_session(&session) {
+                            Ok(false) => {
+                                if !session_lost_sent {
+                                    session_lost_sent = true;
+                                    let _ = tx_msg.send(PollMsg::SessionLost);
+                                }
+                            }
+                            _ => {
+                                let _ = tx_msg.send(PollMsg::Error(e.to_string()));
+                            }
+                        }
+                    }
+                }
+            }
+
+            let now = Instant::now();
+            if now >= next_capture {
+                next_capture = now + CAPTURE_INTERVAL;
+                if let Some((_, pane_id)) = selected.clone() {
+                    match tmux.capture_pane(&pane_id, preview_lines) {
+                        Ok(captured) => {
+                            last_capture_error = None;
+                            session_lost_sent = false;
+                            let same_pane = last_pane.as_deref() == Some(pane_id.as_str());
+                            let history_delta = if same_pane && !force_capture {
+                                captured.history_size.saturating_sub(last_history)
+                            } else {
+                                0
+                            };
+                            if force_capture
+                                || !same_pane
+                                || captured.bytes != last_bytes
+                                || captured.history_size != last_history
+                            {
+                                force_capture = false;
+                                last_pane = Some(pane_id.clone());
+                                last_bytes = captured.bytes.clone();
+                                last_history = captured.history_size;
+                                let (mut text, _) = parse_capture(&captured.bytes);
+                                trim_trailing_blanks(&mut text);
+                                let lines = text.lines.len();
+                                let _ = tx_msg.send(PollMsg::Capture {
+                                    pane_id,
+                                    text,
+                                    lines,
+                                    history_delta,
+                                });
+                            }
+                        }
+                        Err(e) => match tmux.has_session(&session) {
+                            Ok(false) => {
+                                if !session_lost_sent {
+                                    session_lost_sent = true;
+                                    let _ = tx_msg.send(PollMsg::SessionLost);
+                                }
+                            }
+                            Ok(true) => {
+                                let msg = format!("preview capture failed: {e}");
+                                if last_capture_error.as_deref() != Some(&msg) {
+                                    last_capture_error = Some(msg.clone());
+                                    let _ = tx_msg.send(PollMsg::CaptureError(msg));
+                                }
+                            }
+                            Err(he) => {
+                                let _ = tx_msg.send(PollMsg::Error(he.to_string()));
+                            }
+                        },
+                    }
+                }
+            }
+        }
+    })
+}
+
+fn parse_capture(bytes: &[u8]) -> (Text<'static>, usize) {
+    use ansi_to_tui::IntoText;
+    if std::str::from_utf8(bytes).is_ok() {
+        if let Ok(mut t) = bytes.into_text() {
+            trim_trailing_blanks(&mut t);
+            let n = t.lines.len();
+            return (t, n);
+        }
+    }
+    let s = strip_ansi(bytes);
+    let mut t = plain_text_to_text(&s);
+    trim_trailing_blanks(&mut t);
+    let n = t.lines.len();
+    (t, n)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::style::Color;
+
+    fn joined(text: &Text<'_>) -> String {
+        text.lines
+            .iter()
+            .map(|l| {
+                l.spans
+                    .iter()
+                    .map(|s| s.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn parse_capture_preserves_sgr_color_and_trims_blank_tail() {
+        let (text, lines) = parse_capture(b"\x1b[31mred\x1b[0m\n\x1b[0m\n");
+        assert_eq!(lines, 1);
+        assert_eq!(joined(&text), "red");
+        let red = text
+            .lines
+            .iter()
+            .flat_map(|l| l.spans.iter())
+            .find(|s| s.content.contains("red"))
+            .expect("red span");
+        assert_eq!(red.style.fg, Some(Color::Red));
+    }
+
+    #[test]
+    fn parse_capture_invalid_utf8_uses_plain_fallback() {
+        let (text, lines) = parse_capture(b"plain \xff text\n\n");
+        assert!(lines >= 1);
+        let out = joined(&text);
+        assert!(out.contains("plain"), "{out:?}");
+        assert!(!out.contains('\x1b'));
+    }
+}

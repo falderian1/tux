@@ -1,0 +1,28 @@
+---
+source: tests/tui.rs
+expression: self.screen()
+---
+" tux │ demo   ● 1 running  ○ 1 idle  ✕ 1 missing                         ? help "
+"╔═══════════════════════════╗┌─────────────────────────────────────────────────┐"
+"║ services   focus services ║│                                                 │"
+"║───────────────────────────║│ 02/03  ○ idle [zsh]                         tmp │"
+"║ 01 ● alpha         [node] ║│ beta                                            │"
+"║ 02 ○ beta           [zsh] ║│  cmd  npm run dev                               │"
+"║ 03 ✕ gamma        ╔ hotkeys ═════════ Esc closes  1-8/33 ╗                   │"
+"║                   ║ Search: type to filter…              ║ines · following ┐ │"
+"║                   ║──────────────────────────────────────║                 │ │"
+"║                   ║ Global                               ║                 │ │"
+"║                   ║ 1–9         select a service         ║                 │ │"
+"║                   ║ Tab/S-Tab   switch focus panes       ║                 │ │"
+"║                   ║ h / l       focus sidebar / output   ║                 │ │"
+"║                   ║ ?           show this help           ║                 │ │"
+"║                   ║ q           quit; leave services up  ║                 │ │"
+"║                   ║ X then y    kill session + services  ║                 │ │"
+"║                   ║ Ctrl+C      ignored in tux           ║                 │ │"
+"║                   ╚══════════════════════════════════════╝                 │ │"
+"║                           ║│ │                                             │ │"
+"║                           ║│ └─────────────────────────────────────────────┘ │"
+"║                           ║│ enter attach · r restart · x stop · s start     │"
+"║ tux.yaml · 3 services     ║│                                                 │"
+"╚═══════════════════════════╝└─────────────────────────────────────────────────┘"
+" enter attach  s start  x stop  r restart  ? help  q quit          session demo "

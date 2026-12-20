@@ -1,0 +1,2424 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>tux — Afterhours</title>
+<meta name="description" content="Afterhours: a dark, monospaced redesign concept for tux, the tmux service manager.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Unbounded:wght@400;500;600;700&display=swap" rel="stylesheet">
+<style>
+:root {
+  color-scheme: dark;
+  --bg: #1A111D;
+  --bg-deep: #120B15;
+  --surface: #251728;
+  --surface-2: #2F1C31;
+  --text: #F4E8D7;
+  --text-soft: #DED2C2;
+  --muted: #A995AB;
+  --faint: #817085;
+  --line: rgba(244, 232, 215, .12);
+  --line-strong: rgba(244, 232, 215, .24);
+  --apricot: #FF8A4C;
+  --mint: #8FE3C0;
+  --butter: #F5C96B;
+  --coral: #FF6B7A;
+  --lilac: #C3A6E8;
+  --sky: #8CCFF0;
+  --peach: #F3B08C;
+  --mono: "JetBrains Mono", "Liberation Mono", ui-monospace, monospace;
+  --display: "Unbounded", "Archivo", "Liberation Sans", sans-serif;
+}
+
+* { box-sizing: border-box; }
+html, body { height: 100%; }
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--mono);
+  -webkit-font-smoothing: antialiased;
+  overflow: hidden;
+}
+button { font: inherit; color: inherit; }
+button, [role="option"] { -webkit-tap-highlight-color: transparent; }
+:focus-visible { outline: 2px solid var(--apricot); outline-offset: 2px; }
+[hidden] { display: none !important; }
+
+.app {
+  height: 100dvh;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg);
+  overflow: hidden;
+}
+
+/* ---------- top status line ---------- */
+.topbar {
+  flex: none;
+  height: 40px;
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  padding: 0 18px;
+  background: var(--bg-deep);
+  border-bottom: 1px solid var(--line);
+  position: relative;
+  z-index: 5;
+}
+.brand { display: flex; align-items: center; gap: 8px; flex: none; }
+.wordmark {
+  display: inline-flex;
+  align-items: flex-start;
+  gap: 2px;
+  font-family: var(--display);
+  font-weight: 700;
+  font-size: 17px;
+  line-height: 1;
+  letter-spacing: -.055em;
+  color: var(--text);
+}
+.brand-spark { display: inline-block; width: 6px; height: 6px; margin-top: -1px; background: var(--apricot); }
+.brand-sub { font-size: 10px; color: var(--faint); white-space: nowrap; }
+.session-id {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 18px;
+  padding-left: 14px;
+  border-left: 1px solid var(--line-strong);
+  font-size: 11px;
+  color: var(--faint);
+  white-space: nowrap;
+}
+.session-id strong { color: var(--text); font-weight: 500; }
+.summary {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 15px;
+  font-size: 11px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.sum-item { display: inline-flex; align-items: center; gap: 5px; }
+.sum-item b { font-weight: 600; color: var(--text); }
+.sum-item .sg { font-size: 11px; font-style: normal; line-height: 1; }
+.sum-run .sg { color: var(--mint); }
+.sum-idle .sg { color: var(--muted); }
+.sum-stop .sg { color: var(--butter); }
+.sum-miss .sg { color: var(--coral); }
+.sum-unk .sg { color: var(--lilac); }
+.top-right { flex: none; display: flex; align-items: center; gap: 12px; margin-left: 2px; }
+.clock { font-size: 11.5px; color: var(--text-soft); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.help-btn {
+  width: 23px;
+  height: 23px;
+  padding: 0;
+  display: grid;
+  place-items: center;
+  border: 1px solid var(--line-strong);
+  border-radius: 0;
+  background: transparent;
+  color: var(--text);
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background .14s ease, color .14s ease, border-color .14s ease;
+}
+.help-btn:hover { background: var(--apricot); border-color: var(--apricot); color: #1B0F0C; }
+.subbar { display: none; }
+
+/* ---------- workspace ---------- */
+.workspace { flex: 1; min-height: 0; display: flex; }
+
+/* ---------- service rail ---------- */
+.rail {
+  flex: none;
+  width: clamp(286px, 26vw, 332px);
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  padding: 12px 0 9px;
+  border-right: 1px solid var(--line);
+  background: var(--bg);
+}
+.rail-head {
+  flex: none;
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 0 16px 8px 18px;
+}
+.rail-head h1 {
+  margin: 0;
+  font-family: var(--display);
+  font-weight: 500;
+  font-size: 13px;
+  letter-spacing: -.02em;
+  line-height: 1;
+  color: var(--text);
+}
+.focus-tag { font-size: 10px; color: var(--faint); white-space: nowrap; }
+.focus-tag strong { color: var(--apricot); font-weight: 500; margin-left: 2px; }
+.app.focus-preview .focus-tag strong { color: var(--text); }
+
+.service-list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  border-top: 1px solid var(--line);
+  display: flex;
+  flex-direction: column;
+  scrollbar-width: thin;
+  scrollbar-color: var(--surface-2) transparent;
+}
+.svc {
+  position: relative;
+  flex: none;
+  width: 100%;
+  height: 44px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 14px 0 18px;
+  border: 0;
+  border-bottom: 1px solid var(--line);
+  border-radius: 0;
+  background: transparent;
+  color: var(--text-soft);
+  text-align: left;
+  cursor: pointer;
+  transition: background .14s ease;
+}
+.svc:hover { background: rgba(244, 232, 215, .045); }
+.svc:focus-visible { outline-offset: -3px; }
+.svc-num { flex: none; width: 19px; font-size: 10px; color: var(--faint); font-variant-numeric: tabular-nums; }
+.svc-glyph { flex: none; width: 14px; font-size: 12px; line-height: 1; text-align: center; }
+.g-running { color: var(--mint); }
+.g-idle { color: var(--muted); }
+.g-stopping { color: var(--butter); }
+.g-missing { color: var(--coral); }
+.g-unknown { color: var(--lilac); }
+.svc-name {
+  flex: 1;
+  min-width: 0;
+  font-size: 13px;
+  font-weight: 500;
+  letter-spacing: -.01em;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.svc-tag { flex: none; font-size: 10px; color: var(--faint); white-space: nowrap; }
+.svc-tag.is-alert { color: var(--butter); font-weight: 500; }
+.svc.is-active { background: var(--surface); box-shadow: inset 3px 0 0 var(--apricot); }
+.svc.is-active:hover { background: var(--surface); }
+.svc.is-active .svc-num { color: var(--apricot); }
+.svc.is-active .svc-tag { color: var(--muted); }
+.svc.is-active .svc-tag.is-alert { color: var(--butter); }
+.app.focus-preview .svc.is-active { background: rgba(255, 138, 76, .075); box-shadow: inset 3px 0 0 rgba(255, 138, 76, .45); }
+.app.focus-preview .svc.is-active:hover { background: rgba(255, 138, 76, .075); }
+.svc.is-slow .svc-glyph { animation: slowPulse 1.5s ease-in-out infinite; }
+.rail-foot {
+  flex: none;
+  padding: 9px 18px 0;
+  font-size: 10px;
+  color: var(--faint);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.rail-foot strong { color: var(--muted); font-weight: 500; }
+
+/* ---------- stage ---------- */
+.stage {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  padding: 12px 20px 10px 22px;
+}
+.hero { flex: none; container-type: inline-size; --len: 4; }
+.hero-top {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  margin-bottom: 3px;
+  font-size: 10px;
+  color: var(--muted);
+  white-space: nowrap;
+  min-width: 0;
+}
+.hero-index { flex: none; color: var(--apricot); font-weight: 500; font-variant-numeric: tabular-nums; }
+.hero-index .slash { opacity: .45; margin: 0 2px; }
+.hero-state {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding-left: 9px;
+  border-left: 1px solid var(--line-strong);
+  color: var(--text-soft);
+}
+.hero-state .glyph { font-size: 11px; line-height: 1; }
+.hero-state .proc { color: var(--faint); }
+.hero-state .slow-word { color: var(--butter); }
+.hero-cwd { margin-left: auto; max-width: 50%; color: var(--faint); overflow: hidden; text-overflow: ellipsis; }
+.hero-name {
+  margin: 0;
+  font-family: var(--display);
+  font-weight: 600;
+  font-size: clamp(21px, calc(100cqi / var(--len) * 1.24), 40px);
+  line-height: 1.1;
+  letter-spacing: -.028em;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+.hero.is-swapping .hero-name { animation: nameIn .22s cubic-bezier(.2, .8, .2, 1) both; }
+.hero-cmd {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+  margin-top: 4px;
+  font-size: 10px;
+  color: var(--faint);
+  white-space: nowrap;
+}
+.hero-cmd .meta-key { flex: none; color: var(--apricot); }
+.hero-cmd code { font-family: inherit; color: var(--muted); overflow: hidden; text-overflow: ellipsis; }
+
+/* ---------- output scope ---------- */
+.scope {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-deep);
+  border: 1px solid var(--line);
+  transition: border-color .15s ease, box-shadow .15s ease;
+}
+.stage.is-preview .scope { border-color: var(--apricot); box-shadow: 0 0 0 1px var(--apricot); }
+.scope-bar {
+  flex: none;
+  height: 34px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 0 12px;
+  border-bottom: 1px solid var(--line);
+  font-size: 10px;
+  color: var(--muted);
+}
+.scope-title { flex: none; display: flex; align-items: center; gap: 7px; white-space: nowrap; }
+.live-dot { flex: none; width: 6px; height: 6px; border-radius: 50%; background: var(--mint); }
+.live-dot.g-idle { background: transparent; border: 1px solid var(--muted); }
+.live-dot.g-stopping { background: var(--butter); }
+.live-dot.g-missing { background: var(--coral); }
+.live-dot.g-unknown { background: var(--lilac); }
+.scope-meta { display: flex; align-items: center; gap: 12px; min-width: 0; color: var(--faint); white-space: nowrap; }
+.follow-btn {
+  min-width: 0;
+  padding: 3px 0;
+  border: 0;
+  border-bottom: 1px dashed currentColor;
+  border-radius: 0;
+  background: transparent;
+  color: var(--mint);
+  font: inherit;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: pointer;
+}
+.follow-btn:hover { color: var(--text); }
+.follow-btn.is-off { color: var(--butter); }
+
+.slow-banner {
+  flex: none;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 9px;
+  padding: 6px 12px;
+  border-bottom: 1px solid rgba(245, 201, 107, .22);
+  background: rgba(245, 201, 107, .07);
+  color: #F7D998;
+  font-size: 10.5px;
+  line-height: 1.5;
+}
+.slow-banner b { font-weight: 600; color: #FFE9B8; }
+.slow-mark {
+  flex: none;
+  padding: 0 5px;
+  border: 1px solid rgba(245, 201, 107, .5);
+  color: var(--butter);
+  font-size: 9.5px;
+  font-weight: 600;
+}
+.slow-banner kbd { font: inherit; color: var(--butter); border: 1px solid rgba(245, 201, 107, .4); padding: 0 4px; }
+.slow-btn {
+  margin-left: auto;
+  flex: none;
+  padding: 1px 0;
+  border: 0;
+  border-bottom: 1px solid currentColor;
+  border-radius: 0;
+  background: transparent;
+  color: var(--butter);
+  font: inherit;
+  font-size: 10.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.slow-btn:hover { color: #fff; }
+
+.console-body {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  scrollbar-color: #3D2A42 transparent;
+  scrollbar-width: thin;
+  outline: none;
+}
+.console-body.is-empty { overflow: hidden; }
+.console-body.is-empty .logs { width: 100%; height: 100%; padding: 0; }
+.logs { padding: 8px 0 10px; min-width: 100%; width: max-content; }
+.log-line {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  padding: 0 13px;
+  font-family: var(--mono);
+  font-size: 12.5px;
+  line-height: 21px;
+  white-space: pre;
+  color: var(--text-soft);
+}
+.log-line:hover { background: rgba(244, 232, 215, .035); }
+.lt { flex: none; color: var(--faint); }
+.ltag { flex: none; width: 6ch; font-weight: 600; letter-spacing: .01em; }
+.lmsg { color: var(--text-soft); }
+.ltag.c-ok { color: var(--mint); }
+.ltag.c-info { color: var(--sky); }
+.ltag.c-http { color: var(--peach); }
+.ltag.c-ws { color: var(--lilac); }
+.ltag.c-mq { color: var(--butter); }
+.ltag.c-warn { color: var(--butter); }
+.ltag.c-err { color: var(--coral); }
+.ltag.c-cmd { color: var(--apricot); }
+.ltag.c-dim { color: var(--faint); }
+.log-line.is-warn .lmsg { color: #FCE0A8; }
+.log-line.is-err .lmsg { color: #FFB0B8; }
+.log-line.is-cmd .lmsg { color: #FFC19F; }
+.log-line.is-prompt .lmsg { color: var(--mint); }
+
+.console-empty {
+  height: 100%;
+  max-width: 580px;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  justify-content: center;
+  gap: 8px;
+  padding: 22px 24px;
+}
+.empty-mark {
+  padding: 1px 6px;
+  border: 1px solid rgba(255, 107, 122, .5);
+  color: var(--coral);
+  font-size: 10px;
+  font-weight: 600;
+}
+.empty-title {
+  margin-top: 2px;
+  font-family: var(--display);
+  font-weight: 500;
+  font-size: clamp(22px, 2.6vw, 30px);
+  line-height: 1.15;
+  letter-spacing: -.02em;
+  color: var(--text);
+}
+.empty-text { margin: 0; max-width: 50ch; font-size: 12.5px; line-height: 1.65; color: var(--muted); }
+.empty-text b { color: var(--text); font-weight: 600; }
+.empty-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 4px;
+  padding: 2px 0;
+  border: 0;
+  border-bottom: 1px solid currentColor;
+  border-radius: 0;
+  background: transparent;
+  color: var(--apricot);
+  font-family: var(--mono);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.empty-btn:hover { color: #fff; }
+.empty-btn kbd { font: inherit; font-size: 10px; border: 1px solid currentColor; padding: 0 4px; }
+
+.console-prompt {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-height: 34px;
+  padding: 7px 12px;
+  border-top: 1px solid var(--line);
+  background: var(--surface);
+  font-family: var(--mono);
+  font-size: 12px;
+  color: var(--text-soft);
+  white-space: nowrap;
+  overflow: hidden;
+}
+.prompt-label { flex: none; padding: 1px 5px; background: var(--butter); color: #241A08; font-size: 9.5px; font-weight: 600; }
+.prompt-svc { flex: none; color: var(--apricot); font-weight: 500; }
+.prompt-buf { min-width: 0; overflow: hidden; text-overflow: clip; }
+.prompt-caret { flex: none; display: inline-block; width: 7px; height: 14px; background: var(--mint); animation: blink 1.05s steps(1) infinite; }
+
+/* ---------- tmux-style status bar ---------- */
+.keybar {
+  flex: none;
+  height: 36px;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 0 12px;
+  background: var(--bg-deep);
+  border-top: 1px solid var(--line);
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 10.5px;
+  overflow: hidden;
+}
+.foot-focus {
+  flex: none;
+  padding: 2px 7px;
+  background: var(--apricot);
+  color: #1B0F0C;
+  font-size: 10px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.app.focus-preview .foot-focus { background: var(--mint); color: #0C1A15; }
+.app.is-typing .foot-focus { background: var(--butter); color: #241A08; }
+.keylegend {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  white-space: nowrap;
+  overflow: hidden;
+}
+.hint {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  white-space: nowrap;
+  cursor: default;
+}
+button.hint { cursor: pointer; }
+button.hint:hover { color: var(--text); }
+.hint kbd {
+  font-family: inherit;
+  font-size: 9.5px;
+  font-weight: 500;
+  line-height: 1.3;
+  padding: 1px 4px;
+  background: rgba(244, 232, 215, .09);
+  color: var(--text-soft);
+}
+.hint.is-focus { color: var(--text); }
+.hint.is-focus kbd { background: var(--apricot); color: #1B0F0C; font-weight: 600; }
+button.hint:hover kbd { background: var(--apricot); color: #1B0F0C; }
+.keybar.has-msg .keylegend { display: none; }
+.status-msg {
+  display: none;
+  flex: 1;
+  min-width: 0;
+  color: var(--butter);
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.status-msg[data-tone="good"] { color: var(--mint); }
+.status-msg[data-tone="bad"] { color: var(--coral); }
+.keybar.has-msg .status-msg { display: block; }
+.session-foot { flex: none; margin-left: auto; color: var(--faint); white-space: nowrap; font-size: 10px; }
+.session-foot strong { color: var(--muted); font-weight: 500; }
+.session-foot i { display: inline-block; width: 5px; height: 5px; margin: 0 3px 1px 8px; border-radius: 50%; background: var(--mint); }
+
+/* ---------- overlays ---------- */
+.overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 100;
+  display: grid;
+  place-items: center;
+  padding: 20px;
+  background: rgba(8, 5, 10, .78);
+}
+.overlay-dialog {
+  width: min(880px, 100%);
+  max-height: min(88dvh, 780px);
+  overflow: auto;
+  background: #1F1423;
+  border: 1px solid var(--line-strong);
+  padding: 22px 24px 18px;
+  scrollbar-width: thin;
+  scrollbar-color: var(--surface-2) transparent;
+}
+.help-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  padding-bottom: 12px;
+  margin-bottom: 16px;
+  border-bottom: 1px solid var(--line);
+}
+.help-head h2 {
+  margin: 0;
+  font-family: var(--display);
+  font-weight: 500;
+  font-size: 20px;
+  letter-spacing: -.02em;
+  line-height: 1.1;
+  color: var(--text);
+}
+.help-head p { margin: 6px 0 0; font-size: 10.5px; color: var(--faint); }
+.help-close {
+  flex: none;
+  padding: 4px 8px;
+  border: 1px solid var(--line-strong);
+  border-radius: 0;
+  background: transparent;
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 10px;
+  cursor: pointer;
+}
+.help-close:hover { border-color: var(--apricot); color: var(--apricot); }
+.help-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 18px 30px; }
+.help-sec h3 {
+  margin: 0 0 7px;
+  padding-bottom: 5px;
+  border-bottom: 1px solid var(--line);
+  font-family: var(--mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: .01em;
+  color: var(--apricot);
+}
+.help-row {
+  display: grid;
+  grid-template-columns: 132px 1fr;
+  gap: 10px;
+  align-items: baseline;
+  padding: 3px 0;
+  font-size: 12px;
+  line-height: 1.55;
+}
+.help-row .hk { color: var(--text); font-size: 10.5px; font-weight: 600; }
+.help-row .hv { color: var(--muted); }
+.help-note {
+  margin-top: 16px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+  font-size: 10px;
+  line-height: 1.65;
+  color: var(--faint);
+}
+
+.confirm-dialog {
+  width: min(480px, 100%);
+  background: #1F1423;
+  border: 1px solid rgba(255, 107, 122, .5);
+  border-top: 3px solid var(--coral);
+  padding: 20px 22px 18px;
+}
+.confirm-flag { display: inline-block; margin-bottom: 12px; color: var(--coral); font-size: 10px; font-weight: 600; letter-spacing: .02em; }
+.confirm-dialog h2 {
+  margin: 0 0 10px;
+  font-family: var(--display);
+  font-weight: 500;
+  font-size: clamp(21px, 3vw, 26px);
+  line-height: 1.2;
+  letter-spacing: -.022em;
+  color: var(--text);
+}
+.confirm-dialog p { margin: 0 0 18px; font-size: 12px; line-height: 1.65; color: var(--muted); }
+.confirm-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.confirm-btn {
+  min-height: 34px;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 0 10px;
+  border: 1px solid var(--line-strong);
+  border-radius: 0;
+  background: transparent;
+  color: var(--text);
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.confirm-btn kbd { font: inherit; font-size: 10px; color: var(--muted); border: 1px solid var(--line-strong); padding: 0 4px; }
+.confirm-btn:hover { border-color: var(--apricot); color: var(--apricot); }
+.confirm-btn.is-danger { background: var(--coral); border-color: var(--coral); color: #1B090C; font-weight: 600; }
+.confirm-btn.is-danger kbd { color: #1B090C; border-color: rgba(27, 9, 12, .4); }
+.confirm-btn.is-danger:hover { background: #FF8792; color: #1B090C; border-color: #FF8792; }
+
+/* ---------- attached tmux view ---------- */
+.attach {
+  position: fixed;
+  inset: 0;
+  z-index: 90;
+  display: flex;
+  flex-direction: column;
+  background: #0F0912;
+  color: var(--text-soft);
+}
+.attach-top {
+  flex: none;
+  min-height: 38px;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 6px 16px;
+  background: var(--surface);
+  border-bottom: 1px solid var(--line);
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--muted);
+}
+.attach-badge { flex: none; padding: 2px 6px; background: var(--apricot); color: #1B0F0C; font-size: 10px; font-weight: 600; }
+.attach-title { display: flex; align-items: baseline; gap: 8px; min-width: 0; white-space: nowrap; overflow: hidden; }
+.attach-title strong { font-family: var(--display); font-weight: 500; font-size: 13px; letter-spacing: -.01em; color: var(--text); }
+.attach-title span { font-size: 10.5px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; }
+.attach-hints { margin-left: auto; display: flex; align-items: center; gap: 14px; white-space: nowrap; font-size: 10.5px; color: var(--muted); }
+.attach-hints b { color: var(--text); font-weight: 600; }
+.attach-body { flex: 1; min-height: 0; display: flex; flex-direction: column; padding-top: 12px; }
+.attach-label { flex: none; padding: 0 16px 8px; font-size: 10px; color: var(--faint); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.attach-logs { flex: 1; min-height: 0; overflow: auto; scrollbar-color: #3D2A42 transparent; scrollbar-width: thin; }
+.attach-logs .logs { padding-top: 0; }
+.attach-prompt {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-height: 40px;
+  padding: 8px 16px;
+  background: var(--surface);
+  border-top: 1px solid var(--line);
+  font-family: var(--mono);
+  font-size: 12.5px;
+  color: var(--text-soft);
+  white-space: nowrap;
+  overflow: hidden;
+}
+.attach-prompt .ps1 { flex: none; color: var(--apricot); font-weight: 600; }
+.attach-status {
+  flex: none;
+  min-height: 26px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 3px 14px;
+  background: var(--apricot);
+  color: #1B0F0C;
+  font-family: var(--mono);
+  font-size: 10px;
+  font-weight: 500;
+}
+.attach-status span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+/* ---------- ended screen ---------- */
+.ended {
+  position: fixed;
+  inset: 0;
+  z-index: 120;
+  display: flex;
+  flex-direction: column;
+  padding: 24px 24px 20px;
+  background: var(--bg-deep);
+  color: var(--text);
+  overflow: auto;
+}
+.ended-top { flex: none; display: flex; align-items: center; justify-content: space-between; gap: 16px; }
+.ended-top .wordmark { font-size: 18px; }
+.ended-tag { font-family: var(--mono); font-size: 10px; color: var(--faint); }
+.ended-body {
+  flex: 1;
+  width: 100%;
+  max-width: 860px;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  align-items: flex-start;
+  padding: 36px 0;
+}
+.ended-kicker { display: inline-flex; align-items: center; gap: 8px; margin-bottom: 14px; font-family: var(--mono); font-size: 10.5px; color: var(--apricot); }
+.ended-kicker i { display: inline-block; width: 7px; height: 7px; background: currentColor; }
+.ended-title {
+  margin: 0;
+  font-family: var(--display);
+  font-weight: 600;
+  font-size: clamp(38px, 7.4vw, 86px);
+  line-height: 1.04;
+  letter-spacing: -.04em;
+  color: var(--text);
+}
+.ended-text { margin: 20px 0 0; max-width: 52ch; font-family: var(--mono); font-size: clamp(13px, 1.5vw, 15px); line-height: 1.65; color: var(--muted); }
+.ended-meta { margin: 10px 0 0; max-width: 74ch; font-family: var(--mono); font-size: 10.5px; line-height: 1.65; color: var(--faint); }
+.ended-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 24px;
+  padding: 5px 0;
+  border: 0;
+  border-bottom: 1px solid currentColor;
+  border-radius: 0;
+  background: transparent;
+  color: var(--apricot);
+  font-family: var(--mono);
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.ended-btn:hover { color: #fff; }
+.ended-btn kbd { font: inherit; font-size: 10.5px; border: 1px solid rgba(255, 138, 76, .6); padding: 1px 5px; }
+
+/* ---------- motion ---------- */
+@keyframes nameIn { from { opacity: .2; transform: translateY(4px); } to { opacity: 1; transform: none; } }
+@keyframes blink { 0%, 55% { opacity: 1; } 56%, 100% { opacity: 0; } }
+@keyframes slowPulse { 0%, 100% { opacity: 1; } 50% { opacity: .35; } }
+
+/* ---------- responsive ---------- */
+@media (max-width: 1120px) {
+  .brand-sub { display: none; }
+  .summary { gap: 12px; font-size: 10.5px; }
+  .topbar { padding: 0 15px; gap: 13px; }
+  .hero-cmd .meta-key { display: none; }
+  .stage { padding: 11px 16px 9px 18px; }
+}
+@media (max-width: 980px) {
+  body { overflow: hidden; }
+  .app { height: 100dvh; min-height: 0; overflow: hidden; }
+  .topbar { height: 40px; padding: 0 14px; gap: 11px; }
+  .summary { display: none; }
+  .session-id { padding-left: 11px; }
+  .top-right { margin-left: auto; gap: 11px; }
+  .subbar {
+    display: flex;
+    align-items: center;
+    flex: none;
+    padding: 6px 14px;
+    background: var(--surface);
+    border-bottom: 1px solid var(--line);
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  .subbar .summary { display: flex; margin-left: 0; gap: 13px; font-size: 10.5px; }
+  .workspace { flex: 1; min-height: 0; flex-direction: column; }
+  .rail { width: auto; flex: none; padding: 8px 0 0; border-right: 0; border-bottom: 1px solid var(--line); }
+  .rail-head { padding: 0 14px 6px; align-items: baseline; }
+  .rail-head h1 { font-size: 12px; }
+  .service-list {
+    flex: none;
+    flex-direction: row;
+    overflow-x: auto;
+    overflow-y: hidden;
+    border-top: 0;
+    padding: 0 8px;
+    scrollbar-width: none;
+  }
+  .svc {
+    flex: 0 0 auto;
+    width: auto;
+    height: 38px;
+    padding: 0 8px;
+    gap: 6px;
+    border: 0;
+    border-bottom: 2px solid transparent;
+  }
+  .svc.is-active,
+  .app.focus-preview .svc.is-active { background: transparent; box-shadow: none; border-bottom-color: var(--apricot); }
+  .app.focus-preview .svc.is-active { border-bottom-color: rgba(255, 138, 76, .45); }
+  .svc-num { width: auto; }
+  .svc-name { flex: none; font-size: 12.5px; }
+  .svc-tag { font-size: 9.5px; }
+  .rail-foot { display: none; }
+  .stage { flex: 1; min-height: 0; gap: 8px; padding: 10px 14px 10px; }
+  .hero-name { font-size: clamp(20px, calc(100cqi / var(--len) * 1.26), 38px); }
+  .hero-cwd { max-width: 40%; }
+  .scope { flex: 1; }
+  .log-line { font-size: 12px; }
+  .keybar { height: 38px; padding: 0 10px; gap: 10px; z-index: 20; }
+  .keylegend { overflow-x: auto; scrollbar-width: none; gap: 10px; }
+  .session-foot { display: none; }
+  .overlay { padding: 12px; align-items: center; }
+  .overlay-dialog { padding: 18px 16px 16px; max-height: 90dvh; }
+  .help-grid { grid-template-columns: 1fr; gap: 18px; }
+  .help-row { grid-template-columns: 122px 1fr; }
+  .attach-hints { gap: 12px; }
+  .attach-hints .hint-extra { display: none; }
+}
+@media (max-width: 600px) {
+  .session-label { display: none; }
+  .session-id { padding-left: 0; border-left: 0; gap: 4px; font-size: 10.5px; }
+  .wordmark { font-size: 16px; }
+  .clock { font-size: 10.5px; }
+  .help-btn { width: 22px; height: 22px; font-size: 10.5px; }
+  .subbar { padding: 5px 14px; }
+  .subbar .summary { gap: 11px; font-size: 10px; }
+  .rail-head { padding: 0 14px 5px; }
+  .hero-top { gap: 7px; font-size: 9.5px; }
+  .hero-cwd { display: none; }
+  .hero-cmd { font-size: 9.5px; margin-top: 3px; }
+  .scope-bar { height: 32px; padding: 0 10px; gap: 8px; }
+  .scope-meta { gap: 9px; }
+  .log-line { gap: 8px; padding: 0 10px; font-size: 11.5px; }
+  .console-empty { padding: 18px; }
+  .empty-title { font-size: 22px; }
+  .slow-banner { padding: 6px 10px; font-size: 10px; }
+  .slow-btn { margin-left: 0; }
+  .foot-focus { padding: 2px 6px; font-size: 9.5px; }
+  .keybar { gap: 8px; padding: 0 8px; }
+  .keylegend { gap: 9px; }
+  .hint-opt { display: none; }
+  .follow-scrolled { display: none; }
+  .hint { gap: 4px; font-size: 10px; }
+  .hint kbd { font-size: 9px; padding: 1px 3px; }
+  .overlay { padding: 10px; }
+  .help-row { grid-template-columns: 108px 1fr; font-size: 11.5px; }
+  .help-row .hk { font-size: 10px; }
+  .confirm-actions { flex-direction: column; align-items: stretch; }
+  .confirm-btn { justify-content: space-between; }
+  .attach-top { padding: 6px 12px; gap: 8px; flex-wrap: wrap; }
+  .attach-hints { margin-left: 0; width: 100%; font-size: 10px; }
+  .attach-prompt { padding: 8px 12px; }
+  .attach-label { padding: 0 12px 7px; }
+  .attach-status { padding: 3px 10px; font-size: 9.5px; }
+  .ended { padding: 20px 16px 18px; }
+  .ended-tag { display: none; }
+  .ended-title { font-size: clamp(36px, 12vw, 58px); }
+}
+@media (max-width: 980px) and (max-height: 620px) {
+  body { overflow: auto; }
+  .app { height: auto; min-height: 100dvh; overflow: visible; }
+  .workspace { flex: none; }
+  .stage { flex: none; }
+  .scope { flex: none; height: 290px; }
+  .rail .service-list { flex: none; }
+  .keybar { margin-top: auto; }
+}
+@media (max-width: 380px) {
+  .clock { display: none; }
+  .top-right { gap: 0; }
+  .hint-narrow { display: none; }
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation-duration: .001ms !important; animation-iteration-count: 1 !important; transition-duration: .001ms !important; scroll-behavior: auto !important; }
+  .hero.is-swapping .hero-name { animation: none; }
+  .prompt-caret { animation: none; }
+}
+</style>
+</head>
+<body>
+<div class="app" id="app">
+  <header class="topbar">
+    <div class="brand">
+      <span class="wordmark">tux<span class="brand-spark" aria-hidden="true"></span></span>
+      <span class="brand-sub">tmux service manager</span>
+    </div>
+    <div class="session-id"><span class="session-label">session</span><strong>telemed</strong></div>
+    <div class="summary" id="summary" aria-label="Service summary"></div>
+    <div class="top-right">
+      <time class="clock" id="clock" aria-label="Current time">12:42:51</time>
+      <button class="help-btn" id="helpBtn" type="button" tabindex="-1" aria-label="Show all hotkeys" title="All hotkeys (?)">?</button>
+    </div>
+  </header>
+  <div class="subbar"><div class="summary" id="subSummary" aria-label="Service summary"></div></div>
+
+  <div class="workspace">
+    <aside class="rail" aria-label="Services">
+      <div class="rail-head">
+        <h1>services</h1>
+        <div class="focus-tag"><span>focus</span> <strong id="focusLabel">services</strong></div>
+      </div>
+      <div class="service-list" id="serviceList" role="listbox" aria-label="Configured services"></div>
+      <div class="rail-foot"><strong>tux.yaml</strong> · autostart 9/9 · stop 15s (docker 60s)</div>
+    </aside>
+
+    <main class="stage" id="stage">
+      <section class="hero" id="hero" aria-label="Selected service">
+        <div class="hero-top">
+          <span class="hero-index"><span id="heroIdx">03</span><span class="slash">/</span>09</span>
+          <span class="hero-state" id="heroState"></span>
+          <span class="hero-cwd" id="heroCwd"></span>
+        </div>
+        <h2 class="hero-name" id="heroName">core</h2>
+        <div class="hero-cmd"><span class="meta-key">cmd</span><code id="heroCmd"></code></div>
+      </section>
+
+      <section class="scope" aria-label="Selected service output">
+        <div class="scope-bar">
+          <div class="scope-title"><span class="live-dot" id="consoleDot"></span><span>live output</span></div>
+          <div class="scope-meta">
+            <span id="lineCount">0 lines</span>
+            <button class="follow-btn" id="followBtn" type="button" tabindex="-1" title="Jump to the end and follow (End)">following</button>
+          </div>
+        </div>
+        <div class="slow-banner" id="slowBanner" hidden></div>
+        <div class="console-body" id="consoleBody" tabindex="0" aria-label="Service output. Click to give the output keyboard focus.">
+          <div class="logs" id="logs"></div>
+        </div>
+        <div class="console-prompt" id="consolePrompt" hidden>
+          <span class="prompt-label">typing</span>
+          <span class="prompt-svc" id="promptSvc">core ›</span>
+          <span class="prompt-buf" id="promptBuf"></span><span class="prompt-caret" aria-hidden="true"></span>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <footer class="keybar" id="keybar">
+    <span class="foot-focus" id="footFocus">services</span>
+    <div class="keylegend" id="keyLegend"></div>
+    <div class="status-msg" id="statusLine" role="status" aria-live="polite"></div>
+    <div class="session-foot">session <strong>telemed</strong><i aria-hidden="true"></i></div>
+  </footer>
+</div>
+
+<!-- help -->
+<div class="overlay" id="helpOverlay" hidden role="dialog" aria-modal="true" aria-labelledby="helpTitle">
+  <div class="overlay-dialog" id="helpDialog">
+    <div class="help-head">
+      <div>
+        <h2 id="helpTitle">help</h2>
+        <p>all hotkeys · any key closes this sheet</p>
+      </div>
+      <button class="help-close" id="helpClose" type="button" tabindex="-1">close</button>
+    </div>
+    <div class="help-grid">
+      <section class="help-sec">
+        <h3>global</h3>
+        <div class="help-row"><span class="hk">1–9</span><span class="hv">Select service by number</span></div>
+        <div class="help-row"><span class="hk">Tab / Shift+Tab</span><span class="hv">Switch focus: services ↔ output</span></div>
+        <div class="help-row"><span class="hk">?</span><span class="hv">Show this help</span></div>
+        <div class="help-row"><span class="hk">q</span><span class="hv">Quit tux; services keep running</span></div>
+        <div class="help-row"><span class="hk">X then y</span><span class="hv">Kill the session and all services</span></div>
+        <div class="help-row"><span class="hk">Ctrl+C</span><span class="hv">Ignored in tux, so it cannot be mistaken for a stop</span></div>
+      </section>
+      <section class="help-sec">
+        <h3>services · sidebar focus</h3>
+        <div class="help-row"><span class="hk">j / k, ↓ / ↑</span><span class="hv">Select next or previous service</span></div>
+        <div class="help-row"><span class="hk">Enter</span><span class="hv">Attach to the service in tmux</span></div>
+        <div class="help-row"><span class="hk">s</span><span class="hv">Start; a missing window is recreated first</span></div>
+        <div class="help-row"><span class="hk">x</span><span class="hv">Stop by sending Ctrl+C; slow stops can be interrupted again</span></div>
+        <div class="help-row"><span class="hk">r</span><span class="hv">Restart: stop, wait for the prompt, then start</span></div>
+      </section>
+      <section class="help-sec">
+        <h3>output · output focus</h3>
+        <div class="help-row"><span class="hk">j / k, ↓ / ↑</span><span class="hv">Scroll one line</span></div>
+        <div class="help-row"><span class="hk">PageUp / PageDown</span><span class="hv">Scroll by one page</span></div>
+        <div class="help-row"><span class="hk">Home / End</span><span class="hv">Jump to top / bottom and follow again</span></div>
+        <div class="help-row"><span class="hk">mouse wheel</span><span class="hv">Scroll three lines and focus the output</span></div>
+        <div class="help-row"><span class="hk">Enter</span><span class="hv">Type into the pane without leaving tux</span></div>
+        <div class="help-row"><span class="hk">Esc</span><span class="hv">Back to services</span></div>
+      </section>
+      <section class="help-sec">
+        <h3>attached pane</h3>
+        <div class="help-row"><span class="hk">Alt+1…9</span><span class="hv">Switch to another service</span></div>
+        <div class="help-row"><span class="hk">Ctrl+C</span><span class="hv">Stop the running process; the shell prompt stays</span></div>
+        <div class="help-row"><span class="hk">Ctrl+q</span><span class="hv">Detach back to tux</span></div>
+        <div class="help-row"><span class="hk">Esc</span><span class="hv">Detach too, in this prototype</span></div>
+        <div class="help-row"><span class="hk">Enter</span><span class="hv">Send the typed line to the pane in this prototype</span></div>
+      </section>
+    </div>
+    <div class="help-note">Browser prototype of tux · services and commands follow tux.yaml · output is simulated and stop timers are fast-forwarded for the demo.</div>
+  </div>
+</div>
+
+<!-- kill confirmation -->
+<div class="overlay" id="killOverlay" hidden role="dialog" aria-modal="true" aria-labelledby="killTitle">
+  <div class="confirm-dialog">
+    <span class="confirm-flag">kill session</span>
+    <h2 id="killTitle">Kill session and all services?</h2>
+    <p id="killText">This closes session telemed and all 9 tmux windows. Their processes will not keep running.</p>
+    <div class="confirm-actions">
+      <button class="confirm-btn is-danger" id="killConfirm" type="button" tabindex="-1">Kill everything <kbd>y</kbd></button>
+      <button class="confirm-btn" id="killCancel" type="button" tabindex="-1">Keep services <kbd>esc</kbd></button>
+    </div>
+  </div>
+</div>
+
+<!-- attached tmux view -->
+<div class="attach" id="attachOverlay" hidden role="dialog" aria-modal="true" aria-label="Attached tmux pane">
+  <div class="attach-top">
+    <span class="attach-badge">attached</span>
+    <span class="attach-title"><strong id="attachName">core</strong><span id="attachMeta">telemed · window 3 of 9</span></span>
+    <span class="attach-hints">
+      <span><b>Alt+1…9</b> service</span>
+      <span class="hint-extra"><b>Ctrl+C</b> stop</span>
+      <span><b>Ctrl+q</b> detach</span>
+    </span>
+  </div>
+  <div class="attach-body">
+    <div class="attach-label" id="attachLabel">state telemed:core · press Ctrl+q to return to tux</div>
+    <div class="attach-logs" id="attachLogs" aria-label="Pane output"></div>
+    <div class="attach-prompt">
+      <span class="ps1" id="attachPs1">core $</span>
+      <span id="attachBuf"></span><span class="prompt-caret" aria-hidden="true"></span>
+    </div>
+  </div>
+  <div class="attach-status"><span id="attachSession">[telemed] 2:core*  attached</span><span>Ctrl+q · Esc to detach</span></div>
+</div>
+
+<!-- ended screen -->
+<div class="ended" id="endedScreen" hidden role="dialog" aria-modal="true" aria-labelledby="endedTitle">
+  <div class="ended-top">
+    <span class="wordmark">tux<span class="brand-spark" aria-hidden="true"></span></span>
+    <span class="ended-tag">afterhours · session telemed</span>
+  </div>
+  <div class="ended-body">
+    <span class="ended-kicker"><i aria-hidden="true"></i><span id="endedKicker">tui closed</span></span>
+    <h2 class="ended-title" id="endedTitle">tux closed.</h2>
+    <p class="ended-text" id="endedText"></p>
+    <p class="ended-meta" id="endedMeta"></p>
+    <button class="ended-btn" id="endedBtn" type="button" tabindex="-1"><span id="endedBtnLabel">Open tux again</span><kbd>enter</kbd></button>
+  </div>
+</div>
+
+<script>
+(() => {
+  'use strict';
+
+  const INITIAL = [
+    {
+      id: 'infra', name: 'infra', state: 'running', proc: 'docker', shell: 'zsh',
+      short: 'docker compose up -d', cmd: 'docker compose up -d',
+      cwd: '/mnt/shared/Projects/telemed', rel: 'telemed', timeout: 60, slowStop: true,
+      tagline: 'postgres · rabbitmq · mongo · redis',
+      logs: [
+        ['12:40:59', 'DOCKER', 'cmd', 'network telemed_default created'],
+        ['12:41:00', 'DOCKER', 'cmd', 'Container telemed-postgres-1 Starting'],
+        ['12:41:00', 'DOCKER', 'cmd', 'Container telemed-rabbitmq-1 Starting'],
+        ['12:41:00', 'DOCKER', 'cmd', 'Container telemed-mongo-1 Starting'],
+        ['12:41:01', 'DOCKER', 'cmd', 'Container telemed-redis-1 Starting'],
+        ['12:41:02', 'DOCKER', 'cmd', 'Container telemed-postgres-1 Started'],
+        ['12:41:02', 'DOCKER', 'cmd', 'Container telemed-rabbitmq-1 Started'],
+        ['12:41:02', 'DOCKER', 'cmd', 'Container telemed-mongo-1 Started'],
+        ['12:41:03', 'DOCKER', 'cmd', 'Container telemed-redis-1 Started'],
+        ['12:41:04', 'READY', 'ok', 'postgres accepting connections on :5432'],
+        ['12:41:04', 'READY', 'ok', 'redis PONG · version 7.2.5'],
+        ['12:41:05', 'READY', 'ok', 'rabbitmq management on :15672'],
+        ['12:41:06', 'READY', 'ok', 'mongodb replica set rs0 · primary elected'],
+        ['12:41:10', 'INFO', 'info', 'volumes healthy · 4 mounted · 0 orphaned'],
+        ['12:41:20', 'HEALTH', 'ok', 'postgres ready · 2 connections · 8ms'],
+        ['12:41:31', 'HEALTH', 'ok', 'rabbitmq ready · 0 queues pending'],
+        ['12:41:42', 'HEALTH', 'ok', 'redis ready · used_memory 1.2M'],
+        ['12:41:53', 'HEALTH', 'ok', 'mongo ready · rs0 primary · 4ms'],
+        ['12:42:04', 'HEALTH', 'ok', 'postgres ready · 3 connections · 5ms'],
+        ['12:42:15', 'HEALTH', 'ok', 'rabbitmq ready · 0 queues pending'],
+        ['12:42:26', 'HEALTH', 'ok', 'redis ready · used_memory 1.3M'],
+        ['12:42:37', 'HEALTH', 'ok', 'mongo ready · rs0 primary · 6ms'],
+        ['12:42:46', 'DOCKER', 'cmd', 'all 4 containers running · compose project telemed'],
+      ],
+      live: [
+        ['HEALTH', 'ok', 'postgres ready · 3 connections · 6ms'],
+        ['HEALTH', 'ok', 'rabbitmq ready · 0 queues pending'],
+        ['HEALTH', 'ok', 'redis ready · used_memory 1.3M'],
+        ['HEALTH', 'ok', 'mongo ready · rs0 primary · 5ms'],
+      ],
+    },
+    {
+      id: 'messages-db', name: 'messages-db', state: 'running', proc: 'docker', shell: 'zsh',
+      short: 'docker compose up -d', cmd: 'docker compose up -d',
+      cwd: '/mnt/shared/Projects/telemed/messages-manage-service', rel: 'telemed/messages-manage-service',
+      timeout: 60, slowStop: true, tagline: 'messages-postgres · messages-mongo',
+      logs: [
+        ['12:41:00', 'DOCKER', 'cmd', 'network messages-manage_default created'],
+        ['12:41:01', 'DOCKER', 'cmd', 'Container messages-postgres-1 Starting'],
+        ['12:41:01', 'DOCKER', 'cmd', 'Container messages-mongo-1 Starting'],
+        ['12:41:02', 'DOCKER', 'cmd', 'Container messages-postgres-1 Started'],
+        ['12:41:03', 'DOCKER', 'cmd', 'Container messages-mongo-1 Started'],
+        ['12:41:04', 'READY', 'ok', 'messages-postgres accepting connections on :5434'],
+        ['12:41:04', 'READY', 'ok', 'messages-mongo accepting connections on :27019'],
+        ['12:41:05', 'INFO', 'info', 'database messages_manage · 18 migrations already applied'],
+        ['12:41:06', 'INFO', 'info', 'collections verified · threads, messages, attachments'],
+        ['12:41:08', 'INFO', 'info', 'roles granted · messages_app · messages_ro'],
+        ['12:41:15', 'HEALTH', 'ok', 'messages-postgres ready · 4 connections · 3ms'],
+        ['12:41:26', 'HEALTH', 'ok', 'messages-mongo ready · 2 connections · 2ms'],
+        ['12:41:38', 'DOCKER', 'cmd', 'checkpoint complete · messages-postgres'],
+        ['12:41:49', 'HEALTH', 'ok', 'messages-postgres ready · 4 connections · 4ms'],
+        ['12:42:00', 'HEALTH', 'ok', 'messages-mongo ready · 2 connections · 3ms'],
+        ['12:42:12', 'DOCKER', 'cmd', 'autovacuum · messages · 0 dead tuples'],
+        ['12:42:24', 'HEALTH', 'ok', 'messages-postgres ready · 5 connections · 5ms'],
+        ['12:42:35', 'HEALTH', 'ok', 'messages-mongo ready · 3 connections · 2ms'],
+        ['12:42:46', 'WARN', 'warn', 'messages-postgres connections at 82% of max_connections (82/100)'],
+        ['12:42:47', 'DOCKER', 'cmd', 'both containers running · compose project messages-manage'],
+      ],
+      live: [
+        ['HEALTH', 'ok', 'messages-postgres ready · 5 connections · 4ms'],
+        ['HEALTH', 'ok', 'messages-mongo ready · 3 connections · 3ms'],
+        ['INFO', 'info', 'messages · 0 new rows · 0 dead tuples'],
+      ],
+    },
+    {
+      id: 'core', name: 'core', state: 'running', proc: 'node', shell: 'zsh',
+      short: 'bun run dev',
+      cmd: 'bash -c \'eval "$(fnm env --shell bash)"; fnm use 20; export npm_package_name="$pkg" TS_NODE_TRANSPILE_ONLY=true CORE_WS_URL="${CORE_WS_URL:-http://localhost:19000}"; exec bun run dev\'',
+      cwd: '/mnt/shared/Projects/telemed/core', rel: 'telemed/core', timeout: 15,
+      tagline: 'api · websocket gateway · schedulers',
+      logs: [
+        ['12:40:58', 'TMUX', 'info', 'reconciled 9 windows on =telemed · 0 duplicates'],
+        ['12:40:59', 'START', 'cmd', 'core → bash -c \'eval "$(fnm env --shell bash)"; fnm use 20; … exec bun run dev\''],
+        ['12:41:01', 'EXEC', 'info', 'fnm use 20 → v20.19.2'],
+        ['12:41:02', 'INFO', 'info', 'telemed core starting · node v20.19.2 · bun 1.2.21'],
+        ['12:41:02', 'INFO', 'info', 'config loaded · CORE_WS_URL=http://localhost:19000'],
+        ['12:41:03', 'INFO', 'info', 'postgres connection ready · 12ms'],
+        ['12:41:03', 'INFO', 'info', 'rabbitmq channel open · core.events'],
+        ['12:41:04', 'READY', 'ok', 'listening on http://localhost:19000'],
+        ['12:41:04', 'READY', 'ok', 'websocket gateway ready on :19001'],
+        ['12:41:07', 'INFO', 'info', 'scheduler started · reminders every 30s'],
+        ['12:41:14', 'HTTP', 'http', 'GET /health 200 2ms'],
+        ['12:41:18', 'AMQP', 'mq', 'consumed appointment.created queue=core.appointments'],
+        ['12:41:19', 'INFO', 'info', 'doctor availability cache warmed · 148 entries'],
+        ['12:41:23', 'HTTP', 'http', 'GET /api/v1/doctors?clinic=142 200 18ms'],
+        ['12:41:27', 'WS', 'ws', 'client connected id=7f3a transport=ws'],
+        ['12:41:31', 'AMQP', 'mq', 'published appointment.updated latency=4ms'],
+        ['12:41:35', 'HTTP', 'http', 'POST /api/v1/calls/token 201 41ms'],
+        ['12:41:36', 'WS', 'ws', 'join room call:8831 id=7f3a'],
+        ['12:41:40', 'INFO', 'info', 'reminders tick · 0 due · queue depth 0'],
+        ['12:41:43', 'HTTP', 'http', 'GET /api/v1/schedule/2026-12-18 200 27ms'],
+        ['12:41:47', 'AMQP', 'mq', 'consumed message.created queue=core.messages'],
+        ['12:41:51', 'WS', 'ws', 'ping id=7f3a rtt=12ms'],
+        ['12:41:55', 'HTTP', 'http', 'PATCH /api/v1/appointments/5521 200 33ms'],
+        ['12:41:58', 'AMQP', 'mq', 'published appointment.updated latency=6ms'],
+        ['12:42:02', 'INFO', 'info', 'heartbeat ok · event loop 3ms · rss 184MB'],
+        ['12:42:07', 'HTTP', 'http', 'GET /api/v1/patients/1042 200 12ms'],
+        ['12:42:11', 'WS', 'ws', 'message relayed room=call:8831 bytes=512'],
+        ['12:42:15', 'AMQP', 'mq', 'consumed appointment.cancelled queue=core.appointments'],
+        ['12:42:18', 'WARN', 'warn', 'slow query appointments.findByDoctor 214ms'],
+        ['12:42:22', 'HTTP', 'http', 'GET /api/v1/doctors?clinic=142 200 21ms'],
+        ['12:42:25', 'INFO', 'info', 'cache invalidated doctors:clinic:142'],
+        ['12:42:29', 'WS', 'ws', 'client disconnected id=7f3a code=1000'],
+        ['12:42:33', 'AMQP', 'mq', 'consumed message.created queue=core.messages'],
+        ['12:42:36', 'HTTP', 'http', 'POST /api/v1/calls/token 201 38ms'],
+        ['12:42:40', 'INFO', 'info', 'reminders tick · 2 due · 2 sent'],
+        ['12:42:44', 'HTTP', 'http', 'GET /health 200 1ms'],
+        ['12:42:48', 'INFO', 'info', 'heartbeat ok · event loop 2ms · rss 186MB'],
+      ],
+      live: [
+        ['HTTP', 'http', 'GET /health 200 1ms'],
+        ['INFO', 'info', 'heartbeat ok · event loop 2ms · rss 186MB'],
+        ['AMQP', 'mq', 'consumed message.created queue=core.messages'],
+        ['WS', 'ws', 'ping id=7f3a rtt=11ms'],
+        ['HTTP', 'http', 'GET /api/v1/schedule/2026-12-18 200 24ms'],
+      ],
+    },
+    {
+      id: 'appointment-service', name: 'appointment-service', state: 'running', proc: 'node', shell: 'zsh',
+      short: 'bun run start',
+      cmd: 'bash -c \'eval "$(fnm env --shell bash)"; fnm use 22 >/dev/null 2>&1 || echo WARN-node-22-missing; export TS_NODE_TRANSPILE_ONLY=true CORE_WS_URL="${CORE_WS_URL:-http://localhost:19000}"; exec bun run start\'',
+      cwd: '/mnt/shared/Projects/telemed/appointment-service', rel: 'telemed/appointment-service', timeout: 15,
+      tagline: 'appointments · slots · reminders',
+      logs: [
+        ['12:41:05', 'START', 'cmd', 'appointment-service → fnm use 22; exec bun run start'],
+        ['12:41:06', 'EXEC', 'info', 'fnm use 22 → v22.11.0'],
+        ['12:41:07', 'READY', 'ok', 'appointment-service listening on http://localhost:19010'],
+        ['12:41:07', 'READY', 'ok', 'rabbitmq consumer ready queue=appointment.events'],
+        ['12:41:08', 'INFO', 'info', 'postgres pool ready · appointments · 5 connections'],
+        ['12:41:12', 'HTTP', 'http', 'GET /health 200 3ms'],
+        ['12:41:19', 'AMQP', 'mq', 'consumed appointment.created id=5521'],
+        ['12:41:20', 'INFO', 'info', 'slot lock acquired doctor=87 2026-12-18 14:30'],
+        ['12:41:20', 'AMQP', 'mq', 'published appointment.updated latency=5ms'],
+        ['12:41:26', 'HTTP', 'http', 'GET /api/v1/slots?doctor=87&date=2026-12-18 200 14ms'],
+        ['12:41:33', 'AMQP', 'mq', 'consumed appointment.cancelled id=5518'],
+        ['12:41:34', 'INFO', 'info', 'slot released doctor=87 2026-12-18 11:00'],
+        ['12:41:41', 'HTTP', 'http', 'POST /api/v1/appointments 201 46ms'],
+        ['12:41:48', 'HTTP', 'http', 'GET /api/v1/appointments/5521 200 9ms'],
+        ['12:41:55', 'INFO', 'info', 'reminder scheduled id=5521 at 2026-12-18 13:30'],
+        ['12:42:03', 'AMQP', 'mq', 'consumed appointment.updated id=5522'],
+        ['12:42:09', 'WARN', 'warn', 'slot lock contention doctor=87 waited 18ms'],
+        ['12:42:10', 'INFO', 'info', 'slot lock acquired doctor=87 2026-12-18 15:00'],
+        ['12:42:17', 'HTTP', 'http', 'GET /api/v1/slots?doctor=87&date=2026-12-18 200 16ms'],
+        ['12:42:25', 'HTTP', 'http', 'PATCH /api/v1/appointments/5522 200 29ms'],
+        ['12:42:31', 'AMQP', 'mq', 'published appointment.updated latency=4ms'],
+        ['12:42:38', 'INFO', 'info', 'reminders tick · 1 due · 1 sent'],
+        ['12:42:44', 'HTTP', 'http', 'GET /health 200 2ms'],
+        ['12:42:48', 'INFO', 'info', 'appointment-service healthy · rss 142MB'],
+      ],
+      live: [
+        ['HTTP', 'http', 'GET /health 200 2ms'],
+        ['AMQP', 'mq', 'consumed appointment.updated id=5522'],
+        ['INFO', 'info', 'slot cache refreshed · doctor=87 · 24 days'],
+        ['HTTP', 'http', 'GET /api/v1/slots?doctor=87&date=2026-12-18 200 13ms'],
+      ],
+    },
+    {
+      id: 'messages-manage-service', name: 'messages-manage-service', state: 'running', proc: 'node', shell: 'zsh',
+      short: 'bun run start:dev',
+      cmd: 'bash -c \'eval "$(fnm env --shell bash)"; fnm use 26; export TS_NODE_TRANSPILE_ONLY=true; exec bun run start:dev\'',
+      cwd: '/mnt/shared/Projects/telemed/messages-manage-service', rel: 'telemed/messages-manage-service', timeout: 15,
+      tagline: 'threads · messages · attachments',
+      logs: [
+        ['12:41:05', 'START', 'cmd', 'messages-manage-service → fnm use 26; exec bun run start:dev'],
+        ['12:41:06', 'EXEC', 'info', 'fnm use 26 → v26.13.0'],
+        ['12:41:07', 'INFO', 'info', 'watch mode · src/main.ts'],
+        ['12:41:09', 'READY', 'ok', 'listening on http://localhost:19020'],
+        ['12:41:10', 'READY', 'ok', 'messages-postgres connected · messages_manage'],
+        ['12:41:11', 'INFO', 'info', 'mongo gridfs bucket ready · attachments'],
+        ['12:41:14', 'HTTP', 'http', 'GET /health 200 4ms'],
+        ['12:41:21', 'AMQP', 'mq', 'consumed message.created queue=messages.inbound'],
+        ['12:41:22', 'INFO', 'info', 'thread 8f21 updated · delivery receipt queued'],
+        ['12:41:28', 'HTTP', 'http', 'GET /api/v1/threads?clinic=142 200 22ms'],
+        ['12:41:36', 'HTTP', 'http', 'POST /api/v1/messages 201 31ms'],
+        ['12:41:37', 'AMQP', 'mq', 'published message.notify latency=3ms'],
+        ['12:41:42', 'INFO', 'info', 'watch · no changes in src/'],
+        ['12:41:50', 'AMQP', 'mq', 'consumed message.read queue=messages.receipts'],
+        ['12:41:51', 'INFO', 'info', 'receipt stored · thread 8f21 · message 9c07'],
+        ['12:41:58', 'HTTP', 'http', 'GET /api/v1/threads/8f21 200 11ms'],
+        ['12:42:06', 'INFO', 'info', 'watch · no changes in src/'],
+        ['12:42:13', 'HTTP', 'http', 'POST /api/v1/attachments 201 67ms'],
+        ['12:42:14', 'INFO', 'info', 'gridfs upload complete · 248KB · scan clean'],
+        ['12:42:22', 'AMQP', 'mq', 'consumed message.created queue=messages.inbound'],
+        ['12:42:30', 'WARN', 'warn', 'slow query threads.findByClinic 188ms'],
+        ['12:42:31', 'INFO', 'info', 'index threads_clinic_updated_at used · 4ms'],
+        ['12:42:39', 'HTTP', 'http', 'GET /health 200 3ms'],
+        ['12:42:46', 'INFO', 'info', 'messages-manage-service healthy · rss 156MB'],
+      ],
+      live: [
+        ['HTTP', 'http', 'GET /health 200 3ms'],
+        ['INFO', 'info', 'watch · no changes in src/'],
+        ['AMQP', 'mq', 'consumed message.created queue=messages.inbound'],
+        ['INFO', 'info', 'receipt stored · thread 8f21 · message 9c07'],
+      ],
+    },
+    {
+      id: 'max-bot', name: 'max-bot', state: 'idle', proc: 'node', shell: 'zsh',
+      short: 'bun run start:dev',
+      cmd: 'bash -c \'eval "$(fnm env --shell bash)"; fnm use 20; export TS_NODE_TRANSPILE_ONLY=true; exec bun run start:dev\'',
+      cwd: '/mnt/shared/Projects/telemed/max-bot', rel: 'telemed/max-bot', timeout: 15,
+      tagline: 'max messenger bot · long polling',
+      logs: [
+        ['12:41:04', 'START', 'cmd', 'max-bot → fnm use 20; exec bun run start:dev'],
+        ['12:41:06', 'EXEC', 'info', 'fnm use 20 → v20.19.2'],
+        ['12:41:07', 'INFO', 'info', 'max-bot starting · long polling enabled'],
+        ['12:41:08', 'READY', 'ok', 'bot authorised · @telemed_max_bot'],
+        ['12:41:08', 'READY', 'ok', 'webhook consumer ready queue=max.events'],
+        ['12:41:15', 'INFO', 'info', 'long poll started · timeout 30s'],
+        ['12:41:38', 'INFO', 'info', 'command /start · user 4481 · chat 9012'],
+        ['12:41:52', 'INFO', 'info', 'callback appointment:today · user 4481'],
+        ['12:42:04', 'HTTP', 'http', 'GET /health 200 3ms'],
+        ['12:42:10', 'WARN', 'warn', 'SIGINT received · stopping long poll'],
+        ['12:42:10', 'INFO', 'info', 'webhook consumer closed · in-flight 0'],
+        ['12:42:11', 'STOP', 'cmd', 'max-bot stopped in 1.2s · shell returned to prompt'],
+        ['12:42:12', 'SH', 'dim', 'zsh 5.9 · /mnt/shared/Projects/telemed/max-bot'],
+        ['12:42:12', 'SH', 'prompt', 'max-bot % _'],
+      ],
+      live: [
+        ['INFO', 'info', 'long poll · 1 update received · chat 9012'],
+        ['INFO', 'info', 'command /status · user 4481 · reply sent'],
+        ['HTTP', 'http', 'GET /health 200 2ms'],
+      ],
+    },
+    {
+      id: 'core-client', name: 'core-client', state: 'running', proc: 'node', shell: 'zsh',
+      short: 'bun run dev',
+      cmd: 'bash -c \'eval "$(fnm env --shell bash)"; fnm use 22; export CORE_WS_URL="${CORE_WS_URL:-http://localhost:19000}"; exec bun run dev\'',
+      cwd: '/mnt/shared/Projects/telemed/core-client', rel: 'telemed/core-client', timeout: 15,
+      tagline: 'web client · dev server · proxy',
+      logs: [
+        ['12:41:05', 'START', 'cmd', 'core-client → fnm use 22; exec bun run dev'],
+        ['12:41:06', 'EXEC', 'info', 'fnm use 22 → v22.11.0'],
+        ['12:41:07', 'INFO', 'info', 'core-client dev server starting'],
+        ['12:41:08', 'READY', 'ok', 'dev server ready on http://localhost:3000'],
+        ['12:41:08', 'INFO', 'info', 'proxy /api → http://localhost:19000'],
+        ['12:41:08', 'INFO', 'info', 'proxy /ws → ws://localhost:19001'],
+        ['12:41:15', 'HTTP', 'http', 'GET / 200 38ms'],
+        ['12:41:18', 'HTTP', 'http', 'GET /appointments 200 84ms'],
+        ['12:41:19', 'WS', 'ws', 'gateway connected · /ws · id=c41e'],
+        ['12:41:27', 'HTTP', 'http', 'GET /api/v1/doctors?clinic=142 200 21ms'],
+        ['12:41:35', 'HTTP', 'http', 'POST /api/v1/calls/token 201 43ms'],
+        ['12:41:44', 'INFO', 'info', 'hmr update /src/routes/appointments.tsx'],
+        ['12:41:45', 'INFO', 'info', 'hmr applied in 41ms · no reload needed'],
+        ['12:41:53', 'HTTP', 'http', 'GET /schedule 200 52ms'],
+        ['12:42:02', 'WS', 'ws', 'gateway event appointment.updated · room call:8831'],
+        ['12:42:10', 'HTTP', 'http', 'GET /api/v1/patients/1042 200 15ms'],
+        ['12:42:18', 'HTTP', 'http', 'GET /appointments 200 66ms'],
+        ['12:42:26', 'WARN', 'warn', 'proxy retry /api/v1/schedule · first attempt timed out'],
+        ['12:42:27', 'HTTP', 'http', 'GET /api/v1/schedule/2026-12-18 200 29ms'],
+        ['12:42:35', 'INFO', 'info', 'hmr update /src/components/SlotPicker.tsx'],
+        ['12:42:36', 'INFO', 'info', 'hmr applied in 28ms · no reload needed'],
+        ['12:42:44', 'HTTP', 'http', 'GET /health 200 2ms'],
+        ['12:42:48', 'INFO', 'info', 'core-client dev server healthy · rss 121MB'],
+      ],
+      live: [
+        ['HTTP', 'http', 'GET /health 200 2ms'],
+        ['WS', 'ws', 'gateway ping · rtt=12ms'],
+        ['HTTP', 'http', 'GET /appointments 200 58ms'],
+        ['INFO', 'info', 'hmr · no changes in src/'],
+      ],
+    },
+    {
+      id: 'websocket-service', name: 'websocket-service', state: 'stopping', proc: 'node', shell: 'zsh',
+      short: 'bun run start',
+      cmd: 'bash -c \'eval "$(fnm env --shell bash)"; fnm use 22; export CORE_WS_URL="${CORE_WS_URL:-http://localhost:19000}"; exec bun run start\'',
+      cwd: '/mnt/shared/Projects/telemed/websocket-service', rel: 'telemed/websocket-service', timeout: 15,
+      slowStop: true, stoppingForSecs: 22, tagline: 'socket gateway · fan-out',
+      logs: [
+        ['12:41:05', 'START', 'cmd', 'websocket-service → fnm use 22; exec bun run start'],
+        ['12:41:06', 'EXEC', 'info', 'fnm use 22 → v22.11.0'],
+        ['12:41:07', 'READY', 'ok', 'listening on :19004 · ws path /ws'],
+        ['12:41:08', 'READY', 'ok', 'rabbitmq consumer ready queue=ws.fanout'],
+        ['12:41:12', 'WS', 'ws', 'client connected id=5c21 clinic=142'],
+        ['12:41:14', 'WS', 'ws', 'client connected id=7f3a transport=ws'],
+        ['12:41:19', 'WS', 'ws', 'client connected id=9b02 clinic=151'],
+        ['12:41:25', 'AMQP', 'mq', 'fan-out call:8831 → 2 sockets'],
+        ['12:41:31', 'WS', 'ws', 'client connected id=a410 clinic=142'],
+        ['12:41:38', 'WS', 'ws', 'ping id=5c21 rtt=9ms'],
+        ['12:41:44', 'WS', 'ws', 'client disconnected id=9b02 code=1000'],
+        ['12:41:52', 'AMQP', 'mq', 'fan-out appointment.updated → 3 sockets'],
+        ['12:42:01', 'WS', 'ws', 'client connected id=bb77 clinic=142'],
+        ['12:42:09', 'WS', 'ws', 'client connected id=c0d1 clinic=142'],
+        ['12:42:14', 'WS', 'ws', 'client connected id=dd43 clinic=142'],
+        ['12:42:18', 'WS', 'ws', 'client connected id=e118 clinic=142'],
+        ['12:42:21', 'WS', 'ws', 'client connected id=f632 clinic=142'],
+        ['12:42:24', 'WS', 'ws', 'client connected id=fa90 clinic=142'],
+        ['12:42:26', 'WS', 'ws', 'client connected id=fb31 clinic=142'],
+        ['12:42:28', 'INFO', 'info', 'SIGINT received · draining 14 sockets'],
+        ['12:42:29', 'WARN', 'warn', 'waiting for open connections to close (14)'],
+        ['12:42:34', 'WARN', 'warn', 'waiting for open connections to close (13)'],
+        ['12:42:39', 'WARN', 'warn', 'waiting for open connections to close (12)'],
+        ['12:42:44', 'WARN', 'warn', 'waiting for open connections to close (11)'],
+        ['12:42:49', 'WARN', 'warn', 'still draining · Ctrl+C again to force stop'],
+      ],
+      live: [
+        ['WARN', 'warn', 'waiting for open connections to close (10)'],
+        ['WS', 'ws', 'client disconnected id=5c21 code=1000'],
+        ['WARN', 'warn', 'still draining · Ctrl+C again to force stop'],
+      ],
+    },
+    {
+      id: 'datamart-integration', name: 'datamart-integration', state: 'missing', proc: 'node', shell: 'zsh',
+      short: 'bun run start:dev',
+      cmd: 'bash -c \'eval "$(fnm env --shell bash)"; fnm use 26; export TS_NODE_TRANSPILE_ONLY=true; exec bun run start:dev\'',
+      cwd: '/mnt/shared/Projects/telemed/datamart-integration', rel: 'telemed/datamart-integration', timeout: 15,
+      tagline: 'analytics sync · consumer',
+      logs: [
+        ['12:41:00', 'START', 'cmd', 'datamart-integration → fnm use 26; exec bun run start:dev'],
+        ['12:41:01', 'EXEC', 'info', 'fnm use 26 → v26.13.0'],
+        ['12:41:02', 'INFO', 'info', 'datamart-integration starting'],
+        ['12:41:03', 'READY', 'ok', 'rabbitmq consumer ready queue=datamart.sync'],
+        ['12:41:09', 'AMQP', 'mq', 'consumed appointment.updated id=5521'],
+        ['12:41:10', 'INFO', 'info', 'sync batch 1 · 12 rows · 248ms'],
+        ['12:41:14', 'WARN', 'warn', 'rabbitmq reconnect attempt 1/5'],
+        ['12:41:19', 'WARN', 'warn', 'connection lost · channel closed (320)'],
+        ['12:41:22', 'INFO', 'info', 'retrying in 2s'],
+        ['12:41:25', 'ERR', 'err', 'process exited with code 1'],
+        ['12:41:25', 'STOP', 'cmd', 'window closed · shell exited after `exit`'],
+        ['12:41:25', 'TMUX', 'warn', 'datamart-integration is missing from session telemed'],
+      ],
+      live: [
+        ['AMQP', 'mq', 'consumed appointment.updated id=5522'],
+        ['INFO', 'info', 'sync batch 2 · ok'],
+        ['HTTP', 'http', 'GET /health 200 2ms'],
+      ],
+    },
+  ];
+
+  const READY_TEXT = {
+    'infra': 'compose project telemed · 4 containers running',
+    'messages-db': 'messages-postgres and messages-mongo accepting connections',
+    'core': 'listening on http://localhost:19000',
+    'appointment-service': 'listening on http://localhost:19010',
+    'messages-manage-service': 'listening on http://localhost:19020',
+    'max-bot': 'bot authorised · webhook consumer ready',
+    'core-client': 'dev server ready on http://localhost:3000',
+    'websocket-service': 'listening on :19004 · ws path /ws',
+    'datamart-integration': 'rabbitmq consumer ready queue=datamart.sync',
+  };
+
+  const $ = (id) => document.getElementById(id);
+  const els = {
+    app: $('app'), summary: $('summary'), subSummary: $('subSummary'), clock: $('clock'),
+    helpBtn: $('helpBtn'), focusLabel: $('focusLabel'), serviceList: $('serviceList'),
+    stage: $('stage'), hero: $('hero'), heroIdx: $('heroIdx'), heroState: $('heroState'),
+    heroCwd: $('heroCwd'), heroName: $('heroName'), heroCmd: $('heroCmd'),
+    consoleDot: $('consoleDot'), lineCount: $('lineCount'), followBtn: $('followBtn'),
+    slowBanner: $('slowBanner'), consoleBody: $('consoleBody'), logs: $('logs'),
+    consolePrompt: $('consolePrompt'), promptSvc: $('promptSvc'), promptBuf: $('promptBuf'),
+    footFocus: $('footFocus'),
+    keybar: $('keybar'), keyLegend: $('keyLegend'), statusLine: $('statusLine'),
+    helpOverlay: $('helpOverlay'), helpDialog: $('helpDialog'), helpClose: $('helpClose'),
+    killOverlay: $('killOverlay'), killText: $('killText'), killConfirm: $('killConfirm'), killCancel: $('killCancel'),
+    attachOverlay: $('attachOverlay'), attachName: $('attachName'), attachMeta: $('attachMeta'),
+    attachLabel: $('attachLabel'), attachLogs: $('attachLogs'), attachPs1: $('attachPs1'),
+    attachBuf: $('attachBuf'), attachSession: $('attachSession'),
+    endedScreen: $('endedScreen'), endedKicker: $('endedKicker'), endedTitle: $('endedTitle'),
+    endedText: $('endedText'), endedMeta: $('endedMeta'), endedBtn: $('endedBtn'), endedBtnLabel: $('endedBtnLabel'),
+  };
+
+  const state = {
+    services: [], selected: 2, focus: 'services', interactive: false, attached: false,
+    helpOpen: false, killOpen: false, ended: null, buffer: '', status: null, statusTimer: null,
+    follow: true, scrollFromBottom: 0,
+  };
+  let uid = 0;
+  let applyingScroll = false;
+  let scrollGuardTimer = 0;
+
+  const pad2 = (n) => String(n).padStart(2, '0');
+
+  function nowT() {
+    const d = new Date();
+    return `${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
+  }
+  function esc(s) {
+    return String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  }
+  function clamp(n, lo, hi) { return Math.max(lo, Math.min(hi, n)); }
+
+  function makeServices() {
+    return INITIAL.map((s) => {
+      const copy = { ...s, logs: s.logs.map((l) => l.slice()), live: (s.live || []).map((l) => l.slice()), liveIdx: 0, timers: [] };
+      copy.op = s.state === 'stopping'
+        ? { since: Date.now() - (s.stoppingForSecs || 20) * 1000, restart: false, second: false }
+        : null;
+      copy.lastCmd = s.proc;
+      return copy;
+    });
+  }
+
+  const current = () => state.services[state.selected];
+  const stateKey = (svc) => svc.state;
+  const procLabel = (svc) => {
+    if (svc.state === 'running') return svc.proc;
+    if (svc.state === 'stopping') return svc.lastCmd || svc.proc;
+    if (svc.state === 'idle') return svc.shell || 'zsh';
+    if (svc.state === 'missing') return 'gone';
+    return '';
+  };
+  const elapsedSecs = (svc) => svc.op ? Math.max(0, Math.floor((Date.now() - svc.op.since) / 1000)) : 0;
+  const isSlow = (svc) => svc.state === 'stopping' && !!svc.op && elapsedSecs(svc) > svc.timeout;
+
+  function counts() {
+    const c = { running: 0, idle: 0, stopping: 0, missing: 0, unknown: 0 };
+    for (const s of state.services) c[s.state]++;
+    return c;
+  }
+
+  const GLYPH = { running: '●', idle: '○', stopping: '◐', missing: '✕', unknown: '?' };
+  function summaryHTML() {
+    const c = counts();
+    const parts = [];
+    if (c.running || !parts.length) parts.push(`<span class="sum-item sum-run"><i class="sg">●</i><b>${c.running}</b> running</span>`);
+    if (c.idle) parts.push(`<span class="sum-item sum-idle"><i class="sg">○</i><b>${c.idle}</b> idle</span>`);
+    if (c.stopping) parts.push(`<span class="sum-item sum-stop"><i class="sg">◐</i><b>${c.stopping}</b> stopping</span>`);
+    if (c.missing) parts.push(`<span class="sum-item sum-miss"><i class="sg">✕</i><b>${c.missing}</b> missing</span>`);
+    if (c.unknown) parts.push(`<span class="sum-item sum-unk"><i class="sg">?</i><b>${c.unknown}</b> unknown</span>`);
+    return parts.join('');
+  }
+
+  /* ---------- messages ---------- */
+  function setMsg(text, tone = 'info') {
+    if (state.statusTimer) clearTimeout(state.statusTimer);
+    state.status = { text, tone };
+    state.statusTimer = setTimeout(() => {
+      state.status = null;
+      state.statusTimer = null;
+      renderStatus();
+    }, 3200);
+    renderStatus();
+  }
+  function renderStatus() {
+    const has = !!state.status;
+    els.keybar.classList.toggle('has-msg', has);
+    els.statusLine.textContent = has ? state.status.text : '';
+    els.statusLine.dataset.tone = has ? state.status.tone : '';
+    els.statusLine.title = has ? state.status.text : '';
+  }
+
+  /* ---------- focus / legend ---------- */
+  function hintItem(key, label, hot, act, opt, quit) {
+    const cls = `hint${hot ? ' is-focus' : ''}${opt ? ' hint-opt' : ''}${quit ? ' hint-narrow' : ''}`;
+    const inner = `<kbd>${esc(key)}</kbd>${esc(label)}`;
+    return act
+      ? `<button class="${cls}" type="button" tabindex="-1" data-act="${esc(act)}">${inner}</button>`
+      : `<span class="${cls}">${inner}</span>`;
+  }
+  function renderLegend() {
+    let html = '';
+    if (state.interactive) {
+      html = [
+        hintItem('keys', '→ pane', true, null, true), hintItem('ctrl+c', 'stop', false, 'stop', true),
+        hintItem('alt+1–9', 'service', false, null, true), hintItem('esc', 'exit typing', false, 'exit'),
+      ].join('');
+    } else if (state.focus === 'preview') {
+      html = [
+        hintItem('j/k', 'scroll', false, null, true), hintItem('pgup/pgdn', 'page', false, null, true),
+        hintItem('home/end', 'top·follow', false, null, true), hintItem('enter', 'type', true, 'primary'),
+        hintItem('tab', 'services', false, 'tab'), hintItem('?', 'help', false, 'help', true), hintItem('q', 'quit', false, 'quit', false, true),
+      ].join('');
+    } else {
+      html = [
+        hintItem('1–9', 'select', false, null, true), hintItem('j/k', 'move', false, null, true),
+        hintItem('enter', 'attach', true, 'primary'), hintItem('s', 'start', false, 'start'),
+        hintItem('x', 'stop', false, 'stop'), hintItem('r', 'restart', false, 'restart'),
+        hintItem('tab', 'output', false, 'tab', true), hintItem('?', 'help', false, 'help', true),
+        hintItem('q', 'quit', false, 'quit', false, true),
+      ].join('');
+    }
+    els.keyLegend.innerHTML = html;
+  }
+
+  /* ---------- list / hero ---------- */
+  function renderServiceList(scrollActive) {
+    els.serviceList.innerHTML = state.services.map((svc, i) => {
+      const active = i === state.selected;
+      const slow = isSlow(svc);
+      const k = stateKey(svc);
+      const tag = k === 'unknown' ? '' : `[${procLabel(svc)}]${slow ? ' !' : ''}`;
+      const spoken = `${svc.name}, ${k}${tag ? ' ' + tag : ''}`;
+      return `<button class="svc${active ? ' is-active' : ''}${slow ? ' is-slow' : ''}" type="button" role="option" tabindex="-1" aria-selected="${active}" data-idx="${i}" title="${esc(svc.name)} — ${esc(svc.short)}" aria-label="${esc(spoken)}">
+        <span class="svc-num">${pad2(i + 1)}</span>
+        <span class="svc-glyph g-${k}" aria-hidden="true">${GLYPH[k]}</span>
+        <span class="svc-name">${esc(svc.name)}</span>
+        <span class="svc-tag${slow ? ' is-alert' : ''}">${esc(tag)}</span>
+      </button>`;
+    }).join('');
+    if (scrollActive) {
+      const act = els.serviceList.querySelector('.is-active');
+      if (act) {
+        if (window.matchMedia('(max-width: 980px)').matches) {
+          const left = act.offsetLeft - (els.serviceList.clientWidth - act.offsetWidth) / 2;
+          els.serviceList.scrollLeft = Math.max(0, left);
+        } else {
+          act.scrollIntoView({ block: 'nearest' });
+        }
+      }
+    }
+  }
+
+  function heroStateHTML(svc) {
+    const k = stateKey(svc);
+    const word = k === 'missing' ? 'missing' : k;
+    const proc = procLabel(svc);
+    const slow = isSlow(svc);
+    return `<span class="glyph g-${k}" aria-hidden="true">${GLYPH[k]}</span><span>${word}</span>${proc ? `<span class="proc">[${esc(proc)}]</span>` : ''}${slow ? '<span class="slow-word">· slow</span>' : ''}`;
+  }
+
+  function renderHero(swap) {
+    const svc = current();
+    els.heroIdx.textContent = pad2(state.selected + 1);
+    els.heroName.textContent = svc.name;
+    els.hero.style.setProperty('--len', String(svc.name.length));
+    els.heroState.innerHTML = heroStateHTML(svc);
+    els.heroCwd.textContent = svc.rel;
+    els.heroCwd.title = svc.cwd;
+    els.heroCmd.textContent = svc.cmd;
+    els.heroCmd.title = svc.cmd;
+    if (swap) {
+      els.hero.classList.remove('is-swapping');
+      void els.hero.offsetWidth;
+      els.hero.classList.add('is-swapping');
+    }
+  }
+
+  /* ---------- logs / console ---------- */
+  function logsHTML(svc) {
+    if (svc.state === 'missing') {
+      return `<div class="console-empty">
+        <span class="empty-mark">missing</span>
+        <div class="empty-title">Window is gone.</div>
+        <p class="empty-text">${esc(svc.name)} was closed in tmux, or the session was killed. Press <b>s</b> to recreate its window and start it again.</p>
+        <button class="empty-btn" type="button" tabindex="-1" data-action="start">Recreate &amp; start <kbd>s</kbd></button>
+      </div>`;
+    }
+    if (svc.state === 'unknown') {
+      return `<div class="console-empty">
+        <span class="empty-mark">unknown</span>
+        <div class="empty-title">Can’t reach tmux.</div>
+        <p class="empty-text">The poller will keep trying. Status returns as soon as tmux answers again.</p>
+      </div>`;
+    }
+    return svc.logs.map(([t, tag, cls, msg]) => {
+      const extra = cls === 'prompt' ? ' is-prompt' : cls === 'warn' ? ' is-warn' : cls === 'err' ? ' is-err' : cls === 'cmd' ? ' is-cmd' : '';
+      return `<div class="log-line${extra}"><span class="lt">${esc(t)}</span><span class="ltag c-${esc(cls)}">${esc(tag)}</span><span class="lmsg">${esc(msg)}</span></div>`;
+    }).join('');
+  }
+
+  function renderLogs() {
+    const svc = current();
+    els.consoleBody.classList.toggle('is-empty', svc.state === 'missing' || svc.state === 'unknown');
+    els.logs.innerHTML = logsHTML(svc);
+    applyScroll();
+  }
+
+  function viewportLines() {
+    return Math.max(1, Math.floor(els.consoleBody.clientHeight / 21));
+  }
+  function applyScroll() {
+    const svc = current();
+    if (svc.state === 'missing' || svc.state === 'unknown') return;
+    const vp = viewportLines();
+    const max = Math.max(0, svc.logs.length - vp);
+    if (state.follow) {
+      state.scrollFromBottom = 0;
+      els.consoleBody.scrollTop = els.consoleBody.scrollHeight;
+    } else {
+      state.scrollFromBottom = clamp(state.scrollFromBottom, 0, max);
+      const y = els.consoleBody.scrollHeight - els.consoleBody.clientHeight - state.scrollFromBottom * 21;
+      els.consoleBody.scrollTop = Math.max(0, y);
+    }
+    applyingScroll = true;
+    clearTimeout(scrollGuardTimer);
+    scrollGuardTimer = setTimeout(() => { applyingScroll = false; }, 100);
+  }
+  function updateFollowUI() {
+    els.followBtn.innerHTML = state.follow ? 'following' : '<span class="follow-scrolled">scrolled · </span>End to follow';
+    els.followBtn.classList.toggle('is-off', !state.follow);
+    els.followBtn.setAttribute('aria-pressed', String(state.follow));
+  }
+  function scrollBy(delta) {
+    const svc = current();
+    if (svc.state === 'missing' || svc.state === 'unknown') return;
+    const vp = viewportLines();
+    const max = Math.max(0, svc.logs.length - vp);
+    if (delta > 0) {
+      state.follow = false;
+      state.scrollFromBottom = clamp(state.scrollFromBottom + delta, 0, max);
+    } else {
+      state.scrollFromBottom = clamp(state.scrollFromBottom + delta, 0, max);
+    }
+    applyScroll();
+    updateFollowUI();
+  }
+  function scrollHome() {
+    const svc = current();
+    if (svc.state === 'missing' || svc.state === 'unknown') return;
+    state.follow = false;
+    state.scrollFromBottom = Math.max(0, svc.logs.length - viewportLines());
+    applyScroll();
+    updateFollowUI();
+  }
+  function scrollEnd() {
+    state.follow = true;
+    state.scrollFromBottom = 0;
+    applyScroll();
+    updateFollowUI();
+  }
+
+  function renderStageChrome() {
+    const svc = current();
+    const k = stateKey(svc);
+    els.stage.classList.toggle('is-preview', state.focus === 'preview');
+    els.stage.classList.toggle('is-interactive', state.interactive);
+    els.app.classList.toggle('focus-preview', state.focus === 'preview');
+    els.focusLabel.textContent = state.focus === 'services' ? 'services' : 'output';
+    els.consoleDot.className = `live-dot g-${k}`;
+    els.lineCount.textContent = (k === 'missing' || k === 'unknown') ? 'no window' : `${svc.logs.length} lines`;
+    updateFollowUI();
+    const slow = isSlow(svc);
+    els.slowBanner.hidden = !slow;
+    if (slow) {
+      els.slowBanner.innerHTML = `<span class="slow-mark">slow stop</span><span>still running after <b>${elapsedSecs(svc)}s</b> — press <kbd>x</kbd> or <kbd>r</kbd> to send Ctrl+C again</span><button class="slow-btn" type="button" tabindex="-1" data-action="stopAgain">Send Ctrl+C again</button>`;
+    }
+    els.consolePrompt.hidden = !(state.interactive && !state.attached);
+    els.promptSvc.textContent = `${svc.name} ›`;
+    els.promptBuf.textContent = state.buffer;
+    els.app.classList.toggle('is-typing', state.interactive);
+    els.footFocus.textContent = state.interactive ? 'typing' : (state.focus === 'preview' ? 'output' : 'services');
+  }
+
+  function renderAll(opts = {}) {
+    els.summary.innerHTML = summaryHTML();
+    els.subSummary.innerHTML = summaryHTML();
+    renderServiceList(!!opts.scrollActive);
+    renderHero(!!opts.swap);
+    renderStageChrome();
+    renderLegend();
+    renderLogs();
+    renderStatus();
+    renderOverlays();
+  }
+
+  function renderFocusUI() {
+    renderStageChrome();
+    renderServiceList(false);
+    renderLegend();
+    renderAttachedChrome();
+  }
+  function setFocus(f) {
+    if (state.focus === f) return;
+    state.focus = f;
+    renderFocusUI();
+  }
+
+  /* ---------- service actions ---------- */
+  function clearTimers(svc) {
+    for (const t of svc.timers) clearTimeout(t);
+    svc.timers = [];
+  }
+  function appendLog(svc, t, tag, cls, msg) {
+    svc.logs.push([t, tag, cls, msg]);
+  }
+  function refreshAfterServiceChange(svc) {
+    if (state.attached) {
+      renderAll();
+      return;
+    }
+    els.summary.innerHTML = summaryHTML();
+    els.subSummary.innerHTML = summaryHTML();
+    renderServiceList(false);
+    renderHero(false);
+    renderLogs();
+    renderStageChrome();
+    renderOverlays();
+    if (state.attached) renderAttachedChrome();
+  }
+
+  function select(idx, opts = {}) {
+    idx = clamp(idx, 0, state.services.length - 1);
+    if (idx === state.selected) {
+      renderFocusUI();
+      return;
+    }
+    state.selected = idx;
+    if (!opts.keepInteractive) state.interactive = false;
+    state.buffer = '';
+    state.follow = true;
+    state.scrollFromBottom = 0;
+    renderAll({ swap: true, scrollActive: true });
+  }
+
+  function scheduleStopTimers(svc) {
+    clearTimers(svc);
+    const op = svc.op;
+    if (!op || svc.state !== 'stopping') return;
+    if (op.second) {
+      svc.timers.push(setTimeout(() => finishStop(svc, op), 850));
+      return;
+    }
+    if (svc.slowStop) {
+      svc.timers.push(setTimeout(() => {
+        if (svc.state !== 'stopping' || svc.op !== op || op.second) return;
+        op.since = Date.now() - (svc.timeout * 1000 + 1000);
+        setMsg(`${svc.name} still running after ${svc.timeout + 1}s, press x or r to send Ctrl+C again`);
+        refreshAfterServiceChange(svc);
+      }, 3000));
+    } else {
+      svc.timers.push(setTimeout(() => finishStop(svc, op), 1000));
+    }
+  }
+
+  function finishStop(svc, op) {
+    if (svc.state !== 'stopping' || svc.op !== op) return;
+    clearTimers(svc);
+    const restart = op.restart;
+    svc.state = 'idle';
+    svc.op = null;
+    appendLog(svc, nowT(), 'STOP', 'cmd', `${svc.name} stopped · shell returned to prompt`);
+    if (restart) {
+      startService(svc, { fromRestart: true });
+    } else {
+      setMsg(`${svc.name}: stopped`, 'good');
+      refreshAfterServiceChange(svc);
+    }
+  }
+
+  function startService(svc, opts = {}) {
+    const wasMissing = svc.state === 'missing';
+    clearTimers(svc);
+    svc.op = null;
+    svc.state = 'running';
+    if (wasMissing) {
+      appendLog(svc, nowT(), 'TMUX', 'info', `${svc.name} window recreated in session telemed`);
+    }
+    appendLog(svc, nowT(), 'START', 'cmd', `${svc.name} → ${svc.short}`);
+    const readyTimer = setTimeout(() => {
+      if (svc.state === 'running') {
+        appendLog(svc, nowT(), 'READY', 'ok', READY_TEXT[svc.id] || `${svc.name} ready`);
+        refreshAfterServiceChange(svc);
+      }
+    }, 650);
+    svc.timers.push(readyTimer);
+    setMsg(`${svc.name}: start sent`, 'info');
+    refreshAfterServiceChange(svc);
+    if (opts.fromRestart) {
+      // The start message from the real app is the same; keep one clear status line.
+      setMsg(`${svc.name}: restart sent`, 'info');
+    }
+  }
+
+  function handleStart() {
+    const svc = current();
+    if (svc.state === 'running' || svc.state === 'stopping') return setMsg('already running');
+    if (svc.state === 'unknown') return setMsg('tmux unreachable');
+    startService(svc);
+  }
+
+  function handleStop() {
+    const svc = current();
+    if (svc.state === 'idle' || svc.state === 'missing') return setMsg('not running');
+    if (svc.state === 'unknown') return setMsg('tmux unreachable');
+    const now = Date.now();
+    if (svc.state === 'running') {
+      svc.lastCmd = svc.proc;
+      svc.state = 'stopping';
+      svc.op = { since: now, restart: false, second: false };
+      appendLog(svc, nowT(), 'SIGNAL', 'warn', `Ctrl+C sent to ${svc.name} [${svc.proc}]`);
+      scheduleStopTimers(svc);
+      refreshAfterServiceChange(svc);
+      return;
+    }
+    // Already stopping: a second press always sends another Ctrl+C.
+    const wasSlow = isSlow(svc);
+    const restart = svc.op ? svc.op.restart : false;
+    svc.op = { since: now, restart, second: wasSlow || !!(svc.op && svc.op.second) };
+    appendLog(svc, nowT(), 'SIGNAL', 'warn', `Ctrl+C sent again to ${svc.name}`);
+    scheduleStopTimers(svc);
+    setMsg(`Ctrl+C sent again to ${svc.name}`);
+    refreshAfterServiceChange(svc);
+  }
+
+  function handleRestart() {
+    const svc = current();
+    if (svc.state === 'unknown') return setMsg('tmux unreachable');
+    if (svc.state === 'missing' || svc.state === 'idle') {
+      startService(svc);
+      return;
+    }
+    const now = Date.now();
+    if (svc.state === 'running') {
+      svc.lastCmd = svc.proc;
+      svc.state = 'stopping';
+      svc.op = { since: now, restart: true, second: false };
+      appendLog(svc, nowT(), 'SIGNAL', 'warn', `Ctrl+C sent to ${svc.name} · restart queued`);
+      scheduleStopTimers(svc);
+      refreshAfterServiceChange(svc);
+      return;
+    }
+    // Stopping: send another Ctrl+C; on a slow stop this one forces the shutdown.
+    const wasSlow = isSlow(svc);
+    const second = wasSlow || !!(svc.op && svc.op.second);
+    svc.op = { since: now, restart: true, second };
+    appendLog(svc, nowT(), 'SIGNAL', 'warn', `Ctrl+C sent again to ${svc.name} · restart queued`);
+    scheduleStopTimers(svc);
+    setMsg(`restart queued for ${svc.name}`);
+    refreshAfterServiceChange(svc);
+  }
+
+  function primaryAction() {
+    if (state.focus === 'services') openAttach();
+    else enterInteractive();
+  }
+
+  /* ---------- interactive preview ---------- */
+  function enterInteractive() {
+    const svc = current();
+    if (svc.state === 'missing') return setMsg('service is missing: press s to recreate it');
+    if (svc.state === 'unknown') return setMsg('tmux unreachable');
+    state.interactive = true;
+    state.buffer = '';
+    state.follow = true;
+    state.scrollFromBottom = 0;
+    setMsg('interactive preview: keys go to pane, Esc exits');
+    renderFocusUI();
+    renderLogs();
+  }
+  function leaveInteractive(msg) {
+    state.interactive = false;
+    state.buffer = '';
+    if (msg) setMsg(msg);
+    renderFocusUI();
+  }
+  function sendTypedLine(svc, text) {
+    appendLog(svc, nowT(), '$', 'prompt', text);
+    state.follow = true;
+    state.scrollFromBottom = 0;
+  }
+  function handleInteractiveKey(e) {
+    const key = e.key;
+    const ctrl = e.ctrlKey || e.metaKey;
+    if (key === 'Escape' || (ctrl && key.toLowerCase() === 'q')) {
+      e.preventDefault();
+      leaveInteractive('interactive preview closed');
+      return;
+    }
+    if (ctrl && key.toLowerCase() === 'c') {
+      e.preventDefault();
+      handleStop();
+      state.buffer = '';
+      els.promptBuf.textContent = '';
+      setTimeout(() => { if (state.interactive) { els.promptBuf.textContent = state.buffer; renderStageChrome(); } }, 0);
+      return;
+    }
+    if (e.altKey && /^[1-9]$/.test(key)) {
+      e.preventDefault();
+      const idx = Number(key) - 1;
+      if (idx < state.services.length) {
+        const stay = true;
+        state.buffer = '';
+        select(idx, { keepInteractive: stay });
+        if (current().state === 'missing' || current().state === 'unknown') leaveInteractive('service has no pane to type into');
+      }
+      return;
+    }
+    if (e.altKey) return;
+    const svc = current();
+    if (svc.state === 'missing' || svc.state === 'unknown') { leaveInteractive('service has no pane to type into'); return; }
+    if (key === 'Enter') {
+      e.preventDefault();
+      sendTypedLine(svc, state.buffer);
+      state.buffer = '';
+      els.promptBuf.textContent = '';
+      renderLogs();
+      renderStageChrome();
+      return;
+    }
+    if (key === 'Backspace') {
+      e.preventDefault();
+      state.buffer = state.buffer.slice(0, -1);
+      els.promptBuf.textContent = state.buffer;
+      return;
+    }
+    if (key === 'Tab') {
+      e.preventDefault();
+      state.buffer += '  ';
+      els.promptBuf.textContent = state.buffer;
+      return;
+    }
+    if (key.length === 1 && !ctrl) {
+      e.preventDefault();
+      state.buffer += key;
+      els.promptBuf.textContent = state.buffer;
+    }
+  }
+
+  /* ---------- attach ---------- */
+  function openAttach() {
+    const svc = current();
+    if (svc.state === 'missing') return setMsg('service is missing: press s to recreate it');
+    if (svc.state === 'unknown') return setMsg('tmux unreachable');
+    state.attached = true;
+    state.interactive = false;
+    state.buffer = '';
+    state.follow = true;
+    state.scrollFromBottom = 0;
+    renderStageChrome();
+    renderLegend();
+    renderOverlays();
+  }
+  function closeAttach(msg) {
+    state.attached = false;
+    state.buffer = '';
+    renderOverlays();
+    setMsg(msg || 'detached from telemed');
+  }
+  function renderAttachedChrome() {
+    if (!state.attached) return;
+    const svc = current();
+    els.attachName.textContent = svc.name;
+    els.attachMeta.textContent = `telemed · window ${state.selected + 1} of ${state.services.length} · ${stateKey(svc)} [${procLabel(svc)}]`;
+    els.attachLabel.textContent = `state telemed:${svc.name} · ${svc.rel} · press Ctrl+q to return to tux`;
+    els.attachPs1.textContent = `${svc.name} $`;
+    els.attachBuf.textContent = state.buffer;
+    els.attachLogs.innerHTML = logsHTML(svc);
+    els.attachLogs.scrollTop = els.attachLogs.scrollHeight;
+    const tabs = state.services.map((s, i) => `${i === state.selected ? `${i}:${s.name}*` : `${i}:${s.name}`}`).join(' ');
+    els.attachSession.textContent = `[telemed] ${tabs}  attached`;
+  }
+  function handleAttachedKey(e) {
+    const key = e.key;
+    const ctrl = e.ctrlKey || e.metaKey;
+    if ((ctrl && key.toLowerCase() === 'q') || key === 'Escape') {
+      e.preventDefault();
+      closeAttach();
+      return;
+    }
+    if (ctrl && key.toLowerCase() === 'c') {
+      e.preventDefault();
+      state.buffer = '';
+      handleStop();
+      els.attachBuf.textContent = '';
+      return;
+    }
+    if (e.altKey && /^[1-9]$/.test(key)) {
+      e.preventDefault();
+      const idx = Number(key) - 1;
+      if (idx < state.services.length && idx !== state.selected) {
+        state.buffer = '';
+        state.follow = true;
+        state.scrollFromBottom = 0;
+        state.selected = idx;
+        renderAll({ swap: true });
+      }
+      return;
+    }
+    if (e.altKey || ctrl) return;
+    const svc = current();
+    if (svc.state === 'missing' || svc.state === 'unknown') return;
+    if (key === 'Enter') {
+      e.preventDefault();
+      sendTypedLine(svc, state.buffer);
+      state.buffer = '';
+      renderAttachedChrome();
+      return;
+    }
+    if (key === 'Backspace') {
+      e.preventDefault();
+      state.buffer = state.buffer.slice(0, -1);
+      els.attachBuf.textContent = state.buffer;
+      return;
+    }
+    if (key === 'Tab') {
+      e.preventDefault();
+      state.buffer += '  ';
+      els.attachBuf.textContent = state.buffer;
+      return;
+    }
+    if (key.length === 1) {
+      e.preventDefault();
+      state.buffer += key;
+      els.attachBuf.textContent = state.buffer;
+    }
+  }
+
+  /* ---------- overlays / ended ---------- */
+  function openHelp() {
+    state.helpOpen = true;
+    renderOverlays();
+  }
+  function closeHelp() {
+    state.helpOpen = false;
+    renderOverlays();
+  }
+  function openKill() {
+    state.killOpen = true;
+    renderOverlays();
+  }
+  function cancelKill() {
+    state.killOpen = false;
+    renderOverlays();
+    setMsg('kill cancelled');
+  }
+  function confirmKill() {
+    state.killOpen = false;
+    quitApp('kill');
+  }
+  function quitApp(kind) {
+    for (const svc of state.services) clearTimers(svc);
+    if (kind === 'kill') {
+      for (const svc of state.services) {
+        svc.state = 'missing';
+        svc.op = null;
+        svc.logs = [];
+      }
+    }
+    state.ended = kind;
+    state.helpOpen = false;
+    state.killOpen = false;
+    state.interactive = false;
+    state.attached = false;
+    state.buffer = '';
+    state.status = null;
+    if (state.statusTimer) clearTimeout(state.statusTimer);
+    renderEnded();
+    renderOverlays();
+  }
+  function renderEnded() {
+    if (!state.ended) return;
+    const n = state.services.length;
+    if (state.ended === 'quit') {
+      els.endedKicker.textContent = 'tui closed';
+      els.endedTitle.textContent = 'tux closed.';
+      els.endedText.textContent = 'Nothing was stopped. Your services keep running inside tmux, exactly as you left them.';
+      els.endedMeta.textContent = `session telemed · ${summaryPlain()} · relaunching reconciles the existing session and starts nothing twice.`;
+      els.endedBtnLabel.textContent = 'Open tux again';
+    } else {
+      els.endedKicker.textContent = 'session killed';
+      els.endedTitle.textContent = 'Session killed.';
+      els.endedText.textContent = `telemed and all ${n} tmux windows are gone. Nothing is left running.`;
+      els.endedMeta.textContent = 'relaunching creates a fresh session from tux.yaml.';
+      els.endedBtnLabel.textContent = 'Relaunch tux';
+    }
+  }
+  function summaryPlain() {
+    const c = counts();
+    const parts = [`${c.running} running`];
+    if (c.idle) parts.push(`${c.idle} idle`);
+    if (c.stopping) parts.push(`${c.stopping} stopping`);
+    if (c.missing) parts.push(`${c.missing} missing`);
+    if (c.unknown) parts.push(`${c.unknown} unknown`);
+    return parts.join(' · ');
+  }
+  function relaunch() {
+    state.services = makeServices();
+    state.selected = 2;
+    state.focus = 'services';
+    state.interactive = false;
+    state.attached = false;
+    state.helpOpen = false;
+    state.killOpen = false;
+    state.ended = null;
+    state.buffer = '';
+    state.status = null;
+    state.statusTimer = null;
+    state.follow = true;
+    state.scrollFromBottom = 0;
+    renderAll({ swap: true, scrollActive: true });
+  }
+  function renderOverlays() {
+    els.helpOverlay.hidden = !state.helpOpen;
+    els.killOverlay.hidden = !state.killOpen;
+    if (state.killOpen) els.killText.textContent = `This closes session telemed and all ${state.services.length} tmux windows. Their processes will not keep running.`;
+    els.attachOverlay.hidden = !state.attached;
+    if (state.attached) renderAttachedChrome();
+    els.endedScreen.hidden = !state.ended;
+  }
+
+  /* ---------- keys ---------- */
+  function handleNormalKey(e) {
+    const key = e.key;
+    const ctrl = e.ctrlKey || e.metaKey;
+    if (e.metaKey || e.altKey) return;
+    if (ctrl && key.toLowerCase() === 'c') {
+      const sel = window.getSelection && String(window.getSelection());
+      if (sel) return; // let people copy text from the log
+      e.preventDefault();
+      setMsg('q quits, x stops the selected service');
+      return;
+    }
+    if (ctrl) return;
+
+    switch (key) {
+      case 'q': e.preventDefault(); quitApp('quit'); return;
+      case '?': e.preventDefault(); openHelp(); return;
+      case 'X': e.preventDefault(); openKill(); return;
+      case 'Tab': e.preventDefault(); setFocus(state.focus === 'services' ? 'preview' : 'services'); return;
+      case 'Escape': e.preventDefault(); if (state.focus === 'preview') setFocus('services'); return;
+      case 'j': case 'ArrowDown':
+        e.preventDefault();
+        if (state.focus === 'services') select(state.selected + 1);
+        else scrollBy(-1);
+        return;
+      case 'k': case 'ArrowUp':
+        e.preventDefault();
+        if (state.focus === 'services') select(state.selected - 1);
+        else scrollBy(1);
+        return;
+      case 'Enter': e.preventDefault(); primaryAction(); return;
+      case 's': e.preventDefault(); handleStart(); return;
+      case 'x': e.preventDefault(); handleStop(); return;
+      case 'r': e.preventDefault(); handleRestart(); return;
+      case 'PageUp': e.preventDefault(); scrollBy(viewportLines()); return;
+      case 'PageDown': e.preventDefault(); scrollBy(-viewportLines()); return;
+      case 'Home': e.preventDefault(); scrollHome(); return;
+      case 'End': e.preventDefault(); scrollEnd(); return;
+      default:
+        if (/^[1-9]$/.test(key)) {
+          e.preventDefault();
+          const idx = Number(key) - 1;
+          if (idx < state.services.length) select(idx);
+        }
+    }
+  }
+
+  document.addEventListener('keydown', (e) => {
+    if (state.ended) {
+      if (e.key === 'Enter') { e.preventDefault(); relaunch(); }
+      return;
+    }
+    if (state.helpOpen) {
+      if (e.metaKey || e.altKey) return;
+      e.preventDefault();
+      closeHelp();
+      return;
+    }
+    if (state.killOpen) {
+      if (e.metaKey || e.altKey) return;
+      e.preventDefault();
+      if (e.key === 'y' || e.key === 'Y') confirmKill();
+      else cancelKill();
+      return;
+    }
+    if (state.attached) { handleAttachedKey(e); return; }
+    if (state.interactive) { handleInteractiveKey(e); return; }
+    handleNormalKey(e);
+  });
+
+  /* ---------- mouse / clicks ---------- */
+  function bindClick(el, fn) {
+    el.addEventListener('click', (e) => {
+      fn(e);
+      if (el && typeof el.blur === 'function') el.blur();
+    });
+  }
+  els.serviceList.addEventListener('click', (e) => {
+    const btn = e.target.closest('.svc');
+    if (!btn) return;
+    const idx = Number(btn.dataset.idx);
+    if (state.interactive) leaveInteractive(null);
+    state.focus = 'services';
+    select(idx);
+  });
+  els.consoleBody.addEventListener('click', (e) => {
+    const act = e.target.closest('[data-action]');
+    if (act) {
+      if (act.dataset.action === 'start') handleStart();
+      return;
+    }
+    setFocus('preview');
+  });
+  els.consoleBody.addEventListener('scroll', () => {
+    if (applyingScroll || state.ended || state.helpOpen || state.killOpen || state.attached) return;
+    const svc = current();
+    if (svc.state === 'missing' || svc.state === 'unknown') return;
+    const body = els.consoleBody;
+    const maxY = Math.max(0, body.scrollHeight - body.clientHeight);
+    const maxLines = Math.max(0, svc.logs.length - viewportLines());
+    if (body.scrollTop >= maxY - 2) {
+      // A native scroll to the very bottom keeps the "End to follow" marker; End or the
+      // follow button re-enables follow explicitly, so rotating the device cannot flip it.
+      state.scrollFromBottom = 0;
+    } else {
+      state.follow = false;
+      state.scrollFromBottom = clamp(Math.ceil((maxY - body.scrollTop) / 21), 0, maxLines);
+    }
+    updateFollowUI();
+  });
+  els.consoleBody.addEventListener('wheel', (e) => {
+    if (state.ended || state.helpOpen || state.killOpen || state.attached) return;
+    e.preventDefault();
+    if (state.interactive) return;
+    if (!e.deltaY) return;
+    if (state.focus !== 'preview') {
+      state.focus = 'preview';
+      renderFocusUI();
+    }
+    scrollBy(e.deltaY < 0 ? 3 : -3);
+  }, { passive: false });
+  els.slowBanner.addEventListener('click', (e) => {
+    if (e.target.closest('[data-action="stopAgain"]')) handleStop();
+  });
+  els.followBtn.addEventListener('click', () => { scrollEnd(); els.followBtn.blur(); });
+  bindClick(els.helpBtn, openHelp);
+  bindClick(els.helpClose, closeHelp);
+  els.helpOverlay.addEventListener('click', (e) => { if (e.target === els.helpOverlay) closeHelp(); });
+  bindClick(els.killCancel, cancelKill);
+  bindClick(els.killConfirm, confirmKill);
+  els.killOverlay.addEventListener('click', (e) => { if (e.target === els.killOverlay) cancelKill(); });
+  els.keyLegend.addEventListener('click', (e) => {
+    const b = e.target.closest('[data-act]');
+    if (!b) return;
+    const act = b.dataset.act;
+    if (b.blur) b.blur();
+    if (act === 'primary') primaryAction();
+    else if (act === 'start') handleStart();
+    else if (act === 'stop') handleStop();
+    else if (act === 'restart') handleRestart();
+    else if (act === 'tab') setFocus(state.focus === 'services' ? 'preview' : 'services');
+    else if (act === 'help') openHelp();
+    else if (act === 'quit') quitApp('quit');
+    else if (act === 'exit') leaveInteractive('interactive preview closed');
+  });
+  bindClick(els.endedBtn, relaunch);
+  els.attachOverlay.addEventListener('wheel', (e) => {
+    // Wheel is handled by the log container's native scroll while attached.
+    e.stopPropagation();
+  }, { passive: true });
+
+  /* ---------- clock, slow state, live tail ---------- */
+  function tick() {
+    const d = new Date();
+    els.clock.textContent = `${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
+    els.clock.setAttribute('datetime', d.toISOString());
+    if (state.ended) return;
+    const svc = current();
+    if (state.attached) {
+      renderStageChrome();
+      if (state.helpOpen === false && state.killOpen === false) renderAttachedChrome();
+    } else if (svc.state === 'stopping') {
+      // Keep the elapsed seconds in the slow banner and list indicator current.
+      renderStageChrome();
+      renderServiceList(false);
+    }
+    if (state.killOpen) {
+      // Nothing to tick inside the confirmation.
+    }
+  }
+
+  function liveTick() {
+    if (state.ended || state.helpOpen || state.killOpen) return;
+    const svc = current();
+    if (svc.state !== 'running' || !svc.live.length) return;
+    const [tag, cls, msg] = svc.live[svc.liveIdx % svc.live.length];
+    svc.liveIdx++;
+    appendLog(svc, nowT(), tag, cls, msg);
+    if (state.attached) {
+      renderAttachedChrome();
+    } else {
+      renderLogs();
+      els.lineCount.textContent = `${svc.logs.length} lines`;
+    }
+  }
+
+  /* ---------- boot ---------- */
+  state.services = makeServices();
+  renderAll({ swap: false, scrollActive: true });
+  setTimeout(() => { renderLogs(); }, 60); // refit after fonts settle
+  if (document.fonts && document.fonts.ready) {
+    document.fonts.ready.then(() => {
+      if (state.ended) return;
+      renderServiceList(true);
+      renderLogs();
+    });
+  }
+  let resizeRaf = 0;
+  window.addEventListener('resize', () => {
+    cancelAnimationFrame(resizeRaf);
+    resizeRaf = requestAnimationFrame(() => {
+      if (state.ended) return;
+      renderServiceList(true);
+      renderLogs();
+    });
+  });
+  setInterval(tick, 1000);
+  tick();
+  setInterval(liveTick, 6500);
+})();
+</script>
+</body>
+</html>

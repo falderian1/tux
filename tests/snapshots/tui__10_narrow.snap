@@ -1,0 +1,14 @@
+---
+source: tests/tui.rs
+expression: self.screen()
+---
+" tux │ demo   ●1  ○1  ✕1         ? help "
+"╔══════════════════════════════════════╗"
+"║                                      ║"
+"║ 02/03  ○ idle [zsh]              tmp ║"
+"║ beta                                 ║"
+"║  cmd  npm run dev                    ║"
+"║                                      ║"
+"║                                      ║"
+"╚══════════════════════════════════════╝"
+" kill cancelled            session demo "
