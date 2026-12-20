@@ -1,1 +1,0 @@
-/mnt/shared/Projects/ai-apps/tux/target/release/libtux.rlib: /mnt/shared/Projects/ai-apps/tux/src/app.rs /mnt/shared/Projects/ai-apps/tux/src/config.rs /mnt/shared/Projects/ai-apps/tux/src/lib.rs /mnt/shared/Projects/ai-apps/tux/src/poller.rs /mnt/shared/Projects/ai-apps/tux/src/state.rs /mnt/shared/Projects/ai-apps/tux/src/tmux.rs /mnt/shared/Projects/ai-apps/tux/src/ui.rs

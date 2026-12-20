@@ -1,1 +1,0 @@
-{"$message_type":"unused_extern","lint_level":"force-warn","unused_extern_names":["ansi_to_tui","anyhow","clap","ratatui","serde","serde_yaml_ng"]}
