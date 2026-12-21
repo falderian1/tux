@@ -8,7 +8,17 @@ pub enum ServiceState {
     Missing,
     Idle,
     Running(String),
+    Crashed(i32),
     Unknown,
+}
+
+/// Map a command's recorded exit code to the state shown while its shell is
+/// back at the prompt. Ctrl+C (130) is an intentional stop, not a crash.
+pub fn state_from_exit(code: i32) -> ServiceState {
+    match code {
+        0 | 130 => ServiceState::Idle,
+        code => ServiceState::Crashed(code),
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -88,7 +98,7 @@ pub fn advance(
     match op {
         Op::None => (observed, Op::None, vec![]),
         Op::Stopping { since, restart } => match observed {
-            ServiceState::Idle => {
+            ServiceState::Idle | ServiceState::Crashed(_) => {
                 if restart {
                     (ServiceState::Idle, Op::None, vec![Action::Start])
                 } else {
@@ -125,8 +135,9 @@ pub fn restart_key(state: &ServiceState, _op: Op, now: Instant) -> (Op, Vec<Acti
             },
             vec![Action::SendCtrlC],
         ),
-        ServiceState::Idle => (Op::None, vec![Action::Start]),
-        ServiceState::Missing => (Op::None, vec![Action::Start]),
+        ServiceState::Idle | ServiceState::Missing | ServiceState::Crashed(_) => {
+            (Op::None, vec![Action::Start])
+        }
         ServiceState::Unknown => (_op, vec![]),
     }
 }
@@ -144,8 +155,9 @@ pub fn stop_key(state: &ServiceState, op: Op, now: Instant) -> Result<(Op, Vec<A
                 vec![Action::SendCtrlC],
             ))
         }
-        ServiceState::Idle => Err("not running".into()),
-        ServiceState::Missing => Err("not running".into()),
+        ServiceState::Idle | ServiceState::Missing | ServiceState::Crashed(_) => {
+            Err("not running".into())
+        }
         ServiceState::Unknown => Err("tmux unreachable".into()),
     }
 }
@@ -154,7 +166,9 @@ pub fn stop_key(state: &ServiceState, op: Op, now: Instant) -> Result<(Op, Vec<A
 pub fn start_key(state: &ServiceState) -> Result<Vec<Action>, String> {
     match state {
         ServiceState::Running(_) => Err("already running".into()),
-        ServiceState::Idle | ServiceState::Missing => Ok(vec![Action::Start]),
+        ServiceState::Idle | ServiceState::Missing | ServiceState::Crashed(_) => {
+            Ok(vec![Action::Start])
+        }
         ServiceState::Unknown => Err("tmux unreachable".into()),
     }
 }
@@ -220,6 +234,63 @@ pub fn appended_lines(old: &Text<'_>, new: &Text<'_>) -> usize {
         }
     }
     new_n.saturating_sub(old_n)
+}
+
+/// Case-insensitive ASCII subsequence score. Higher is better; None = no match.
+pub fn fuzzy_score(query: &str, candidate: &str) -> Option<i32> {
+    if query.is_empty() {
+        return Some(0);
+    }
+    let needle: Vec<char> = query.chars().map(|c| c.to_ascii_lowercase()).collect();
+    let hay: Vec<char> = candidate.chars().map(|c| c.to_ascii_lowercase()).collect();
+    let mut qi = 0usize;
+    let mut score = 0i32;
+    let mut last: Option<usize> = None;
+    for (ci, &ch) in hay.iter().enumerate() {
+        if ch != needle[qi] {
+            continue;
+        }
+        score += 10;
+        if last.is_some_and(|l| l + 1 == ci) {
+            score += 20;
+        }
+        if ci == 0 && qi == 0 {
+            score += 8;
+        }
+        last = Some(ci);
+        qi += 1;
+        if qi == needle.len() {
+            return Some(score - (ci as i32) / 2);
+        }
+    }
+    None
+}
+
+/// Case-insensitive (ASCII) substring byte ranges within a single plain line.
+pub fn match_ranges(plain: &str, query: &str) -> Vec<(usize, usize)> {
+    if query.is_empty() {
+        return Vec::new();
+    }
+    let hay = plain.to_ascii_lowercase();
+    let needle = query.to_ascii_lowercase();
+    hay.match_indices(&needle)
+        .map(|(start, matched)| (start, start + matched.len()))
+        .collect()
+}
+
+/// Indices of lines in `text` containing at least one match for `query`.
+pub fn matching_lines(text: &Text<'_>, query: &str) -> Vec<usize> {
+    if query.is_empty() {
+        return Vec::new();
+    }
+    text.lines
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, line)| {
+            let plain: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+            (!match_ranges(&plain, query).is_empty()).then_some(idx)
+        })
+        .collect()
 }
 
 // ---- ANSI / text helpers ----
@@ -449,6 +520,41 @@ mod tests {
     }
 
     #[test]
+    fn crash_state_and_exit_codes() {
+        assert_eq!(state_from_exit(0), ServiceState::Idle);
+        assert_eq!(state_from_exit(130), ServiceState::Idle);
+        assert_eq!(state_from_exit(1), ServiceState::Crashed(1));
+        assert_eq!(state_from_exit(127), ServiceState::Crashed(127));
+
+        let now = Instant::now();
+        let crashed = ServiceState::Crashed(7);
+        let (_, acts) = restart_key(&crashed, Op::None, now);
+        assert_eq!(acts, vec![Action::Start]);
+        assert_eq!(start_key(&crashed), Ok(vec![Action::Start]));
+        assert!(stop_key(&crashed, Op::None, now).is_err());
+
+        let timeout = Duration::from_secs(15);
+        let (st, op, acts) = advance(crashed.clone(), Op::None, crashed.clone(), now, timeout);
+        assert_eq!(st, crashed);
+        assert_eq!(op, Op::None);
+        assert!(acts.is_empty());
+
+        let (st, op, acts) = advance(
+            r("node"),
+            Op::Stopping {
+                since: now,
+                restart: false,
+            },
+            crashed,
+            now,
+            timeout,
+        );
+        assert_eq!(st, ServiceState::Idle);
+        assert_eq!(op, Op::None);
+        assert!(acts.is_empty());
+    }
+
+    #[test]
     fn advance_state_machine() {
         let now = Instant::now();
         let timeout = Duration::from_secs(15);
@@ -567,6 +673,34 @@ mod tests {
             appended_lines(&old, &text(&["x", "y", "z", "w", "v", "u"])),
             1
         );
+    }
+
+    #[test]
+    fn fuzzy_scores_subsequences() {
+        assert_eq!(fuzzy_score("", "anything"), Some(0));
+        assert!(fuzzy_score("db", "messages-db").is_some());
+        assert!(fuzzy_score("al", "alpha").is_some());
+        assert!(fuzzy_score("al", "beta").is_none());
+        assert!(fuzzy_score("zz", "messages-db").is_none());
+        assert!(fuzzy_score("mdb", "messages-db").is_some());
+    }
+
+    #[test]
+    fn search_finds_case_insensitive_ranges_and_lines() {
+        assert!(match_ranges("abc", "").is_empty());
+        assert_eq!(
+            match_ranges("Error error ERROR", "error"),
+            vec![(0, 5), (6, 11), (12, 17)]
+        );
+        assert_eq!(match_ranges("foobar", "oba"), vec![(2, 5)]);
+        let text = Text::from(vec![
+            Line::from("ok"),
+            Line::from("an Error here"),
+            Line::from("nothing"),
+            Line::from("error again"),
+        ]);
+        assert_eq!(matching_lines(&text, "ERROR"), vec![1, 3]);
+        assert!(matching_lines(&text, "").is_empty());
     }
 
     #[test]

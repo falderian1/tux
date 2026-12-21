@@ -44,44 +44,44 @@
 
     <rect x="100" y="432" width="8" height="8" fill="#1F3DE0"/>
     <text x="120" y="440" font-family="'Liberation Sans', sans-serif" font-size="18.5" font-weight="700" fill="#111820">Fuzzy service filter</text>
-    <text x="120" y="463" font-family="'Liberation Mono', monospace" font-size="12.5" fill="#5B6763">jump to a service by name, keep context</text>
-    <rect x="476" y="428" width="34" height="24" fill="none" stroke="#111820" stroke-opacity="0.28"/>
-    <text x="493" y="445" text-anchor="middle" font-family="'Liberation Mono', monospace" font-size="11" font-weight="700" fill="#3F4B48">S</text>
+    <text x="120" y="463" font-family="'Liberation Mono', monospace" font-size="12.5" fill="#7A8581">jump to a service by name, keep context</text>
+    <rect x="460" y="428" width="50" height="24" fill="#0D8A5F"/>
+    <text x="485" y="445" text-anchor="middle" font-family="'Liberation Mono', monospace" font-size="10" font-weight="700" fill="#F4F2EA">DONE</text>
     <line x1="100" y1="485" x2="510" y2="485" stroke="#111820" stroke-opacity="0.11"/>
 
     <rect x="100" y="526" width="8" height="8" fill="#1F3DE0"/>
     <text x="120" y="534" font-family="'Liberation Sans', sans-serif" font-size="18.5" font-weight="700" fill="#111820">Preview search</text>
-    <text x="120" y="557" font-family="'Liberation Mono', monospace" font-size="12.5" fill="#5B6763">find in output; next/prev match, highlight</text>
-    <rect x="476" y="522" width="34" height="24" fill="none" stroke="#111820" stroke-opacity="0.28"/>
-    <text x="493" y="539" text-anchor="middle" font-family="'Liberation Mono', monospace" font-size="11" font-weight="700" fill="#3F4B48">S</text>
+    <text x="120" y="557" font-family="'Liberation Mono', monospace" font-size="12.5" fill="#7A8581">find in output; next/prev match, highlight</text>
+    <rect x="460" y="522" width="50" height="24" fill="#0D8A5F"/>
+    <text x="485" y="539" text-anchor="middle" font-family="'Liberation Mono', monospace" font-size="10" font-weight="700" fill="#F4F2EA">DONE</text>
     <line x1="100" y1="579" x2="510" y2="579" stroke="#111820" stroke-opacity="0.11"/>
 
     <rect x="100" y="620" width="8" height="8" fill="#1F3DE0"/>
     <text x="120" y="628" font-family="'Liberation Sans', sans-serif" font-size="18.5" font-weight="700" fill="#111820">Copy &amp; export logs</text>
-    <text x="120" y="651" font-family="'Liberation Mono', monospace" font-size="12.5" fill="#5B6763">yank visible lines; tee output to log files</text>
-    <rect x="476" y="616" width="34" height="24" fill="none" stroke="#111820" stroke-opacity="0.28"/>
-    <text x="493" y="633" text-anchor="middle" font-family="'Liberation Mono', monospace" font-size="11" font-weight="700" fill="#3F4B48">S</text>
+    <text x="120" y="651" font-family="'Liberation Mono', monospace" font-size="12.5" fill="#7A8581">yank visible lines; tee output to log files</text>
+    <rect x="460" y="616" width="50" height="24" fill="#0D8A5F"/>
+    <text x="485" y="633" text-anchor="middle" font-family="'Liberation Mono', monospace" font-size="10" font-weight="700" fill="#F4F2EA">DONE</text>
     <line x1="100" y1="673" x2="510" y2="673" stroke="#111820" stroke-opacity="0.11"/>
 
     <rect x="100" y="714" width="8" height="8" fill="#1F3DE0"/>
     <text x="120" y="722" font-family="'Liberation Sans', sans-serif" font-size="18.5" font-weight="700" fill="#111820">Hot config reload</text>
-    <text x="120" y="745" font-family="'Liberation Mono', monospace" font-size="12.5" fill="#5B6763">reload tux.yaml safely, no TUI restart</text>
-    <rect x="476" y="710" width="34" height="24" fill="none" stroke="#111820" stroke-opacity="0.28"/>
-    <text x="493" y="727" text-anchor="middle" font-family="'Liberation Mono', monospace" font-size="11" font-weight="700" fill="#3F4B48">M</text>
+    <text x="120" y="745" font-family="'Liberation Mono', monospace" font-size="12.5" fill="#7A8581">reload tux.yaml safely, no TUI restart</text>
+    <rect x="460" y="710" width="50" height="24" fill="#0D8A5F"/>
+    <text x="485" y="727" text-anchor="middle" font-family="'Liberation Mono', monospace" font-size="10" font-weight="700" fill="#F4F2EA">DONE</text>
     <line x1="100" y1="767" x2="510" y2="767" stroke="#111820" stroke-opacity="0.11"/>
 
     <rect x="100" y="808" width="8" height="8" fill="#1F3DE0"/>
     <text x="120" y="816" font-family="'Liberation Sans', sans-serif" font-size="18.5" font-weight="700" fill="#111820">Inline env &amp; shell</text>
-    <text x="120" y="839" font-family="'Liberation Mono', monospace" font-size="12.5" fill="#5B6763">env map, auto .env, per-service shell</text>
-    <rect x="476" y="804" width="34" height="24" fill="none" stroke="#111820" stroke-opacity="0.28"/>
-    <text x="493" y="821" text-anchor="middle" font-family="'Liberation Mono', monospace" font-size="11" font-weight="700" fill="#3F4B48">M</text>
+    <text x="120" y="839" font-family="'Liberation Mono', monospace" font-size="12.5" fill="#7A8581">env map, auto .env, per-service shell</text>
+    <rect x="460" y="804" width="50" height="24" fill="#0D8A5F"/>
+    <text x="485" y="821" text-anchor="middle" font-family="'Liberation Mono', monospace" font-size="10" font-weight="700" fill="#F4F2EA">DONE</text>
     <line x1="100" y1="861" x2="510" y2="861" stroke="#111820" stroke-opacity="0.11"/>
 
     <rect x="100" y="902" width="8" height="8" fill="#1F3DE0"/>
     <text x="120" y="910" font-family="'Liberation Sans', sans-serif" font-size="18.5" font-weight="700" fill="#111820">CLI shortcuts</text>
-    <text x="120" y="933" font-family="'Liberation Mono', monospace" font-size="12.5" fill="#5B6763">status --json, attach NAME, start|stop</text>
-    <rect x="476" y="898" width="34" height="24" fill="none" stroke="#111820" stroke-opacity="0.28"/>
-    <text x="493" y="915" text-anchor="middle" font-family="'Liberation Mono', monospace" font-size="11" font-weight="700" fill="#3F4B48">S</text>
+    <text x="120" y="933" font-family="'Liberation Mono', monospace" font-size="12.5" fill="#7A8581">status --json, attach NAME, start|stop</text>
+    <rect x="460" y="898" width="50" height="24" fill="#0D8A5F"/>
+    <text x="485" y="915" text-anchor="middle" font-family="'Liberation Mono', monospace" font-size="10" font-weight="700" fill="#F4F2EA">DONE</text>
     <line x1="100" y1="955" x2="510" y2="955" stroke="#111820" stroke-opacity="0.11"/>
   </g>
 
@@ -96,45 +96,41 @@
 
     <rect x="594" y="432" width="8" height="8" fill="#FF5B22"/>
     <text x="614" y="440" font-family="'Liberation Sans', sans-serif" font-size="18.5" font-weight="700" fill="#111820">depends_on ordering</text>
-    <text x="614" y="463" font-family="'Liberation Mono', monospace" font-size="12.5" fill="#5B6763">deps start first; stop in reverse; blocked</text>
-    <rect x="970" y="428" width="34" height="24" fill="none" stroke="#111820" stroke-opacity="0.28"/>
-    <text x="987" y="445" text-anchor="middle" font-family="'Liberation Mono', monospace" font-size="11" font-weight="700" fill="#3F4B48">L</text>
+    <text x="614" y="463" font-family="'Liberation Mono', monospace" font-size="12.5" fill="#7A8581">deps start first; stop in reverse; blocked</text>
+    <rect x="954" y="428" width="50" height="24" fill="#0D8A5F"/>
+    <text x="979" y="445" text-anchor="middle" font-family="'Liberation Mono', monospace" font-size="10" font-weight="700" fill="#F4F2EA">DONE</text>
     <line x1="594" y1="485" x2="1004" y2="485" stroke="#111820" stroke-opacity="0.11"/>
 
     <rect x="594" y="526" width="8" height="8" fill="#FF5B22"/>
     <text x="614" y="534" font-family="'Liberation Sans', sans-serif" font-size="18.5" font-weight="700" fill="#111820">Groups &amp; profiles</text>
-    <text x="614" y="557" font-family="'Liberation Mono', monospace" font-size="12.5" fill="#5B6763">tag services, start/stop a group, --profile</text>
-    <rect x="970" y="522" width="34" height="24" fill="none" stroke="#111820" stroke-opacity="0.28"/>
-    <text x="987" y="539" text-anchor="middle" font-family="'Liberation Mono', monospace" font-size="11" font-weight="700" fill="#3F4B48">M</text>
+    <text x="614" y="557" font-family="'Liberation Mono', monospace" font-size="12.5" fill="#7A8581">tag services, start/stop a group, --profile</text>
+    <rect x="954" y="522" width="50" height="24" fill="#0D8A5F"/>
+    <text x="979" y="539" text-anchor="middle" font-family="'Liberation Mono', monospace" font-size="10" font-weight="700" fill="#F4F2EA">DONE</text>
     <line x1="594" y1="579" x2="1004" y2="579" stroke="#111820" stroke-opacity="0.11"/>
 
     <rect x="594" y="620" width="8" height="8" fill="#FF5B22"/>
     <text x="614" y="628" font-family="'Liberation Sans', sans-serif" font-size="18.5" font-weight="700" fill="#111820">Crash detection</text>
-    <text x="614" y="651" font-family="'Liberation Mono', monospace" font-size="12.5" fill="#5B6763">detect crashes; distinguish from idle</text>
-    <rect x="970" y="616" width="34" height="24" fill="none" stroke="#111820" stroke-opacity="0.28"/>
-    <text x="987" y="633" text-anchor="middle" font-family="'Liberation Mono', monospace" font-size="11" font-weight="700" fill="#3F4B48">M</text>
+    <text x="614" y="651" font-family="'Liberation Mono', monospace" font-size="12.5" fill="#7A8581">detect crashes; distinguish from idle</text>
+    <rect x="954" y="616" width="50" height="24" fill="#0D8A5F"/>
+    <text x="979" y="633" text-anchor="middle" font-family="'Liberation Mono', monospace" font-size="10" font-weight="700" fill="#F4F2EA">DONE</text>
     <line x1="594" y1="673" x2="1004" y2="673" stroke="#111820" stroke-opacity="0.11"/>
 
     <rect x="594" y="714" width="8" height="8" fill="#FF5B22"/>
-    <text x="614" y="722" font-family="'Liberation Sans', sans-serif" font-size="18.5" font-weight="700" fill="#111820">Restart policy</text>
-    <text x="614" y="745" font-family="'Liberation Mono', monospace" font-size="12.5" fill="#5B6763">on-failure, retry caps, backoff, crash badge</text>
-    <rect x="970" y="710" width="34" height="24" fill="none" stroke="#111820" stroke-opacity="0.28"/>
-    <text x="987" y="727" text-anchor="middle" font-family="'Liberation Mono', monospace" font-size="11" font-weight="700" fill="#3F4B48">M</text>
+    <text x="614" y="722" font-family="'Liberation Sans', sans-serif" font-size="18.5" font-weight="700" fill="#111820">Health &amp; ports</text>
+    <text x="614" y="745" font-family="'Liberation Mono', monospace" font-size="12.5" fill="#7A8581">ready probe / port check; open URL with o</text>
+    <rect x="954" y="710" width="50" height="24" fill="#0D8A5F"/>
+    <text x="979" y="727" text-anchor="middle" font-family="'Liberation Mono', monospace" font-size="10" font-weight="700" fill="#F4F2EA">DONE</text>
     <line x1="594" y1="767" x2="1004" y2="767" stroke="#111820" stroke-opacity="0.11"/>
 
     <rect x="594" y="808" width="8" height="8" fill="#FF5B22"/>
-    <text x="614" y="816" font-family="'Liberation Sans', sans-serif" font-size="18.5" font-weight="700" fill="#111820">Health &amp; ports</text>
-    <text x="614" y="839" font-family="'Liberation Mono', monospace" font-size="12.5" fill="#5B6763">ready probe / port check; open URL with o</text>
-    <rect x="970" y="804" width="34" height="24" fill="none" stroke="#111820" stroke-opacity="0.28"/>
-    <text x="987" y="821" text-anchor="middle" font-family="'Liberation Mono', monospace" font-size="11" font-weight="700" fill="#3F4B48">M</text>
+    <text x="614" y="816" font-family="'Liberation Sans', sans-serif" font-size="18.5" font-weight="700" fill="#111820">Notifications</text>
+    <text x="614" y="839" font-family="'Liberation Mono', monospace" font-size="12.5" fill="#7A8581">desktop ping on crash or slow stop</text>
+    <rect x="954" y="804" width="50" height="24" fill="#0D8A5F"/>
+    <text x="979" y="821" text-anchor="middle" font-family="'Liberation Mono', monospace" font-size="10" font-weight="700" fill="#F4F2EA">DONE</text>
     <line x1="594" y1="861" x2="1004" y2="861" stroke="#111820" stroke-opacity="0.11"/>
 
-    <rect x="594" y="902" width="8" height="8" fill="#FF5B22"/>
-    <text x="614" y="910" font-family="'Liberation Sans', sans-serif" font-size="18.5" font-weight="700" fill="#111820">Notifications</text>
-    <text x="614" y="933" font-family="'Liberation Mono', monospace" font-size="12.5" fill="#5B6763">desktop ping on crash or slow stop</text>
-    <rect x="970" y="898" width="34" height="24" fill="none" stroke="#111820" stroke-opacity="0.28"/>
-    <text x="987" y="915" text-anchor="middle" font-family="'Liberation Mono', monospace" font-size="11" font-weight="700" fill="#3F4B48">S</text>
-    <line x1="594" y1="955" x2="1004" y2="955" stroke="#111820" stroke-opacity="0.11"/>
+    <text x="614" y="916" font-family="'Liberation Sans', sans-serif" font-size="14" font-weight="700" fill="#111820">manual by design</text>
+    <text x="614" y="938" font-family="'Liberation Mono', monospace" font-size="12" fill="#66716C">actions stay explicit; no auto-restart</text>
   </g>
 
   <!-- column 3: Delight -->
@@ -148,44 +144,44 @@
 
     <rect x="1088" y="432" width="8" height="8" fill="#0D8A5F"/>
     <text x="1108" y="440" font-family="'Liberation Sans', sans-serif" font-size="18.5" font-weight="700" fill="#111820">Themes</text>
-    <text x="1108" y="463" font-family="'Liberation Mono', monospace" font-size="12.5" fill="#5B6763">adaptive light/dark palette; custom accent</text>
-    <rect x="1464" y="428" width="34" height="24" fill="none" stroke="#111820" stroke-opacity="0.28"/>
-    <text x="1481" y="445" text-anchor="middle" font-family="'Liberation Mono', monospace" font-size="11" font-weight="700" fill="#3F4B48">S</text>
+    <text x="1108" y="463" font-family="'Liberation Mono', monospace" font-size="12.5" fill="#7A8581">adaptive light/dark palette; custom accent</text>
+    <rect x="1448" y="428" width="50" height="24" fill="#0D8A5F"/>
+    <text x="1473" y="445" text-anchor="middle" font-family="'Liberation Mono', monospace" font-size="10" font-weight="700" fill="#F4F2EA">DONE</text>
     <line x1="1088" y1="485" x2="1498" y2="485" stroke="#111820" stroke-opacity="0.11"/>
 
     <rect x="1088" y="526" width="8" height="8" fill="#0D8A5F"/>
     <text x="1108" y="534" font-family="'Liberation Sans', sans-serif" font-size="18.5" font-weight="700" fill="#111820">Remappable keys</text>
-    <text x="1108" y="557" font-family="'Liberation Mono', monospace" font-size="12.5" fill="#5B6763">config keymap with conflict detection</text>
-    <rect x="1464" y="522" width="34" height="24" fill="none" stroke="#111820" stroke-opacity="0.28"/>
-    <text x="1481" y="539" text-anchor="middle" font-family="'Liberation Mono', monospace" font-size="11" font-weight="700" fill="#3F4B48">M</text>
+    <text x="1108" y="557" font-family="'Liberation Mono', monospace" font-size="12.5" fill="#7A8581">config keymap with conflict detection</text>
+    <rect x="1448" y="522" width="50" height="24" fill="#0D8A5F"/>
+    <text x="1473" y="539" text-anchor="middle" font-family="'Liberation Mono', monospace" font-size="10" font-weight="700" fill="#F4F2EA">DONE</text>
     <line x1="1088" y1="579" x2="1498" y2="579" stroke="#111820" stroke-opacity="0.11"/>
 
     <rect x="1088" y="620" width="8" height="8" fill="#0D8A5F"/>
     <text x="1108" y="628" font-family="'Liberation Sans', sans-serif" font-size="18.5" font-weight="700" fill="#111820">Command palette</text>
-    <text x="1108" y="651" font-family="'Liberation Mono', monospace" font-size="12.5" fill="#5B6763">Ctrl+P actions + custom tasks in tux.yaml</text>
-    <rect x="1464" y="616" width="34" height="24" fill="none" stroke="#111820" stroke-opacity="0.28"/>
-    <text x="1481" y="633" text-anchor="middle" font-family="'Liberation Mono', monospace" font-size="11" font-weight="700" fill="#3F4B48">M</text>
+    <text x="1108" y="651" font-family="'Liberation Mono', monospace" font-size="12.5" fill="#7A8581">Ctrl+P actions + custom tasks in tux.json</text>
+    <rect x="1448" y="616" width="50" height="24" fill="#0D8A5F"/>
+    <text x="1473" y="633" text-anchor="middle" font-family="'Liberation Mono', monospace" font-size="10" font-weight="700" fill="#F4F2EA">DONE</text>
     <line x1="1088" y1="673" x2="1498" y2="673" stroke="#111820" stroke-opacity="0.11"/>
 
     <rect x="1088" y="714" width="8" height="8" fill="#0D8A5F"/>
     <text x="1108" y="722" font-family="'Liberation Sans', sans-serif" font-size="18.5" font-weight="700" fill="#111820">Resource telemetry</text>
-    <text x="1108" y="745" font-family="'Liberation Mono', monospace" font-size="12.5" fill="#5B6763">CPU/RSS per service; tiny inline sparkline</text>
-    <rect x="1464" y="710" width="34" height="24" fill="none" stroke="#111820" stroke-opacity="0.28"/>
-    <text x="1481" y="727" text-anchor="middle" font-family="'Liberation Mono', monospace" font-size="11" font-weight="700" fill="#3F4B48">L</text>
+    <text x="1108" y="745" font-family="'Liberation Mono', monospace" font-size="12.5" fill="#7A8581">CPU/RSS per service; tiny inline sparkline</text>
+    <rect x="1448" y="710" width="50" height="24" fill="#0D8A5F"/>
+    <text x="1473" y="727" text-anchor="middle" font-family="'Liberation Mono', monospace" font-size="10" font-weight="700" fill="#F4F2EA">DONE</text>
     <line x1="1088" y1="767" x2="1498" y2="767" stroke="#111820" stroke-opacity="0.11"/>
 
     <rect x="1088" y="808" width="8" height="8" fill="#0D8A5F"/>
     <text x="1108" y="816" font-family="'Liberation Sans', sans-serif" font-size="18.5" font-weight="700" fill="#111820">Session snapshots</text>
-    <text x="1108" y="839" font-family="'Liberation Mono', monospace" font-size="12.5" fill="#5B6763">save/restore layout, scroll, filters, workspace</text>
-    <rect x="1464" y="804" width="34" height="24" fill="none" stroke="#111820" stroke-opacity="0.28"/>
-    <text x="1481" y="821" text-anchor="middle" font-family="'Liberation Mono', monospace" font-size="11" font-weight="700" fill="#3F4B48">L</text>
+    <text x="1108" y="839" font-family="'Liberation Mono', monospace" font-size="12.5" fill="#7A8581">save/restore layout, scroll, filters, workspace</text>
+    <rect x="1448" y="804" width="50" height="24" fill="#0D8A5F"/>
+    <text x="1473" y="821" text-anchor="middle" font-family="'Liberation Mono', monospace" font-size="10" font-weight="700" fill="#F4F2EA">DONE</text>
     <line x1="1088" y1="861" x2="1498" y2="861" stroke="#111820" stroke-opacity="0.11"/>
 
     <rect x="1088" y="902" width="8" height="8" fill="#0D8A5F"/>
-    <text x="1108" y="910" font-family="'Liberation Sans', sans-serif" font-size="18.5" font-weight="700" fill="#111820">Remote tmux</text>
-    <text x="1108" y="933" font-family="'Liberation Mono', monospace" font-size="12.5" fill="#5B6763">SSH targets &amp; fleet view over same protocol</text>
-    <rect x="1464" y="898" width="34" height="24" fill="none" stroke="#111820" stroke-opacity="0.28"/>
-    <text x="1481" y="915" text-anchor="middle" font-family="'Liberation Mono', monospace" font-size="11" font-weight="700" fill="#3F4B48">L</text>
+    <text x="1108" y="910" font-family="'Liberation Sans', sans-serif" font-size="18.5" font-weight="700" fill="#111820">Service config editor</text>
+    <text x="1108" y="933" font-family="'Liberation Mono', monospace" font-size="12.5" fill="#7A8581">edit service fields in-app, validate, save live</text>
+    <rect x="1448" y="898" width="50" height="24" fill="#0D8A5F"/>
+    <text x="1473" y="915" text-anchor="middle" font-family="'Liberation Mono', monospace" font-size="10" font-weight="700" fill="#F4F2EA">DONE</text>
     <line x1="1088" y1="955" x2="1498" y2="955" stroke="#111820" stroke-opacity="0.11"/>
   </g>
 

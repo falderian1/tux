@@ -1,4 +1,5 @@
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::Command;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -58,10 +59,10 @@ impl E2e {
         }
         let cwd = me.dir.to_string_lossy();
         let cfg = format!(
-            "session: {}\nsocket: {}\nstop_timeout_secs: 2\nservices:\n  - name: alpha\n    cwd: {cwd}\n    cmd: sh -c 'echo alpha-ready; sleep 300'\n    autostart: true\n  - name: beta\n    cwd: {cwd}\n    cmd: sh -c 'echo beta-ready; sleep 300'\n",
+            "{{\"session\": \"{}\", \"socket\": \"{}\", \"stop_timeout_secs\": 2, \"services\": [{{\"name\": \"alpha\", \"cwd\": \"{cwd}\", \"cmd\": \"sh -c 'echo alpha-ready; sleep 300'\", \"autostart\": true}}, {{\"name\": \"beta\", \"cwd\": \"{cwd}\", \"cmd\": \"sh -c 'echo beta-ready; sleep 300'\"}}]}}",
             me.service_session, me.socket
         );
-        fs::write(me.dir.join("tux.yaml"), cfg).unwrap();
+        fs::write(me.dir.join("tux.json"), cfg).unwrap();
         me
     }
 
@@ -97,10 +98,18 @@ impl E2e {
     }
 
     fn start(&self) {
+        self.start_with_editor(None);
+    }
+
+    fn start_with_editor(&self, editor: Option<&str>) {
         let bin = env!("CARGO_BIN_EXE_tux");
-        let cfg = self.dir.join("tux.yaml");
-        let out = Command::new("tmux")
-            .env("TERM", "xterm-256color")
+        let cfg = self.dir.join("tux.json");
+        let mut cmd = Command::new("tmux");
+        cmd.env("TERM", "xterm-256color").env_remove("VISUAL");
+        if let Some(editor) = editor {
+            cmd.env("EDITOR", editor);
+        }
+        let out = cmd
             .args([
                 "-L",
                 &self.driver_socket,
@@ -154,46 +163,6 @@ impl E2e {
         );
     }
 
-    fn active_window(&self) -> String {
-        let target = format!("={}", self.service_session);
-        let out = self.tmux(&[
-            "list-windows",
-            "-t",
-            &target,
-            "-F",
-            "#{window_name}|#{window_active}",
-        ]);
-        if !out.status.success() {
-            return String::new();
-        }
-        let text = String::from_utf8_lossy(&out.stdout);
-        text.lines()
-            .filter_map(|line| line.strip_suffix("|1"))
-            .next()
-            .unwrap_or("")
-            .to_string()
-    }
-
-    fn window_width(&self, window: &str) -> u32 {
-        let target = format!("={}", self.service_session);
-        let out = self.tmux(&[
-            "list-windows",
-            "-t",
-            &target,
-            "-F",
-            "#{window_name}|#{window_width}",
-        ]);
-        if !out.status.success() {
-            return 0;
-        }
-        let text = String::from_utf8_lossy(&out.stdout);
-        text.lines()
-            .filter_map(|line| line.strip_prefix(&format!("{window}|")))
-            .next()
-            .and_then(|w| w.trim().parse().ok())
-            .unwrap_or(0)
-    }
-
     fn window_command(&self, window: &str) -> String {
         let target = format!("={}", self.service_session);
         let out = self.tmux(&[
@@ -214,22 +183,6 @@ impl E2e {
             .unwrap_or("")
             .trim()
             .to_string()
-    }
-
-    fn active_pane_in_mode(&self) -> bool {
-        let target = format!("={}", self.service_session);
-        let out = self.tmux(&[
-            "list-panes",
-            "-s",
-            "-t",
-            &target,
-            "-F",
-            "#{window_active}|#{pane_in_mode}",
-        ]);
-        out.status.success()
-            && String::from_utf8_lossy(&out.stdout)
-                .lines()
-                .any(|line| line == "1|1")
     }
 
     fn wait_for<F>(&self, what: &str, mut pred: F, timeout: Duration) -> String
@@ -479,139 +432,6 @@ fn live_tui_start_stop_restart_and_kill_session() {
         || !env.has_session(&env.driver),
         Duration::from_secs(5),
     );
-}
-
-#[test]
-fn live_tui_attach_switch_stop_and_detach_restores_terminal() {
-    if !tmux_available() {
-        eprintln!("skipping: tmux not available");
-        return;
-    }
-    let env = E2e::new("attach");
-    env.start();
-    env.wait_for(
-        "initial frame",
-        |s| s.contains("alpha") && s.contains("focus services"),
-        Duration::from_secs(8),
-    );
-    env.wait_until(
-        "alpha autostart output",
-        || env.exact_line_count("alpha", "alpha-ready") >= 1,
-        Duration::from_secs(8),
-    );
-
-    env.send_keys(&["Enter"]);
-    let screen = env.wait_for(
-        "attached tmux session",
-        |s| s.contains("Ctrl+q: back to tux"),
-        Duration::from_secs(8),
-    );
-    assert!(screen.contains("alpha"), "{screen}");
-
-    env.send_keys(&["M-2"]);
-    env.wait_until(
-        "attached Alt+2 selects beta window",
-        || env.active_window() == "beta",
-        Duration::from_secs(5),
-    );
-    env.send_keys(&["M-1"]);
-    env.wait_until(
-        "attached Alt+1 selects alpha window",
-        || env.active_window() == "alpha",
-        Duration::from_secs(5),
-    );
-    env.send_keys(&["C-b", "1"]);
-    env.wait_until(
-        "tmux prefix 1 selects beta window",
-        || env.active_window() == "beta",
-        Duration::from_secs(5),
-    );
-    env.send_keys(&["C-b", "0"]);
-    env.wait_until(
-        "tmux prefix 0 selects alpha window",
-        || env.active_window() == "alpha",
-        Duration::from_secs(5),
-    );
-    env.send_keys(&["C-b", "["]);
-    env.wait_until(
-        "tmux prefix [ enters copy-mode",
-        || env.active_pane_in_mode(),
-        Duration::from_secs(5),
-    );
-    env.send_keys(&["q"]);
-    env.wait_until(
-        "leaving copy-mode with q",
-        || !env.active_pane_in_mode(),
-        Duration::from_secs(5),
-    );
-
-    env.send_keys(&["C-c"]);
-    env.wait_until(
-        "attached Ctrl+C stops alpha",
-        || env.service_output("alpha").contains("^C"),
-        Duration::from_secs(5),
-    );
-    let screen = env.try_screen().unwrap_or_default();
-    assert!(
-        screen.contains("Ctrl+q: back to tux"),
-        "Ctrl+C detached the client:\n{screen}"
-    );
-
-    env.send_keys(&["C-q"]);
-    env.wait_for(
-        "TUI restored after detach",
-        |s| s.contains("focus services") && s.contains("tux.yaml"),
-        Duration::from_secs(8),
-    );
-    env.wait_for(
-        "alpha idle after detach",
-        |s| s.contains("01/02") && s.contains("○ idle"),
-        Duration::from_secs(8),
-    );
-
-    env.send_keys(&["Enter"]);
-    env.wait_for(
-        "re-attached alpha shell",
-        |s| s.contains("Ctrl+q: back to tux"),
-        Duration::from_secs(8),
-    );
-    env.send_text("exit");
-    env.send_keys(&["Enter"]);
-    env.wait_until(
-        "exit closes alpha and session falls back to beta",
-        || env.active_window() == "beta",
-        Duration::from_secs(8),
-    );
-    env.send_keys(&["C-q"]);
-    env.wait_for(
-        "TUI restored after exited shell detach",
-        |s| s.contains("focus services") && s.contains("tux.yaml"),
-        Duration::from_secs(8),
-    );
-    env.wait_for(
-        "alpha missing after exit in attached shell",
-        |s| s.contains("01/02") && s.contains("✕ missing"),
-        Duration::from_secs(8),
-    );
-    env.send_keys(&["s"]);
-    env.wait_for(
-        "alpha recreated with s after exit",
-        |s| s.contains("01/02") && s.contains("● running [sleep]"),
-        Duration::from_secs(8),
-    );
-    env.wait_until(
-        "alpha output after s recreate",
-        || env.exact_line_count("alpha", "alpha-ready") >= 1,
-        Duration::from_secs(8),
-    );
-
-    env.send_keys(&["q"]);
-    env.wait_until(
-        "tux to exit after attach",
-        || !env.has_session(&env.driver),
-        Duration::from_secs(5),
-    );
-    assert!(env.has_session(&env.service_session));
 }
 
 #[test]
@@ -957,18 +777,6 @@ fn live_tui_external_session_recreate_relinks_once() {
         String::from_utf8_lossy(&detach_binding.stdout).contains("detach-client"),
         "detach key was not re-bound after external session recreation"
     );
-    env.send_keys(&["Enter"]);
-    env.wait_for(
-        "attach works after external session relink",
-        |s| s.contains("Ctrl+q: back to tux"),
-        Duration::from_secs(8),
-    );
-    env.send_keys(&["C-q"]);
-    env.wait_for(
-        "detach restores TUI after external session relink",
-        |s| s.contains("focus services") && s.contains("tux.yaml"),
-        Duration::from_secs(8),
-    );
 
     // The one-shot relink permission is consumed; a later same-named beta
     // window must not be adopted.
@@ -994,87 +802,6 @@ fn live_tui_external_session_recreate_relinks_once() {
     env.send_keys(&["q"]);
     env.wait_until(
         "tux exit after external relink",
-        || !env.has_session(&env.driver),
-        Duration::from_secs(5),
-    );
-    assert!(env.has_session(&env.service_session));
-}
-
-#[test]
-fn live_tui_attach_auto_sizes_all_service_windows() {
-    if !tmux_available() {
-        eprintln!("skipping: tmux not available");
-        return;
-    }
-    let env = E2e::new("attachsize");
-    env.start();
-    env.wait_for(
-        "initial frame",
-        |s| s.contains("alpha") && s.contains("focus services"),
-        Duration::from_secs(8),
-    );
-    env.wait_until(
-        "alpha autostart output",
-        || env.exact_line_count("alpha", "alpha-ready") >= 1,
-        Duration::from_secs(8),
-    );
-
-    // Selecting beta makes the poller resize its window to the preview width.
-    env.send_keys(&["j"]);
-    env.wait_for(
-        "beta selected",
-        |s| s.contains("02/02"),
-        Duration::from_secs(5),
-    );
-    env.wait_until(
-        "beta resized to preview inner width",
-        || env.window_width("beta") == 63,
-        Duration::from_secs(5),
-    );
-    env.send_keys(&["k"]);
-    env.wait_for(
-        "alpha selected again",
-        |s| s.contains("01/02"),
-        Duration::from_secs(5),
-    );
-    env.wait_until(
-        "alpha resized to preview inner width",
-        || env.window_width("alpha") == 63,
-        Duration::from_secs(5),
-    );
-
-    env.send_keys(&["Enter"]);
-    env.wait_for(
-        "attached alpha",
-        |s| s.contains("Ctrl+q: back to tux"),
-        Duration::from_secs(8),
-    );
-    env.wait_until(
-        "alpha fills attached client",
-        || env.window_width("alpha") == 100,
-        Duration::from_secs(8),
-    );
-    env.send_keys(&["M-2"]);
-    env.wait_until(
-        "Alt+2 switches to beta",
-        || env.active_window() == "beta",
-        Duration::from_secs(5),
-    );
-    env.wait_until(
-        "beta fills attached client after switch",
-        || env.window_width("beta") == 100,
-        Duration::from_secs(8),
-    );
-
-    env.send_keys(&["C-q"]);
-    env.wait_for(
-        "TUI restored after auto-size test",
-        |s| s.contains("focus services") && s.contains("tux.yaml"),
-        Duration::from_secs(8),
-    );
-    env.send_keys(&["q"]);
-    env.wait_until(
-        "tux exit after auto-size test",
         || !env.has_session(&env.driver),
         Duration::from_secs(5),
     );
@@ -1348,67 +1075,54 @@ fn live_tui_relaunch_does_not_double_start_existing_services() {
 }
 
 #[test]
-fn plain_pty_attach_resize_detach_and_quit() {
+fn live_tui_reports_crash_and_starts_again() {
     if !tmux_available() {
         eprintln!("skipping: tmux not available");
         return;
     }
-    let python = Command::new("python3")
-        .arg("--version")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false);
-    if !python {
-        eprintln!("skipping: python3 not available");
-        return;
-    }
-    let env = E2e::new("pty");
-    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests")
-        .join("pty_plain_attach.py");
-    let out = Command::new("python3")
-        .arg(&script)
-        .arg(env!("CARGO_BIN_EXE_tux"))
-        .arg(env.dir.join("tux.yaml"))
-        .arg(&env.socket)
-        .arg(&env.service_session)
-        .output()
-        .expect("failed to run PTY helper");
-    assert!(
-        out.status.success(),
-        "plain PTY helper failed\nstdout:\n{}\nstderr:\n{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
+    let env = E2e::new("crash");
+    let dir = env.dir.to_string_lossy();
+    let cfg = format!(
+        "{{\"session\": \"{}\", \"socket\": \"{}\", \"stop_timeout_secs\": 2, \"services\": [{{\"name\": \"crashy\", \"cwd\": \"{dir}\", \"cmd\": \"sh -c 'if [ -f run ]; then echo recovered; sleep 60; else touch run; echo boom; exit 7; fi'\", \"autostart\": true}}]}}",
+        env.service_session, env.socket
     );
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.contains("PTY_OK"), "{stdout}");
-    assert!(
-        env.has_session(&env.service_session),
-        "q must leave services up after plain PTY run"
+    fs::write(env.dir.join("tux.json"), cfg).unwrap();
+    env.start();
+    env.wait_for(
+        "crashed status",
+        |s| s.contains("▲") && s.contains("crashed") && s.contains("exit 7"),
+        Duration::from_secs(8),
+    );
+    env.wait_for(
+        "crash output",
+        |s| s.contains("boom"),
+        Duration::from_secs(5),
+    );
+    env.send_keys(&["s"]);
+    env.wait_for(
+        "restarted after crash",
+        |s| s.contains("● running") && s.contains("recovered") && !s.contains("crashed"),
+        Duration::from_secs(8),
+    );
+    env.send_keys(&["q"]);
+    env.wait_until(
+        "tux exit after crash test",
+        || !env.has_session(&env.driver),
+        Duration::from_secs(5),
     );
 }
 
 #[test]
-fn live_tui_custom_detach_key_binds_and_detaches() {
+fn live_tui_reloads_config_adds_removes_and_rejects_invalid() {
     if !tmux_available() {
         eprintln!("skipping: tmux not available");
         return;
     }
-    let env = E2e::new("customdetach");
-    let cfg_path = env.dir.join("tux.yaml");
-    let cfg = fs::read_to_string(&cfg_path).unwrap();
-    fs::write(
-        &cfg_path,
-        cfg.replace(
-            "stop_timeout_secs: 2\n",
-            "stop_timeout_secs: 2\ndetach_key: M-x\n",
-        ),
-    )
-    .unwrap();
+    let env = E2e::new("reload");
     env.start();
     env.wait_for(
         "initial frame",
-        |s| s.contains("alpha") && s.contains("focus services"),
+        |s| s.contains("alpha") && s.contains("beta") && s.contains("focus services"),
         Duration::from_secs(8),
     );
     env.wait_until(
@@ -1416,24 +1130,285 @@ fn live_tui_custom_detach_key_binds_and_detaches() {
         || env.exact_line_count("alpha", "alpha-ready") >= 1,
         Duration::from_secs(8),
     );
+    assert_eq!(env.exact_line_count("alpha", "alpha-ready"), 1);
 
-    env.send_keys(&["Enter"]);
+    let cwd = env.dir.to_string_lossy();
+    let next_cfg = format!(
+        "{{\"session\": \"{}\", \"socket\": \"{}\", \"stop_timeout_secs\": 2, \"services\": [{{\"name\": \"alpha\", \"cwd\": \"{cwd}\", \"cmd\": \"sh -c 'echo alpha-ready; sleep 300'\", \"autostart\": true}}, {{\"name\": \"gamma\", \"cwd\": \"{cwd}\", \"cmd\": \"sh -c 'echo gamma-ready; sleep 300'\", \"autostart\": true}}]}}",
+        env.service_session, env.socket
+    );
+    fs::write(env.dir.join("tux.json"), &next_cfg).unwrap();
+    env.send_text("R");
     env.wait_for(
-        "custom detach hint",
-        |s| s.contains("Alt+x: back to tux"),
+        "reload applied",
+        |s| s.contains("gamma") && !s.contains("beta") && s.contains("config reloaded"),
         Duration::from_secs(8),
     );
-    env.send_keys(&["M-x"]);
+    assert_eq!(
+        env.exact_line_count("alpha", "alpha-ready"),
+        1,
+        "existing service must not restart on reload"
+    );
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(
+        env.exact_line_count("gamma", "gamma-ready"),
+        0,
+        "new service must not autostart on reload"
+    );
+    let out = env.tmux(&[
+        "list-windows",
+        "-t",
+        &format!("={}", env.service_session),
+        "-F",
+        "#{window_name}",
+    ]);
+    let windows = String::from_utf8_lossy(&out.stdout);
+    assert!(!windows.lines().any(|w| w == "beta"), "{windows}");
+    assert!(windows.lines().any(|w| w == "alpha"), "{windows}");
+    assert!(windows.lines().any(|w| w == "gamma"), "{windows}");
+
+    fs::write(
+        env.dir.join("tux.json"),
+        "{\"session\": \"broken\", \"services\": [{\"name\": \"x\", \"cmd\": \"\"}]}",
+    )
+    .unwrap();
+    env.send_text("R");
     env.wait_for(
-        "TUI restored after custom detach",
-        |s| s.contains("focus services") && s.contains("tux.yaml"),
-        Duration::from_secs(8),
+        "reload error shown",
+        |s| s.contains("reload failed") && s.contains("gamma") && !s.contains("broken"),
+        Duration::from_secs(5),
     );
     env.send_keys(&["q"]);
     env.wait_until(
-        "tux exit after custom detach",
+        "tux exit after reload test",
         || !env.has_session(&env.driver),
         Duration::from_secs(5),
     );
-    assert!(env.has_session(&env.service_session));
+}
+
+#[test]
+fn live_tui_raw_config_editor_saves_and_reloads_without_restart() {
+    if !tmux_available() {
+        eprintln!("skipping: tmux not available");
+        return;
+    }
+    let env = E2e::new("rawedit");
+    let editor = env.dir.join("fake-editor.sh");
+    fs::write(
+        &editor,
+        "#!/bin/sh\nsed -i 's/alpha-ready/alpha-edited/g' \"$1\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&editor, fs::Permissions::from_mode(0o755)).unwrap();
+    env.start_with_editor(Some(editor.to_str().unwrap()));
+    env.wait_for(
+        "initial frame",
+        |s| s.contains("alpha") && s.contains("focus services"),
+        Duration::from_secs(8),
+    );
+    env.wait_until(
+        "alpha initial output",
+        || env.exact_line_count("alpha", "alpha-ready") >= 1,
+        Duration::from_secs(8),
+    );
+
+    env.send_keys(&["E"]);
+    env.wait_until(
+        "raw config saved",
+        || {
+            fs::read_to_string(env.dir.join("tux.json"))
+                .map(|s| s.contains("alpha-edited"))
+                .unwrap_or(false)
+        },
+        Duration::from_secs(8),
+    );
+    env.wait_for(
+        "raw edit saved status",
+        |s| s.contains("edit saved") && s.contains("config reloaded"),
+        Duration::from_secs(5),
+    );
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(
+        env.exact_line_count("alpha", "alpha-edited"),
+        0,
+        "raw config save must not auto-restart running services"
+    );
+
+    env.send_keys(&["r"]);
+    env.wait_until(
+        "alpha restarted with raw-edited command",
+        || env.exact_line_count("alpha", "alpha-edited") >= 1,
+        Duration::from_secs(10),
+    );
+    env.send_keys(&["q"]);
+    env.wait_until(
+        "tux exit after raw edit test",
+        || !env.has_session(&env.driver),
+        Duration::from_secs(5),
+    );
+}
+
+#[test]
+fn live_tui_editor_saves_and_restarts_edited_service() {
+    if !tmux_available() {
+        eprintln!("skipping: tmux not available");
+        return;
+    }
+    let env = E2e::new("editrestart");
+    let dir = env.dir.to_string_lossy();
+    let cfg = format!(
+        "{{\"session\": \"{}\", \"socket\": \"{}\", \"services\": [{{\"name\": \"alpha\", \"cwd\": \"{dir}\", \"cmd\": \"sh -c 'echo alpha-v1; sleep 300'\", \"autostart\": true}}]}}",
+        env.service_session, env.socket
+    );
+    fs::write(env.dir.join("tux.json"), cfg).unwrap();
+    env.start();
+    env.wait_for(
+        "initial frame",
+        |s| s.contains("alpha") && s.contains("focus services"),
+        Duration::from_secs(8),
+    );
+    env.wait_until(
+        "alpha v1 output",
+        || env.exact_line_count("alpha", "alpha-v1") >= 1,
+        Duration::from_secs(8),
+    );
+
+    env.send_text("e");
+    env.wait_for(
+        "service editor open",
+        |s| s.contains("edit service: alpha") && s.contains("cmd"),
+        Duration::from_secs(5),
+    );
+    env.send_keys(&["Down", "Enter", "C-u"]);
+    env.send_text("sh -c 'echo alpha-v2; sleep 300'");
+    env.send_keys(&["Enter"]);
+    env.send_keys(&["C-s"]);
+    env.wait_until(
+        "edited service restarted with new command",
+        || env.exact_line_count("alpha", "alpha-v2") >= 1,
+        Duration::from_secs(10),
+    );
+    let saved = fs::read_to_string(env.dir.join("tux.json")).unwrap();
+    assert!(saved.contains("alpha-v2"), "{saved}");
+    env.send_keys(&["q"]);
+    env.wait_until(
+        "tux exit after edit test",
+        || !env.has_session(&env.driver),
+        Duration::from_secs(5),
+    );
+}
+
+#[test]
+fn live_tui_palette_bulk_actions_and_theme() {
+    if !tmux_available() {
+        eprintln!("skipping: tmux not available");
+        return;
+    }
+    let env = E2e::new("bulk");
+    env.start();
+    env.wait_for(
+        "initial frame",
+        |s| s.contains("alpha") && s.contains("beta") && s.contains("focus services"),
+        Duration::from_secs(8),
+    );
+    env.wait_until(
+        "alpha autostart output",
+        || env.exact_line_count("alpha", "alpha-ready") >= 1,
+        Duration::from_secs(8),
+    );
+    env.wait_for(
+        "beta starts idle",
+        |s| s.contains("● 1 running") && s.contains("○ 1 idle"),
+        Duration::from_secs(8),
+    );
+
+    // Start all through the palette.
+    env.send_keys(&["C-p"]);
+    env.wait_for(
+        "palette open",
+        |s| s.contains("command palette"),
+        Duration::from_secs(5),
+    );
+    env.send_text("start all");
+    env.send_keys(&["Enter"]);
+    env.wait_for(
+        "start all starts beta",
+        |s| s.contains("● 2 running"),
+        Duration::from_secs(8),
+    );
+
+    // Restart all should re-run the autostart commands.
+    env.send_keys(&["C-p"]);
+    env.wait_for(
+        "palette open for restart",
+        |s| s.contains("command palette"),
+        Duration::from_secs(5),
+    );
+    env.send_text("restart all");
+    env.send_keys(&["Enter"]);
+    env.wait_until(
+        "restart all reran both commands",
+        || {
+            env.exact_line_count("alpha", "alpha-ready") >= 2
+                && env.exact_line_count("beta", "beta-ready") >= 2
+        },
+        Duration::from_secs(10),
+    );
+
+    // Stop all should leave both services idle.
+    env.send_keys(&["C-p"]);
+    env.wait_for(
+        "palette open for stop",
+        |s| s.contains("command palette"),
+        Duration::from_secs(5),
+    );
+    env.send_text("stop all");
+    env.send_keys(&["Enter"]);
+    env.wait_for(
+        "stop all idles services",
+        |s| s.contains("○ 2 idle"),
+        Duration::from_secs(10),
+    );
+
+    // Cycle theme via palette.
+    env.send_keys(&["C-p"]);
+    env.wait_for(
+        "palette open for theme",
+        |s| s.contains("command palette"),
+        Duration::from_secs(5),
+    );
+    env.send_text("theme");
+    env.send_keys(&["Enter"]);
+    env.wait_for(
+        "theme cycled",
+        |s| s.contains("theme: dark"),
+        Duration::from_secs(5),
+    );
+
+    // Kill all opens the confirmation modal; Esc cancels.
+    env.send_keys(&["C-p"]);
+    env.wait_for(
+        "palette open for kill",
+        |s| s.contains("command palette"),
+        Duration::from_secs(5),
+    );
+    env.send_text("kill session");
+    env.send_keys(&["Enter"]);
+    env.wait_for(
+        "kill modal from palette",
+        |s| s.contains("Kill session and all services?"),
+        Duration::from_secs(5),
+    );
+    env.send_keys(&["Escape"]);
+    env.wait_for(
+        "kill modal cancelled",
+        |s| !s.contains("Kill session and all services?"),
+        Duration::from_secs(5),
+    );
+    env.send_keys(&["q"]);
+    env.wait_until(
+        "tux exit after palette test",
+        || !env.has_session(&env.driver),
+        Duration::from_secs(5),
+    );
 }

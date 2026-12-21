@@ -174,7 +174,7 @@ def wait_width(expected, timeout=8.0):
 
 
 try:
-    read_until("tux.yaml", 10)
+    read_until("tux.json", 10)
     read_until("alpha", 5)
 
     clear()
@@ -190,7 +190,7 @@ try:
 
     clear()
     send("\x11")  # C-q detach
-    read_until("tux.yaml", 10)
+    read_until("tux.json", 10)
 
     clear()
     send("q")

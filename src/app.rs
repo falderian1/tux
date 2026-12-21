@@ -1,12 +1,22 @@
-use crate::config::Config;
-use crate::poller::{PollCmd, PollMsg};
-use crate::state::{
-    advance, appended_lines, clamp_scroll, restart_key, scroll_down, scroll_home, scroll_up,
-    start_key, stop_key, Action, Op, ServiceState,
+use crate::config::{Config, Keymap, Theme};
+use crate::editor::{self, EnvEditor, ServiceEditor};
+use crate::external_editor::{
+    self, EditFailure, EditOutcome, EditRequest, EditTarget, EnvRollback,
 };
-use crate::tmux::{self, PaneObs, Tmux};
-use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
+use crate::poller::{PollCmd, PollMsg};
+use crate::snapshot;
+use crate::state::{
+    advance, appended_lines, clamp_scroll, max_scroll, restart_key, scroll_down, scroll_home,
+    scroll_up, start_key, stop_key, visible_range, Action, Op, ServiceState,
+};
+use crate::tmux::{self, PaneObs, PaneUsage, Tmux};
+use crate::workspaces::{self, WorkspaceEntry};
+use ratatui::crossterm::event::{
+    KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 use ratatui::text::Text;
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
@@ -59,6 +69,48 @@ impl Preview {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LogPos {
+    pub line: usize,
+    pub col: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LogSelection {
+    pub anchor: LogPos,
+    pub head: LogPos,
+}
+
+impl LogSelection {
+    pub fn normalized(&self) -> (LogPos, LogPos) {
+        let a = (self.anchor.line, self.anchor.col);
+        let b = (self.head.line, self.head.col);
+        if a <= b {
+            (self.anchor, self.head)
+        } else {
+            (self.head, self.anchor)
+        }
+    }
+
+    pub fn bounds_for_line(&self, line: usize, line_len: usize) -> Option<(usize, usize)> {
+        let (start, end) = self.normalized();
+        if line < start.line || line > end.line {
+            return None;
+        }
+        let from = if line == start.line {
+            start.col.min(line_len)
+        } else {
+            0
+        };
+        let to = if line == end.line {
+            end.col.saturating_add(1).min(line_len)
+        } else {
+            line_len
+        };
+        Some((from.min(to), to))
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Service {
     pub cfg: crate::config::ServiceCfg,
@@ -66,6 +118,9 @@ pub struct Service {
     pub state: ServiceState,
     pub op: Op,
     pub preview: Preview,
+    pub cursor: Option<(usize, usize)>,
+    pub usage: Option<PaneUsage>,
+    pub port_ready: Option<bool>,
     pub last_command: String,
 }
 
@@ -81,6 +136,141 @@ pub enum Focus {
     Preview,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PaletteAction {
+    StartAll,
+    RestartAll,
+    StopAll,
+    KillAll,
+    ReloadConfig,
+    SwitchWorkspace,
+    CycleTheme,
+    SearchLogs,
+    CopyLogs,
+    StartGroup(String),
+    RestartGroup(String),
+    StopGroup(String),
+    SaveSnapshot,
+    RestoreSnapshot,
+    OpenUrl,
+    EditService,
+    NewService,
+    EditServiceEnv,
+    EditConfigRaw,
+    EditEnvRaw,
+}
+
+#[derive(Debug, Clone)]
+pub struct PaletteItem {
+    pub label: String,
+    pub detail: String,
+    pub action: PaletteAction,
+}
+
+fn palette_item(label: &str, detail: &str, action: PaletteAction) -> PaletteItem {
+    PaletteItem {
+        label: label.to_string(),
+        detail: detail.to_string(),
+        action,
+    }
+}
+
+fn base_palette_actions() -> Vec<PaletteItem> {
+    vec![
+        palette_item(
+            "start all services",
+            "start every idle / crashed / missing service",
+            PaletteAction::StartAll,
+        ),
+        palette_item(
+            "restart all services",
+            "stop running services, then start them again",
+            PaletteAction::RestartAll,
+        ),
+        palette_item(
+            "stop all services",
+            "send Ctrl+C to every running service",
+            PaletteAction::StopAll,
+        ),
+        palette_item(
+            "kill session + services",
+            "close all tmux windows (asks to confirm)",
+            PaletteAction::KillAll,
+        ),
+        palette_item(
+            "reload config",
+            "re-read tux.json on demand (R)",
+            PaletteAction::ReloadConfig,
+        ),
+        palette_item(
+            "switch workspace",
+            "open the workspace picker (W)",
+            PaletteAction::SwitchWorkspace,
+        ),
+        palette_item(
+            "cycle theme",
+            "auto -> dark -> light -> mono",
+            PaletteAction::CycleTheme,
+        ),
+        palette_item(
+            "search logs",
+            "find in output, highlight matches (/)",
+            PaletteAction::SearchLogs,
+        ),
+        palette_item(
+            "copy logs",
+            "copy selection or visible output (y)",
+            PaletteAction::CopyLogs,
+        ),
+        palette_item(
+            "save snapshot",
+            "save workspace, layout, scroll and filters",
+            PaletteAction::SaveSnapshot,
+        ),
+        palette_item(
+            "restore snapshot",
+            "restore saved workspace, layout and scroll",
+            PaletteAction::RestoreSnapshot,
+        ),
+        palette_item(
+            "open service URL",
+            "open configured url or localhost port (o)",
+            PaletteAction::OpenUrl,
+        ),
+        palette_item(
+            "edit service config",
+            "edit fields for selected service and save",
+            PaletteAction::EditService,
+        ),
+        palette_item(
+            "add new service",
+            "append a service entry and start it",
+            PaletteAction::NewService,
+        ),
+        palette_item(
+            "edit service env vars",
+            "edit .env or inline env for selected service",
+            PaletteAction::EditServiceEnv,
+        ),
+        palette_item(
+            "edit config in $EDITOR",
+            "open raw tux.json in $VISUAL/$EDITOR (E)",
+            PaletteAction::EditConfigRaw,
+        ),
+        palette_item(
+            "edit env file in $EDITOR",
+            "open selected service env_file or .env raw",
+            PaletteAction::EditEnvRaw,
+        ),
+    ]
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct WorkspacePicker {
+    pub entries: Vec<WorkspaceEntry>,
+    pub selected: usize,
+}
+
 pub struct App {
     pub services: Vec<Service>,
     pub selected: usize,
@@ -89,19 +279,53 @@ pub struct App {
     pub help_open: bool,
     pub help_query: String,
     pub help_scroll: usize,
+    pub search_query: String,
+    pub search_editing: bool,
+    pub search_line: Option<usize>,
+    pub filter_query: String,
+    pub filter_editing: bool,
+    filter_orig: Option<usize>,
+    pub selection_keyboard: bool,
+    pub selection: Option<LogSelection>,
+    selection_pending: Option<LogPos>,
+    pub theme: Theme,
+    pub keymap: Keymap,
+    pub active_profile: Option<String>,
+    pub notify: bool,
+    pub notify_request: Option<(String, String)>,
+    pub open_request: Option<String>,
+    pub palette_open: bool,
+    pub palette_query: String,
+    pub palette_selected: usize,
+    pub service_editor: Option<ServiceEditor>,
+    pub env_editor: Option<EnvEditor>,
+    pub edit_request: Option<EditRequest>,
+    pub edit_failure: Option<EditFailure>,
+    pub copy_request: Option<String>,
+    pub workspace_picker: Option<WorkspacePicker>,
+    pub workspace_request: Option<PathBuf>,
+    pub config_path: PathBuf,
+    pub log_dir: Option<PathBuf>,
     pub interactive: bool,
     pub term_size: (u16, u16),
     pub status_msg: Option<(String, Instant)>,
     pub preview_size: (u16, u16),
     pub dirty: bool,
     pub quit: bool,
-    pub attach_request: Option<usize>,
     pub tmux: Tmux,
     pub session: String,
     pub detach_key: String,
     pub shell_name: String,
     relink_on_next_panes: bool,
     tx: Sender<PollCmd>,
+}
+
+fn same_workspace(recorded: &str, path: &std::path::Path) -> bool {
+    let a = PathBuf::from(recorded)
+        .canonicalize()
+        .unwrap_or_else(|_| PathBuf::from(recorded));
+    let b = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    a == b
 }
 
 impl App {
@@ -127,10 +351,13 @@ impl App {
                 state: ServiceState::Unknown,
                 op: Op::None,
                 preview: Preview::default(),
+                cursor: None,
+                usage: None,
+                port_ready: None,
                 last_command: String::new(),
             })
             .collect();
-        Self {
+        let mut app = Self {
             services,
             selected: 0,
             focus: Focus::Sidebar,
@@ -138,20 +365,170 @@ impl App {
             help_open: false,
             help_query: String::new(),
             help_scroll: 0,
+            search_query: String::new(),
+            search_editing: false,
+            search_line: None,
+            filter_query: String::new(),
+            filter_editing: false,
+            filter_orig: None,
+            selection_keyboard: false,
+            selection: None,
+            selection_pending: None,
+            theme: cfg.theme,
+            keymap: cfg.keymap.clone(),
+            active_profile: cfg.active_profile.clone(),
+            notify: cfg.notify,
+            notify_request: None,
+            open_request: None,
+            palette_open: false,
+            palette_query: String::new(),
+            palette_selected: 0,
+            service_editor: None,
+            env_editor: None,
+            edit_request: None,
+            edit_failure: None,
+            copy_request: None,
+            workspace_picker: None,
+            workspace_request: None,
+            config_path: cfg.path.clone(),
+            log_dir: cfg.log_dir.clone(),
             interactive: false,
             term_size: (0, 0),
             status_msg: initial_msg.map(|m| (m, Instant::now())),
             preview_size: (0, 0),
             dirty: true,
             quit: false,
-            attach_request: None,
             tmux,
             session: cfg.session.clone(),
             detach_key: cfg.detach_key.clone(),
             shell_name,
             relink_on_next_panes: false,
             tx,
+        };
+        app.send_health_config(false);
+        if let Some(snap) = snapshot::load(&snapshot::path_for(&cfg.path)) {
+            if same_workspace(&snap.workspace, &cfg.path) {
+                app.apply_snapshot(&snap);
+            }
         }
+        app
+    }
+
+    fn send_health_config(&self, force: bool) {
+        let ports: Vec<(String, u16)> = self
+            .services
+            .iter()
+            .filter_map(|s| s.cfg.port.map(|port| (s.cfg.name.clone(), port)))
+            .collect();
+        if ports.is_empty() && !force {
+            return;
+        }
+        let _ = self.tx.send(PollCmd::HealthConfig(ports));
+    }
+
+    fn snapshot_state(&self) -> snapshot::Snapshot {
+        let workspace = self
+            .config_path
+            .canonicalize()
+            .unwrap_or_else(|_| self.config_path.clone())
+            .to_string_lossy()
+            .into_owned();
+        let mut scroll = std::collections::BTreeMap::new();
+        for s in &self.services {
+            if s.preview.scroll_from_bottom > 0 {
+                scroll.insert(s.cfg.name.clone(), s.preview.scroll_from_bottom);
+            }
+        }
+        snapshot::Snapshot {
+            workspace,
+            selected: self.services[self.selected].cfg.name.clone(),
+            focus: match self.focus {
+                Focus::Sidebar => "sidebar".into(),
+                Focus::Preview => "preview".into(),
+            },
+            search: self.search_query.clone(),
+            scroll,
+        }
+    }
+
+    pub fn save_snapshot(&mut self) {
+        let path = snapshot::path_for(&self.config_path);
+        let snap = self.snapshot_state();
+        match snapshot::save(&path, &snap) {
+            Ok(()) => self.set_msg("snapshot saved"),
+            Err(e) => self.set_msg(format!("snapshot save failed: {e}")),
+        }
+    }
+
+    fn apply_snapshot(&mut self, snap: &snapshot::Snapshot) {
+        if let Some(idx) = self
+            .services
+            .iter()
+            .position(|s| s.cfg.name == snap.selected)
+        {
+            self.selected = idx;
+        }
+        self.focus = if snap.focus == "preview" {
+            Focus::Preview
+        } else {
+            Focus::Sidebar
+        };
+        self.search_query = snap.search.clone();
+        self.search_editing = false;
+        self.search_line = None;
+        for s in &mut self.services {
+            let offset = snap.scroll.get(&s.cfg.name).copied().unwrap_or(0);
+            s.preview.scroll_from_bottom = offset;
+            if offset > 0 {
+                s.preview.follow = false;
+            }
+        }
+        self.clamp_previews();
+        self.request_capture_for_selected();
+        self.dirty = true;
+    }
+
+    pub fn restore_snapshot(&mut self) {
+        let path = snapshot::path_for(&self.config_path);
+        let Some(snap) = snapshot::load(&path) else {
+            self.set_msg("no snapshot saved");
+            return;
+        };
+        if !snap.workspace.is_empty() && !same_workspace(&snap.workspace, &self.config_path) {
+            let target = PathBuf::from(&snap.workspace);
+            if target.is_file() {
+                self.set_msg("restoring workspace from snapshot");
+                self.workspace_request = Some(target);
+            } else {
+                self.set_msg("snapshot workspace file is missing");
+            }
+            return;
+        }
+        self.apply_snapshot(&snap);
+        self.set_msg("snapshot restored");
+    }
+
+    pub fn open_selected_url(&mut self) {
+        let cfg = &self.services[self.selected].cfg;
+        let url = cfg
+            .url
+            .clone()
+            .or_else(|| cfg.port.map(|port| format!("http://localhost:{port}")));
+        match url {
+            Some(url) => {
+                self.open_request = Some(url.clone());
+                self.set_msg(format!("opening {url}"));
+            }
+            None => self.set_msg("no url or port configured for this service"),
+        }
+    }
+
+    pub fn group_action_targets(&self, group: &str) -> Vec<usize> {
+        self.services
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, s)| s.cfg.groups.iter().any(|g| g == group).then_some(idx))
+            .collect()
     }
 
     pub fn selected_service(&self) -> &Service {
@@ -202,9 +579,1195 @@ impl App {
             return;
         }
         self.selected = idx;
+        self.search_query.clear();
+        self.search_editing = false;
+        self.search_line = None;
+        self.clear_selection();
         self.clamp_previews();
         self.request_capture_for_selected();
         self.dirty = true;
+    }
+
+    pub fn clear_search(&mut self) {
+        self.search_query.clear();
+        self.search_editing = false;
+        self.search_line = None;
+    }
+
+    fn open_search(&mut self) {
+        self.focus = Focus::Preview;
+        self.search_editing = true;
+        self.search_query.clear();
+        self.search_line = None;
+        self.clear_selection();
+    }
+
+    fn jump_search_line(&mut self, line: usize) {
+        let vp = self.viewport();
+        let svc = &mut self.services[self.selected];
+        let max_start = max_scroll(svc.preview.lines, vp);
+        if max_start == 0 {
+            return;
+        }
+        let clamped = line.min(svc.preview.lines.saturating_sub(1));
+        let start = clamped.saturating_sub(vp / 2).min(max_start);
+        svc.preview.scroll_from_bottom = max_start - start;
+        svc.preview.follow = false;
+        svc.preview.new_lines = 0;
+    }
+
+    fn commit_search(&mut self) {
+        self.search_editing = false;
+        if self.search_query.is_empty() {
+            self.clear_search();
+            return;
+        }
+        let query = self.search_query.clone();
+        let matches =
+            crate::state::matching_lines(&self.services[self.selected].preview.text, &query);
+        if matches.is_empty() {
+            self.search_line = None;
+            self.set_msg(format!("no matches for {query:?}"));
+            return;
+        }
+        let line = *matches.last().unwrap();
+        self.search_line = Some(line);
+        self.jump_search_line(line);
+    }
+
+    fn search_jump(&mut self, next: bool) {
+        let query = self.search_query.clone();
+        if query.is_empty() {
+            return;
+        }
+        let matches =
+            crate::state::matching_lines(&self.services[self.selected].preview.text, &query);
+        if matches.is_empty() {
+            self.search_line = None;
+            self.set_msg(format!("no matches for {query:?}"));
+            return;
+        }
+        let cur = self
+            .search_line
+            .and_then(|line| matches.iter().position(|&m| m == line));
+        let idx = match cur {
+            Some(i) if next => (i + 1) % matches.len(),
+            Some(i) => (i + matches.len() - 1) % matches.len(),
+            None => matches.len() - 1,
+        };
+        let line = matches[idx];
+        self.search_line = Some(line);
+        self.jump_search_line(line);
+    }
+
+    /// Service indices in display order: all services normally, or fuzzy
+    /// matches ranked by score while the sidebar filter is open.
+    pub fn visible_service_indices(&self) -> Vec<usize> {
+        if self.filter_query.is_empty() {
+            return (0..self.services.len()).collect();
+        }
+        let q = self.filter_query.as_str();
+        let mut scored: Vec<(i32, usize)> = self
+            .services
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| crate::state::fuzzy_score(q, &s.cfg.name).map(|score| (score, i)))
+            .collect();
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        scored.into_iter().map(|(_, i)| i).collect()
+    }
+
+    fn open_filter(&mut self) {
+        self.focus = Focus::Sidebar;
+        self.filter_editing = true;
+        self.filter_query.clear();
+        self.filter_orig = Some(self.selected);
+    }
+
+    fn close_filter(&mut self, restore: bool) {
+        let orig = self.filter_orig.take();
+        self.filter_editing = false;
+        self.filter_query.clear();
+        if restore {
+            if let Some(idx) = orig {
+                self.select(idx);
+            }
+        }
+    }
+
+    fn filter_update_selection(&mut self) {
+        let matches = self.visible_service_indices();
+        if matches.is_empty() {
+            return;
+        }
+        if !matches.contains(&self.selected) {
+            let target = matches[0];
+            self.select(target);
+        }
+    }
+
+    fn filter_move(&mut self, down: bool) {
+        let matches = self.visible_service_indices();
+        if matches.is_empty() {
+            return;
+        }
+        let pos = matches.iter().position(|&i| i == self.selected);
+        let next = match pos {
+            Some(i) if down => (i + 1) % matches.len(),
+            Some(i) => (i + matches.len() - 1) % matches.len(),
+            None => 0,
+        };
+        let target = matches[next];
+        self.select(target);
+    }
+
+    pub fn open_workspace_picker(&mut self, entries: Vec<WorkspaceEntry>) {
+        self.workspace_picker = Some(WorkspacePicker {
+            entries,
+            selected: 0,
+        });
+    }
+
+    pub fn palette_items(&self) -> Vec<PaletteItem> {
+        let query = self.palette_query.trim();
+        let mut actions = base_palette_actions();
+        let groups: BTreeSet<String> = self
+            .services
+            .iter()
+            .flat_map(|s| s.cfg.groups.iter().cloned())
+            .collect();
+        for group in groups {
+            actions.push(palette_item(
+                &format!("start group {group}"),
+                "start services tagged with this group",
+                PaletteAction::StartGroup(group.clone()),
+            ));
+            actions.push(palette_item(
+                &format!("restart group {group}"),
+                "restart services tagged with this group",
+                PaletteAction::RestartGroup(group.clone()),
+            ));
+            actions.push(palette_item(
+                &format!("stop group {group}"),
+                "stop services tagged with this group",
+                PaletteAction::StopGroup(group),
+            ));
+        }
+        let mut items: Vec<(i32, PaletteItem)> = actions
+            .into_iter()
+            .filter_map(|item| {
+                if query.is_empty() {
+                    return Some((0, item));
+                }
+                crate::state::fuzzy_score(query, &item.label).map(|s| (s, item))
+            })
+            .collect();
+        if !query.is_empty() {
+            items.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
+        }
+        items.into_iter().map(|(_, item)| item).collect()
+    }
+
+    fn open_palette(&mut self) {
+        self.palette_open = true;
+        self.palette_query.clear();
+        self.palette_selected = 0;
+    }
+
+    fn handle_palette_key(&mut self, key: KeyEvent, ctrl: bool, alt: bool) {
+        match key.code {
+            KeyCode::Esc => self.palette_open = false,
+            KeyCode::Char('p') if ctrl && !alt => self.palette_open = false,
+            KeyCode::Up if !ctrl && !alt => {
+                self.palette_selected = self.palette_selected.saturating_sub(1);
+            }
+            KeyCode::Down if !ctrl && !alt => {
+                let len = self.palette_items().len();
+                if self.palette_selected + 1 < len {
+                    self.palette_selected += 1;
+                }
+            }
+            KeyCode::Enter if !ctrl && !alt => {
+                let items = self.palette_items();
+                if let Some(item) = items.get(self.palette_selected) {
+                    let action = item.action.clone();
+                    self.run_palette_action(action);
+                }
+            }
+            KeyCode::Backspace => {
+                self.palette_query.pop();
+                self.palette_selected = 0;
+            }
+            KeyCode::Char('u') if ctrl => {
+                self.palette_query.clear();
+                self.palette_selected = 0;
+            }
+            KeyCode::Char(c) if !ctrl && !alt => {
+                self.palette_query.push(c);
+                self.palette_selected = 0;
+            }
+            _ => {}
+        }
+    }
+
+    fn run_palette_action(&mut self, action: PaletteAction) {
+        self.palette_open = false;
+        match action {
+            PaletteAction::StartAll => self.bulk_start(),
+            PaletteAction::RestartAll => self.bulk_restart(),
+            PaletteAction::StopAll => self.bulk_stop(),
+            PaletteAction::KillAll => self.mode = Mode::ConfirmKill,
+            PaletteAction::ReloadConfig => self.reload_config(),
+            PaletteAction::SwitchWorkspace => self.load_workspace_picker(),
+            PaletteAction::CycleTheme => {
+                self.theme = self.theme.next();
+                self.set_msg(format!("theme: {}", self.theme.label()));
+            }
+            PaletteAction::SearchLogs => self.open_search(),
+            PaletteAction::CopyLogs => self.copy_selection_or_visible(),
+            PaletteAction::StartGroup(group) => self.bulk_start_group(&group),
+            PaletteAction::RestartGroup(group) => self.bulk_restart_group(&group),
+            PaletteAction::StopGroup(group) => self.bulk_stop_group(&group),
+            PaletteAction::SaveSnapshot => self.save_snapshot(),
+            PaletteAction::RestoreSnapshot => self.restore_snapshot(),
+            PaletteAction::OpenUrl => self.open_selected_url(),
+            PaletteAction::EditService => self.open_service_editor(),
+            PaletteAction::NewService => self.open_new_service_editor(),
+            PaletteAction::EditServiceEnv => {
+                if self.service_editor.is_none() {
+                    self.open_service_editor();
+                }
+                self.open_env_editor();
+            }
+            PaletteAction::EditConfigRaw => self.request_edit_config(),
+            PaletteAction::EditEnvRaw => self.request_edit_selected_env_file(),
+        }
+        self.dirty = true;
+    }
+
+    pub fn request_edit_config(&mut self) {
+        self.edit_request = Some(EditRequest::Open(EditTarget::Config));
+        self.set_msg("opening tux.json in $EDITOR...");
+        self.dirty = true;
+    }
+
+    pub fn request_edit_selected_env_file(&mut self) {
+        if self.services.is_empty() || self.selected >= self.services.len() {
+            return;
+        }
+        let idx = self.selected;
+        let fallback = self.services[idx].cfg.clone();
+        let fields = editor::load_fields(&self.config_path, idx, &fallback);
+        match editor::resolve_env_file_path(&self.config_path, &fields) {
+            Ok(path) => {
+                self.edit_request = Some(EditRequest::Open(EditTarget::EnvFile(path)));
+                self.set_msg("opening env file in $EDITOR...");
+            }
+            Err(e) => self.set_msg(format!("env edit failed: {e}")),
+        }
+        self.dirty = true;
+    }
+
+    pub fn request_edit_env_source(&mut self) {
+        let target = match self.env_editor.as_ref() {
+            Some(env) => match env.target {
+                editor::EnvTarget::File => EditTarget::EnvFile(env.file_path.clone()),
+                editor::EnvTarget::Inline => EditTarget::Config,
+            },
+            None => return,
+        };
+        self.edit_request = Some(EditRequest::Open(target));
+        self.set_msg("opening env source in $EDITOR...");
+        self.dirty = true;
+    }
+
+    fn handle_edit_failure_key(&mut self, key: KeyEvent, ctrl: bool, alt: bool) {
+        match key.code {
+            KeyCode::Char('e') if !ctrl && !alt => {
+                if let Some(failure) = self.edit_failure.take() {
+                    self.edit_request = Some(EditRequest::Retry(failure.session));
+                    self.set_msg("reopening $EDITOR...");
+                }
+            }
+            KeyCode::Char('d') if !ctrl && !alt => {
+                self.edit_failure = None;
+                self.set_msg("edit discarded; file unchanged");
+            }
+            _ => {}
+        }
+        self.dirty = true;
+    }
+
+    pub fn apply_external_edit(&mut self, outcome: EditOutcome) {
+        match outcome {
+            EditOutcome::Unchanged { target } => {
+                self.edit_failure = None;
+                self.set_msg(format!("no changes in {}", target.label()));
+            }
+            EditOutcome::Invalid { session, error } => {
+                self.edit_failure = Some(EditFailure { session, error });
+                self.set_msg("edit not saved: live file unchanged · e re-edit · d discard");
+            }
+            EditOutcome::Saved { target, rollback } => {
+                self.edit_failure = None;
+                self.handle_external_saved(target, rollback);
+            }
+        }
+        self.dirty = true;
+    }
+
+    fn handle_external_saved(&mut self, target: EditTarget, rollback: Option<EnvRollback>) {
+        match self.try_reload_config() {
+            Ok(()) => {
+                self.refresh_editors_after_external();
+                self.set_msg(format!("edit saved: {} · config reloaded", target.label()));
+            }
+            Err(e) => {
+                if let Some(rb) = rollback {
+                    match external_editor::rollback_env(&rb) {
+                        Ok(()) => {
+                            let _ = self.try_reload_config();
+                            self.set_msg(format!("reload failed: {e}; env file restored"));
+                        }
+                        Err(rb_err) => {
+                            self.set_msg(format!("reload failed: {e}; rollback failed: {rb_err}"));
+                        }
+                    }
+                } else {
+                    self.set_msg(format!("saved, but reload failed: {e}"));
+                }
+            }
+        }
+    }
+
+    fn refresh_editors_after_external(&mut self) {
+        let Some(ed) = self.service_editor.clone() else {
+            return;
+        };
+        if ed.is_new {
+            return;
+        }
+        let name = ed
+            .fields
+            .iter()
+            .find(|f| f.label == "name")
+            .map(|f| f.value.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| ed.service_name.clone());
+        let Some(idx) = self.services.iter().position(|s| s.cfg.name == name) else {
+            self.service_editor = None;
+            self.env_editor = None;
+            return;
+        };
+        let fallback = self.services[idx].cfg.clone();
+        let fields = editor::load_fields(&self.config_path, idx, &fallback);
+        let selected = ed.selected.min(fields.len().saturating_sub(1));
+        self.service_editor = Some(ServiceEditor {
+            service_index: idx,
+            service_name: fallback.name.clone(),
+            is_new: false,
+            fields,
+            selected,
+            editing: false,
+            buffer: String::new(),
+        });
+        if self.env_editor.is_some() {
+            self.open_env_editor();
+        }
+    }
+
+    pub fn open_service_editor(&mut self) {
+        let idx = self.selected;
+        let fallback = self.services[idx].cfg.clone();
+        let fields = editor::load_fields(&self.config_path, idx, &fallback);
+        let service_name = fallback.name.clone();
+        self.service_editor = Some(ServiceEditor {
+            service_index: idx,
+            service_name,
+            is_new: false,
+            fields,
+            selected: 0,
+            editing: false,
+            buffer: String::new(),
+        });
+        self.set_msg(
+            "edit service · Enter edit · Ctrl+E env · Ctrl+N new · Ctrl+S save · Esc close",
+        );
+        self.dirty = true;
+    }
+
+    pub fn open_new_service_editor(&mut self) {
+        self.service_editor = Some(ServiceEditor {
+            service_index: self.services.len(),
+            service_name: "new service".into(),
+            is_new: true,
+            fields: editor::blank_fields(),
+            selected: 0,
+            editing: false,
+            buffer: String::new(),
+        });
+        self.set_msg("new service · Enter edit fields · Ctrl+S save · Esc close");
+        self.dirty = true;
+    }
+
+    fn handle_editor_key(&mut self, key: KeyEvent, ctrl: bool, alt: bool) {
+        let mut save = false;
+        let mut new_service = false;
+        let mut env_edit = false;
+        let mut raw_edit = false;
+        {
+            let Some(ed) = self.service_editor.as_mut() else {
+                return;
+            };
+            if ed.editing {
+                match key.code {
+                    KeyCode::Esc => {
+                        ed.editing = false;
+                        ed.buffer.clear();
+                    }
+                    KeyCode::Enter => ed.commit_buffer(),
+                    KeyCode::Backspace => {
+                        ed.buffer.pop();
+                    }
+                    KeyCode::Char('s') if ctrl => save = true,
+                    KeyCode::Char('u') if ctrl => ed.buffer.clear(),
+                    KeyCode::Char(c) if !ctrl && !alt => ed.buffer.push(c),
+                    _ => {}
+                }
+            } else {
+                match key.code {
+                    KeyCode::Esc => {
+                        self.service_editor = None;
+                        self.set_msg("config edit cancelled");
+                        self.dirty = true;
+                        return;
+                    }
+                    KeyCode::Up | KeyCode::Char('k') if !ctrl && !alt => {
+                        ed.selected = ed.selected.saturating_sub(1);
+                    }
+                    KeyCode::Down | KeyCode::Char('j') if !ctrl && !alt => {
+                        if ed.selected + 1 < ed.fields.len() {
+                            ed.selected += 1;
+                        }
+                    }
+                    KeyCode::Enter if !ctrl && !alt => {
+                        ed.buffer = ed.selected_value().to_string();
+                        ed.editing = true;
+                    }
+                    KeyCode::Char('s') if ctrl => save = true,
+                    KeyCode::Char('n') if ctrl => new_service = true,
+                    KeyCode::Char('e') if ctrl => env_edit = true,
+                    KeyCode::Char('o') if ctrl => raw_edit = true,
+                    _ => {}
+                }
+            }
+        }
+        if save {
+            self.save_service_editor();
+        } else if new_service {
+            self.open_new_service_editor();
+        } else if env_edit {
+            self.open_env_editor();
+        } else if raw_edit {
+            self.request_edit_config();
+        }
+        self.dirty = true;
+    }
+
+    pub fn open_env_editor(&mut self) {
+        let Some(ed) = self.service_editor.clone() else {
+            return;
+        };
+        match editor::load_env_editor(
+            &self.config_path,
+            ed.service_index,
+            &ed.service_name,
+            ed.is_new,
+            &ed.fields,
+        ) {
+            Ok(env) => {
+                self.env_editor = Some(env);
+                self.set_msg(
+                    "env vars · Enter edit · a add · d delete · Tab source · Ctrl+S save · Esc back",
+                );
+            }
+            Err(e) => self.set_msg(format!("env edit failed: {e}")),
+        }
+        self.dirty = true;
+    }
+
+    fn handle_env_editor_key(&mut self, key: KeyEvent, ctrl: bool, alt: bool) {
+        let mut save = false;
+        let mut raw_edit = false;
+        {
+            let Some(env) = self.env_editor.as_mut() else {
+                return;
+            };
+            if env.editing {
+                match key.code {
+                    KeyCode::Esc => env.cancel_edit(),
+                    KeyCode::Enter => {
+                        if let Err(e) = env.commit_buffer() {
+                            env.error = Some(e.to_string());
+                        }
+                    }
+                    KeyCode::Backspace => {
+                        env.buffer.pop();
+                    }
+                    KeyCode::Char('s') if ctrl => save = true,
+                    KeyCode::Char('u') if ctrl => env.buffer.clear(),
+                    KeyCode::Char(c) if !ctrl && !alt => env.buffer.push(c),
+                    _ => {}
+                }
+            } else {
+                match key.code {
+                    KeyCode::Esc => {
+                        self.env_editor = None;
+                        self.set_msg("env edit cancelled");
+                        self.dirty = true;
+                        return;
+                    }
+                    KeyCode::Up | KeyCode::Char('k') if !ctrl && !alt => env.move_selection(true),
+                    KeyCode::Down | KeyCode::Char('j') if !ctrl && !alt => {
+                        env.move_selection(false)
+                    }
+                    KeyCode::PageUp => {
+                        for _ in 0..8 {
+                            env.move_selection(true);
+                        }
+                    }
+                    KeyCode::PageDown => {
+                        for _ in 0..8 {
+                            env.move_selection(false);
+                        }
+                    }
+                    KeyCode::Home => env.selected = 0,
+                    KeyCode::End => env.selected = env.entries().len().saturating_sub(1),
+                    KeyCode::Enter if !ctrl && !alt => env.start_edit_selected(),
+                    KeyCode::Char('a') if !ctrl && !alt => env.start_add(),
+                    KeyCode::Char('d') if !ctrl && !alt => env.delete_selected(),
+                    KeyCode::Tab => env.toggle_target(),
+                    KeyCode::Char('s') if ctrl => save = true,
+                    KeyCode::Char('o') if ctrl => raw_edit = true,
+                    _ => {}
+                }
+            }
+        }
+        if save {
+            self.save_env_editor();
+        } else if raw_edit {
+            self.request_edit_env_source();
+        }
+        self.dirty = true;
+    }
+
+    fn save_env_editor(&mut self) {
+        let Some(mut env) = self.env_editor.clone() else {
+            return;
+        };
+        if env.editing {
+            if let Err(e) = env.commit_buffer() {
+                env.error = Some(e.to_string());
+                self.env_editor = Some(env);
+                self.dirty = true;
+                return;
+            }
+        }
+        match env.save_changes(&self.config_path) {
+            Ok(()) => {
+                self.env_editor = None;
+                self.set_msg("env saved · Ctrl+S save & restart service");
+            }
+            Err(e) => {
+                env.error = Some(e.to_string());
+                self.env_editor = Some(env);
+                self.set_msg(format!("env save failed: {e}"));
+            }
+        }
+        self.dirty = true;
+    }
+
+    fn save_service_editor(&mut self) {
+        let Some(mut ed) = self.service_editor.clone() else {
+            return;
+        };
+        if ed.editing {
+            ed.commit_buffer();
+        }
+        let name = ed
+            .fields
+            .iter()
+            .find(|f| f.label == "name")
+            .map(|f| f.value.trim().to_string())
+            .unwrap_or_default();
+        let is_new = ed.is_new;
+        if let Err(e) = editor::save_fields(&self.config_path, ed.service_index, is_new, &ed.fields)
+        {
+            if let Some(current) = self.service_editor.as_mut() {
+                *current = ed;
+            }
+            self.set_msg(format!("config save failed: {e}"));
+            self.dirty = true;
+            return;
+        }
+        self.service_editor = None;
+        self.set_msg("config saved");
+        self.reload_config();
+        if let Some(idx) = self.services.iter().position(|s| s.cfg.name == name) {
+            let live = self.live_service_state(idx);
+            let running = matches!(live, ServiceState::Running(_))
+                || (matches!(live, ServiceState::Unknown)
+                    && matches!(self.services[idx].state, ServiceState::Running(_)));
+            if running {
+                let now = Instant::now();
+                self.services[idx].op = Op::Stopping {
+                    since: now,
+                    restart: true,
+                };
+                self.send_ctrl_c(idx);
+                self.set_msg(format!("config saved; restarting {name}"));
+            } else if self.start_service(idx) {
+                self.set_msg(format!("config saved; starting {name}"));
+            }
+        }
+        self.dirty = true;
+    }
+
+    fn live_service_state(&self, idx: usize) -> ServiceState {
+        let Some((_, pane)) = &self.services[idx].ids else {
+            return ServiceState::Missing;
+        };
+        let Ok(panes) = self.tmux.poll_panes(&self.session) else {
+            return ServiceState::Unknown;
+        };
+        let obs = panes.iter().find(|p| &p.pane_id == pane);
+        crate::state::classify(obs)
+    }
+
+    fn topo_order(&self, targets: &[usize]) -> Vec<usize> {
+        let mut wanted: Vec<usize> = targets.to_vec();
+        let mut cursor = 0usize;
+        while cursor < wanted.len() {
+            let deps = self.services[wanted[cursor]].cfg.depends_on.clone();
+            for dep in deps {
+                if let Some(di) = self.services.iter().position(|s| s.cfg.name == dep) {
+                    if !wanted.contains(&di) {
+                        wanted.push(di);
+                    }
+                }
+            }
+            cursor += 1;
+        }
+        let mut indegree: HashMap<usize, usize> = wanted.iter().map(|&i| (i, 0)).collect();
+        let mut children: HashMap<usize, Vec<usize>> = HashMap::new();
+        for &idx in &wanted {
+            for dep in &self.services[idx].cfg.depends_on {
+                if let Some(di) = self.services.iter().position(|s| s.cfg.name == *dep) {
+                    if wanted.contains(&di) {
+                        *indegree.entry(idx).or_insert(0) += 1;
+                        children.entry(di).or_default().push(idx);
+                    }
+                }
+            }
+        }
+        let mut queue: Vec<usize> = wanted
+            .iter()
+            .filter(|idx| indegree.get(idx).copied().unwrap_or(0) == 0)
+            .copied()
+            .collect();
+        queue.sort_by_key(|&idx| self.services[idx].cfg.name.clone());
+        let mut order = Vec::with_capacity(wanted.len());
+        while let Some(idx) = queue.pop() {
+            order.push(idx);
+            if let Some(list) = children.get(&idx) {
+                for &child in list {
+                    if let Some(deg) = indegree.get_mut(&child) {
+                        *deg = deg.saturating_sub(1);
+                        if *deg == 0 {
+                            queue.push(child);
+                        }
+                    }
+                }
+            }
+        }
+        for idx in wanted {
+            if !order.contains(&idx) {
+                order.push(idx);
+            }
+        }
+        order
+    }
+
+    fn bulk_start_targets(&mut self, targets: &[usize]) -> usize {
+        let order = self.topo_order(targets);
+        let mut started = 0usize;
+        for idx in order {
+            if start_key(&self.services[idx].state).is_ok() && self.start_service(idx) {
+                started += 1;
+            }
+        }
+        started
+    }
+
+    fn bulk_start(&mut self) {
+        let targets: Vec<usize> = (0..self.services.len()).collect();
+        let started = self.bulk_start_targets(&targets);
+        self.set_msg(format!(
+            "start all: {started} service{}",
+            if started == 1 { "" } else { "s" }
+        ));
+        self.dirty = true;
+    }
+
+    fn bulk_restart_targets(&mut self, targets: &[usize]) -> usize {
+        let now = Instant::now();
+        let order = self.topo_order(targets);
+        let mut touched = 0usize;
+        for &idx in order.iter().rev() {
+            if matches!(self.services[idx].state, ServiceState::Running(_)) {
+                let (op, acts) = restart_key(&self.services[idx].state, self.services[idx].op, now);
+                self.services[idx].op = op;
+                for act in acts {
+                    match act {
+                        Action::SendCtrlC => {
+                            self.send_ctrl_c(idx);
+                            touched += 1;
+                        }
+                        Action::Start => {
+                            if self.start_service(idx) {
+                                touched += 1;
+                            }
+                        }
+                        Action::SlowNotice { .. } => {}
+                    }
+                }
+            }
+        }
+        for &idx in &order {
+            if matches!(
+                self.services[idx].state,
+                ServiceState::Idle | ServiceState::Crashed(_) | ServiceState::Missing
+            ) && self.start_service(idx)
+            {
+                touched += 1;
+            }
+        }
+        touched
+    }
+
+    fn bulk_restart(&mut self) {
+        let targets: Vec<usize> = (0..self.services.len()).collect();
+        let touched = self.bulk_restart_targets(&targets);
+        self.set_msg(format!(
+            "restart all: {touched} service{}",
+            if touched == 1 { "" } else { "s" }
+        ));
+        self.dirty = true;
+    }
+
+    fn bulk_stop_targets(&mut self, targets: &[usize]) -> usize {
+        let now = Instant::now();
+        let order = self.topo_order(targets);
+        let mut stopping = 0usize;
+        for &idx in order.iter().rev() {
+            if !targets.contains(&idx) {
+                continue;
+            }
+            if let Ok((op, acts)) = stop_key(&self.services[idx].state, self.services[idx].op, now)
+            {
+                self.services[idx].op = op;
+                for act in acts {
+                    if matches!(act, Action::SendCtrlC) {
+                        self.send_ctrl_c(idx);
+                        stopping += 1;
+                    }
+                }
+            }
+        }
+        stopping
+    }
+
+    fn bulk_stop(&mut self) {
+        let targets: Vec<usize> = (0..self.services.len()).collect();
+        let stopping = self.bulk_stop_targets(&targets);
+        self.set_msg(format!(
+            "stop all: {stopping} service{}",
+            if stopping == 1 { "" } else { "s" }
+        ));
+        self.dirty = true;
+    }
+
+    fn bulk_start_group(&mut self, group: &str) {
+        let targets = self.group_action_targets(group);
+        let started = self.bulk_start_targets(&targets);
+        self.set_msg(format!(
+            "start group {group}: {started} service{}",
+            if started == 1 { "" } else { "s" }
+        ));
+        self.dirty = true;
+    }
+
+    fn bulk_restart_group(&mut self, group: &str) {
+        let targets = self.group_action_targets(group);
+        let touched = self.bulk_restart_targets(&targets);
+        self.set_msg(format!(
+            "restart group {group}: {touched} service{}",
+            if touched == 1 { "" } else { "s" }
+        ));
+        self.dirty = true;
+    }
+
+    fn bulk_stop_group(&mut self, group: &str) {
+        let targets = self.group_action_targets(group);
+        let stopping = self.bulk_stop_targets(&targets);
+        self.set_msg(format!(
+            "stop group {group}: {stopping} service{}",
+            if stopping == 1 { "" } else { "s" }
+        ));
+        self.dirty = true;
+    }
+
+    fn load_workspace_picker(&mut self) {
+        let entries = workspaces::registered_entries();
+        self.open_workspace_picker(entries);
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.selection = None;
+        self.selection_keyboard = false;
+        self.selection_pending = None;
+    }
+
+    fn selection_text(&self) -> Option<String> {
+        let sel = self.selection?;
+        let lines = &self.services[self.selected].preview.text.lines;
+        if lines.is_empty() {
+            return None;
+        }
+        let (start, end) = sel.normalized();
+        let last_line = end.line.min(lines.len() - 1);
+        if start.line > last_line {
+            return None;
+        }
+        let mut out = Vec::new();
+        for (idx, text_line) in lines
+            .iter()
+            .enumerate()
+            .take(last_line + 1)
+            .skip(start.line)
+        {
+            let plain: String = text_line.spans.iter().map(|s| s.content.as_ref()).collect();
+            let chars: Vec<char> = plain.chars().collect();
+            let a = if idx == start.line {
+                start.col.min(chars.len())
+            } else {
+                0
+            };
+            let b = if idx == end.line {
+                end.col.saturating_add(1).min(chars.len())
+            } else {
+                chars.len()
+            };
+            let b = b.max(a);
+            out.push(chars[a..b].iter().collect::<String>());
+        }
+        let text = out.join("\n");
+        if text.trim().is_empty() {
+            None
+        } else {
+            Some(text)
+        }
+    }
+
+    pub fn copy_selection_or_visible(&mut self) {
+        if self.selection.is_some() {
+            let text = self.selection_text();
+            self.clear_selection();
+            match text {
+                Some(text) => {
+                    let count = text.lines().count();
+                    self.copy_request = Some(text);
+                    self.set_msg(format!(
+                        "copied {count} line{}",
+                        if count == 1 { "" } else { "s" }
+                    ));
+                }
+                None => self.set_msg("nothing to copy"),
+            }
+        } else {
+            self.copy_visible();
+        }
+    }
+
+    fn preview_line_pos(&self, column: u16, row: u16) -> Option<LogPos> {
+        let svc = self.services.get(self.selected)?;
+        let (line, cell_col) = crate::ui::preview_text_position(
+            self.term_size,
+            svc.preview.lines,
+            svc.preview.scroll_from_bottom,
+            column,
+            row,
+        )?;
+        let text_line = svc.preview.text.lines.get(line)?;
+        let plain: String = text_line.spans.iter().map(|s| s.content.as_ref()).collect();
+        let n_chars = plain.chars().count();
+        let col = if n_chars == 0 {
+            0
+        } else {
+            cell_col.min(n_chars - 1)
+        };
+        Some(LogPos { line, col })
+    }
+
+    fn selection_start_pending(&mut self, column: u16, row: u16) -> bool {
+        if let Some(pos) = self.preview_line_pos(column, row) {
+            self.focus = Focus::Preview;
+            self.selection_pending = Some(pos);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn selection_drag_to(&mut self, column: u16, row: u16) {
+        let Some(anchor) = self.selection_pending else {
+            return;
+        };
+        let Some(pos) = self.preview_line_pos(column, row) else {
+            return;
+        };
+        if self.interactive {
+            self.interactive = false;
+        }
+        self.selection = Some(LogSelection { anchor, head: pos });
+        self.selection_keyboard = false;
+        self.dirty = true;
+    }
+
+    fn selection_finish(&mut self, button: MouseButton) {
+        let Some(pos) = self.selection_pending.take() else {
+            return;
+        };
+        if self.selection.is_none() && button == MouseButton::Right {
+            // Right-click without dragging copies the clicked line.
+            self.selection = Some(LogSelection {
+                anchor: LogPos {
+                    line: pos.line,
+                    col: 0,
+                },
+                head: LogPos {
+                    line: pos.line,
+                    col: usize::MAX,
+                },
+            });
+            self.selection_keyboard = false;
+            self.copy_selection_or_visible();
+        }
+    }
+
+    fn toggle_keyboard_selection(&mut self) {
+        if self.selection_keyboard {
+            self.clear_selection();
+            self.dirty = true;
+            return;
+        }
+        let vp = self.viewport();
+        let svc = &self.services[self.selected];
+        if svc.preview.lines == 0 {
+            return;
+        }
+        let (start, _) = visible_range(svc.preview.lines, vp, svc.preview.scroll_from_bottom);
+        let anchor = LogPos {
+            line: start.min(svc.preview.lines.saturating_sub(1)),
+            col: 0,
+        };
+        self.focus = Focus::Preview;
+        self.selection = Some(LogSelection {
+            anchor,
+            head: LogPos {
+                line: anchor.line,
+                col: usize::MAX,
+            },
+        });
+        self.selection_keyboard = true;
+        self.selection_pending = None;
+        self.dirty = true;
+    }
+
+    fn move_selection_head(&mut self, down: bool) {
+        let total = self.services[self.selected].preview.lines;
+        if total == 0 {
+            return;
+        }
+        let Some(sel) = &mut self.selection else {
+            return;
+        };
+        let max_line = total.saturating_sub(1);
+        let new_line = if down {
+            (sel.head.line + 1).min(max_line)
+        } else {
+            sel.head.line.saturating_sub(1)
+        };
+        if new_line == sel.head.line {
+            return;
+        }
+        sel.head.line = new_line;
+        sel.head.col = usize::MAX;
+        let head_line = new_line;
+        self.ensure_line_visible(head_line);
+        self.dirty = true;
+    }
+
+    fn ensure_line_visible(&mut self, line: usize) {
+        let vp = self.viewport();
+        let total = self.services[self.selected].preview.lines;
+        if total == 0 || vp == 0 {
+            return;
+        }
+        let max_start = max_scroll(total, vp);
+        let svc = &mut self.services[self.selected];
+        let (start, end) = visible_range(total, vp, svc.preview.scroll_from_bottom);
+        let target_start = if line < start {
+            line
+        } else if line >= end {
+            line.saturating_sub(vp.saturating_sub(1))
+        } else {
+            return;
+        }
+        .min(max_start);
+        svc.preview.scroll_from_bottom = max_start.saturating_sub(target_start);
+        if svc.preview.scroll_from_bottom > 0 {
+            svc.preview.follow = false;
+        }
+    }
+
+    pub fn copy_visible(&mut self) {
+        let vp = self.viewport();
+        let svc = &self.services[self.selected];
+        let (start, end) = visible_range(svc.preview.lines, vp, svc.preview.scroll_from_bottom);
+        let lines = &svc.preview.text.lines;
+        let end = end.min(lines.len());
+        let start = start.min(end);
+        let mut copied: Vec<String> = lines[start..end]
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect();
+        while copied.last().is_some_and(|l| l.trim().is_empty()) {
+            copied.pop();
+        }
+        if copied.is_empty() {
+            self.set_msg("nothing to copy");
+            return;
+        }
+        let count = copied.len();
+        self.copy_request = Some(copied.join("\n"));
+        self.set_msg(format!(
+            "copied {count} line{}",
+            if count == 1 { "" } else { "s" }
+        ));
+    }
+
+    pub fn reload_config(&mut self) {
+        match self.try_reload_config() {
+            Ok(()) => {}
+            Err(e) => self.set_msg(format!("reload failed: {e}")),
+        }
+        self.dirty = true;
+    }
+
+    pub fn try_reload_config(&mut self) -> anyhow::Result<()> {
+        let mut cfg = crate::config::load(&self.config_path)?;
+        if let Some(profile) = self.active_profile.as_deref() {
+            cfg.apply_profile(profile)?;
+        }
+        if cfg.session != self.session || cfg.socket != self.tmux.socket {
+            anyhow::bail!("session/socket cannot change while running");
+        }
+        let rec = tmux::reconcile(&self.tmux, &cfg)?;
+        let old_services = std::mem::take(&mut self.services);
+        let selected_name = old_services.get(self.selected).map(|s| s.cfg.name.clone());
+        let old_selected = self.selected;
+        let mut old_by_name: HashMap<String, Service> = old_services
+            .into_iter()
+            .map(|s| (s.cfg.name.clone(), s))
+            .collect();
+        let new_names: HashSet<&str> = cfg.services.iter().map(|s| s.name.as_str()).collect();
+        let removed: Vec<String> = old_by_name
+            .keys()
+            .filter(|name| !new_names.contains(name.as_str()))
+            .cloned()
+            .collect();
+        for name in removed {
+            if let Some(old) = old_by_name.remove(&name) {
+                if let Some((window_id, _)) = old.ids {
+                    let _ = self.tmux.kill_window(&window_id);
+                }
+            }
+            tmux::clear_exit_status(&self.tmux, &self.session, &name);
+        }
+        let mut new_services = Vec::with_capacity(cfg.services.len());
+        for (i, scfg) in cfg.services.iter().enumerate() {
+            let ids = rec.ids.get(i).cloned().flatten();
+            let created = rec.created.get(i).copied().unwrap_or(false);
+            if let Some(mut svc) = old_by_name.remove(&scfg.name) {
+                if created {
+                    svc.preview = Preview::default();
+                    svc.state = ServiceState::Unknown;
+                    svc.op = Op::None;
+                    svc.last_command.clear();
+                    tmux::clear_exit_status(&self.tmux, &self.session, &scfg.name);
+                } else if svc.ids != ids {
+                    svc.state = ServiceState::Unknown;
+                    svc.op = Op::None;
+                }
+                svc.ids = ids;
+                svc.cfg = scfg.clone();
+                new_services.push(svc);
+            } else {
+                new_services.push(Service {
+                    cfg: scfg.clone(),
+                    ids,
+                    state: ServiceState::Unknown,
+                    op: Op::None,
+                    preview: Preview::default(),
+                    cursor: None,
+                    usage: None,
+                    port_ready: None,
+                    last_command: String::new(),
+                });
+            }
+        }
+        self.services = new_services;
+        self.log_dir = cfg.log_dir.clone();
+        self.detach_key = cfg.detach_key.clone();
+        self.theme = cfg.theme;
+        self.keymap = cfg.keymap.clone();
+        self.notify = cfg.notify;
+        self.send_health_config(true);
+        self.clear_search();
+        self.filter_query.clear();
+        self.filter_editing = false;
+        self.filter_orig = None;
+        self.selected = selected_name
+            .and_then(|name| self.services.iter().position(|s| s.cfg.name == name))
+            .unwrap_or_else(|| old_selected.min(self.services.len().saturating_sub(1)));
+        self.clamp_previews();
+        self.request_capture_for_selected();
+        self.refresh_window_keys();
+        let n = self.services.len();
+        let warnings = if rec.warnings.is_empty() {
+            String::new()
+        } else {
+            format!(" · {}", rec.warnings.join("; "))
+        };
+        self.set_msg(format!("config reloaded: {n} services{warnings}"));
+        self.dirty = true;
+        Ok(())
     }
 
     pub fn request_capture_for_selected(&mut self) {
@@ -237,6 +1800,20 @@ impl App {
 
     pub fn apply(&mut self, msg: PollMsg, now: Instant) {
         match msg {
+            PollMsg::Usage(usage) => {
+                for s in &mut self.services {
+                    if let Some((_, pane)) = &s.ids {
+                        s.usage = usage.get(pane).copied();
+                    }
+                }
+                self.dirty = true;
+            }
+            PollMsg::Health(health) => {
+                for s in &mut self.services {
+                    s.port_ready = health.get(&s.cfg.name).copied();
+                }
+                self.dirty = true;
+            }
             PollMsg::Panes(obs) => {
                 let selected = self.selected;
                 let allow_relink = self.relink_on_next_panes;
@@ -257,19 +1834,36 @@ impl App {
                             .find(|o| o.window_name == self.services[i].cfg.name),
                         None => None,
                     };
-                    let observed = crate::state::classify(found);
-                    if matches!(observed, ServiceState::Running(_)) {
-                        if let ServiceState::Running(c) = &observed {
-                            self.services[i].last_command = c.clone();
-                        }
-                    }
-                    let (state, op, actions) = advance(
-                        self.services[i].state.clone(),
-                        self.services[i].op,
-                        observed,
-                        now,
-                        timeout,
+                    let old_state = self.services[i].state.clone();
+                    let old_op = self.services[i].op;
+                    let base_observed = crate::state::classify(found);
+                    let status_path = tmux::exit_status_path(
+                        &self.tmux,
+                        &self.session,
+                        &self.services[i].cfg.name,
                     );
+                    let observed = if matches!(base_observed, ServiceState::Idle) {
+                        match old_op {
+                            // A exit status from a requested stop is not a crash.
+                            Op::Stopping { .. } => {
+                                let _ = std::fs::remove_file(&status_path);
+                                ServiceState::Idle
+                            }
+                            Op::None => tmux::read_exit_status(&status_path)
+                                .map(crate::state::state_from_exit)
+                                .unwrap_or(ServiceState::Idle),
+                        }
+                    } else {
+                        if matches!(base_observed, ServiceState::Running(_)) {
+                            let _ = std::fs::remove_file(&status_path);
+                        }
+                        base_observed
+                    };
+                    if let ServiceState::Running(c) = &observed {
+                        self.services[i].last_command = c.clone();
+                    }
+                    let (state, op, actions) =
+                        advance(old_state.clone(), old_op, observed, now, timeout);
                     if matches!(state, ServiceState::Missing) {
                         if self.services[i].ids.is_some() {
                             ids_changed = true;
@@ -288,9 +1882,25 @@ impl App {
                             }
                         }
                     }
-                    let changed = state != self.services[i].state || op != self.services[i].op;
+                    let changed = state != old_state || op != old_op;
+                    let crash = match &state {
+                        ServiceState::Crashed(code)
+                            if !matches!(old_state, ServiceState::Crashed(_)) =>
+                        {
+                            Some(*code)
+                        }
+                        _ => None,
+                    };
                     self.services[i].state = state;
                     self.services[i].op = op;
+                    if let Some(code) = crash {
+                        let name = self.services[i].cfg.name.clone();
+                        self.set_msg(format!("{name}: crashed (exit {code})"));
+                        if self.notify {
+                            self.notify_request =
+                                Some((format!("{name} crashed"), format!("exit code {code}")));
+                        }
+                    }
                     if changed {
                         self.dirty = true;
                     }
@@ -312,10 +1922,14 @@ impl App {
             }
             PollMsg::SessionLost => {
                 let had_ids = self.services.iter().any(|s| s.ids.is_some());
+                let tmux = self.tmux.clone();
+                let session = self.session.clone();
                 for s in &mut self.services {
                     s.state = ServiceState::Missing;
                     s.op = Op::None;
                     s.ids = None;
+                    s.usage = None;
+                    tmux::clear_exit_status(&tmux, &session, &s.cfg.name);
                 }
                 self.relink_on_next_panes = true;
                 if had_ids {
@@ -328,6 +1942,7 @@ impl App {
                 text,
                 lines,
                 history_delta,
+                cursor,
             } => {
                 let vp = self.viewport();
                 let mut hit = false;
@@ -342,6 +1957,7 @@ impl App {
                         };
                         s.preview.text = text.clone();
                         s.preview.lines = lines;
+                        s.cursor = cursor;
                         if s.preview.follow {
                             s.preview.scroll_from_bottom = 0;
                             s.preview.new_lines = 0;
@@ -384,7 +2000,9 @@ impl App {
 
     fn run_action(&mut self, idx: usize, act: Action) {
         match act {
-            Action::Start => self.start_service(idx),
+            Action::Start => {
+                self.start_service(idx);
+            }
             Action::SendCtrlC => self.send_ctrl_c(idx),
             Action::SlowNotice { secs } => {
                 let t = self.services[idx].cfg.stop_timeout_secs;
@@ -402,6 +2020,12 @@ impl App {
                 if !same {
                     self.set_msg(msg);
                 }
+                if self.notify {
+                    self.notify_request = Some((
+                        format!("{name} slow stop"),
+                        format!("still running after {secs}s (limit {t}s)"),
+                    ));
+                }
                 self.dirty = true;
             }
         }
@@ -413,6 +2037,10 @@ impl App {
         }
         let svc = self.services[idx].cfg.clone();
         let ids = tmux::ensure_window(&self.tmux, &self.session, &svc, &self.detach_key)?;
+        if let Some(log_dir) = &self.log_dir {
+            let path = tmux::service_log_path(log_dir, &self.session, &svc.name);
+            let _ = self.tmux.ensure_log_pipe(&ids.1, &path);
+        }
         self.services[idx].ids = Some(ids.clone());
         self.refresh_window_keys();
         if idx == self.selected {
@@ -428,12 +2056,42 @@ impl App {
         Ok(ids)
     }
 
-    fn start_service(&mut self, idx: usize) {
+    fn start_service(&mut self, idx: usize) -> bool {
+        let deps = self.services[idx].cfg.depends_on.clone();
+        for dep in deps {
+            let Some(di) = self.services.iter().position(|s| s.cfg.name == dep) else {
+                let name = self.services[idx].cfg.name.clone();
+                self.set_msg(format!("{name}: blocked by unknown dependency {dep}"));
+                return false;
+            };
+            match self.services[di].state.clone() {
+                ServiceState::Running(_) => {}
+                ServiceState::Idle | ServiceState::Crashed(_) | ServiceState::Missing => {
+                    if !self.start_service(di) {
+                        let name = self.services[idx].cfg.name.clone();
+                        self.set_msg(format!("{name}: blocked by dependency {dep}"));
+                        return false;
+                    }
+                }
+                ServiceState::Unknown => {
+                    let name = self.services[idx].cfg.name.clone();
+                    self.set_msg(format!("{name}: blocked by dependency {dep}"));
+                    return false;
+                }
+            }
+        }
         let res = (|| -> anyhow::Result<()> {
             let (_, pane_id) = self.ensure_ids(idx)?;
             let svc = &self.services[idx];
             let cwd = svc.cfg.cwd.to_string_lossy().into_owned();
-            tmux::start_service(&self.tmux, &cwd, &svc.cfg.cmd, &pane_id)
+            tmux::start_tracked_service(
+                &self.tmux,
+                &self.session,
+                &svc.cfg.name,
+                &cwd,
+                &svc.cfg.cmd,
+                &pane_id,
+            )
         })();
         match res {
             Ok(()) => {
@@ -441,8 +2099,12 @@ impl App {
                 let name = self.services[idx].cfg.name.clone();
                 self.set_msg(format!("{name}: start sent"));
                 self.dirty = true;
+                true
             }
-            Err(e) => self.set_msg(format!("start failed: {e}")),
+            Err(e) => {
+                self.set_msg(format!("start failed: {e}"));
+                false
+            }
         }
     }
 
@@ -454,19 +2116,26 @@ impl App {
     }
 
     pub fn handle_mouse(&mut self, me: MouseEvent, now: Instant) {
-        if self.help_open || self.mode == Mode::ConfirmKill {
+        if self.help_open || self.mode == Mode::ConfirmKill || self.filter_editing {
             return;
         }
         match me.kind {
             MouseEventKind::ScrollUp => {
+                self.selection_pending = None;
                 self.focus = Focus::Preview;
                 self.scroll_selected(-3);
             }
             MouseEventKind::ScrollDown => {
+                self.selection_pending = None;
                 self.focus = Focus::Preview;
                 self.scroll_selected(3);
             }
-            MouseEventKind::Down(ratatui::crossterm::event::MouseButton::Left) => {
+            MouseEventKind::Down(MouseButton::Left) => {
+                if self.selection_start_pending(me.column, me.row) {
+                    let _ = now;
+                    self.dirty = true;
+                    return;
+                }
                 let (w, h) = self.term_size;
                 // Only the workspace takes clicks; the title bar and footer do not.
                 if me.row >= 1 && me.row < h.saturating_sub(1) {
@@ -489,6 +2158,9 @@ impl App {
                     } else {
                         let sidebar = crate::ui::sidebar_width(w);
                         if me.column < sidebar {
+                            if self.interactive {
+                                self.interactive = false;
+                            }
                             self.focus = Focus::Sidebar;
                             if let Some(idx) = crate::ui::service_at_position(
                                 self.term_size,
@@ -504,6 +2176,19 @@ impl App {
                         }
                     }
                 }
+            }
+            MouseEventKind::Down(MouseButton::Right) => {
+                if self.selection.is_some() {
+                    self.copy_selection_or_visible();
+                } else {
+                    let _ = self.selection_start_pending(me.column, me.row);
+                }
+            }
+            MouseEventKind::Drag(MouseButton::Left | MouseButton::Right) => {
+                self.selection_drag_to(me.column, me.row);
+            }
+            MouseEventKind::Up(button @ (MouseButton::Left | MouseButton::Right)) => {
+                self.selection_finish(button);
             }
             _ => return,
         }
@@ -586,6 +2271,62 @@ impl App {
         self.dirty = true;
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
+        if self.edit_failure.is_some() {
+            self.handle_edit_failure_key(key, ctrl, alt);
+            return;
+        }
+        if self.workspace_picker.is_some() {
+            let mut close = false;
+            let mut open: Option<PathBuf> = None;
+            let ws_key = self.keymap.workspace();
+            {
+                let picker = self.workspace_picker.as_mut().expect("picker checked");
+                match key.code {
+                    KeyCode::Esc | KeyCode::Char('q') if !ctrl && !alt => {
+                        close = true;
+                    }
+                    KeyCode::Char(c) if !ctrl && !alt && c == ws_key => {
+                        close = true;
+                    }
+                    KeyCode::Char('j') | KeyCode::Down if !ctrl && !alt => {
+                        if picker.selected + 1 < picker.entries.len() {
+                            picker.selected += 1;
+                        }
+                    }
+                    KeyCode::Char('k') | KeyCode::Up if !ctrl && !alt => {
+                        if picker.selected > 0 {
+                            picker.selected -= 1;
+                        }
+                    }
+                    KeyCode::Enter if !ctrl && !alt => {
+                        if let Some(entry) = picker.entries.get(picker.selected) {
+                            open = Some(entry.path.clone());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if close {
+                self.workspace_picker = None;
+            }
+            if let Some(path) = open {
+                self.workspace_picker = None;
+                self.workspace_request = Some(path);
+            }
+            return;
+        }
+        if self.env_editor.is_some() {
+            self.handle_env_editor_key(key, ctrl, alt);
+            return;
+        }
+        if self.service_editor.is_some() {
+            self.handle_editor_key(key, ctrl, alt);
+            return;
+        }
+        if self.palette_open {
+            self.handle_palette_key(key, ctrl, alt);
+            return;
+        }
         if self.help_open {
             match key.code {
                 KeyCode::Esc => {
@@ -615,6 +2356,52 @@ impl App {
             }
             return;
         }
+        if self.filter_editing {
+            match key.code {
+                KeyCode::Esc => self.close_filter(true),
+                KeyCode::Enter => {
+                    if !self.visible_service_indices().is_empty() {
+                        self.close_filter(false);
+                    }
+                }
+                KeyCode::Backspace => {
+                    self.filter_query.pop();
+                    self.filter_update_selection();
+                }
+                KeyCode::Char('u') if ctrl => {
+                    self.filter_query.clear();
+                    self.filter_update_selection();
+                }
+                KeyCode::Down => self.filter_move(true),
+                KeyCode::Up => self.filter_move(false),
+                KeyCode::Char(c) if !ctrl && !alt => {
+                    self.filter_query.push(c);
+                    self.filter_update_selection();
+                }
+                _ => {}
+            }
+            return;
+        }
+        if self.search_editing {
+            match key.code {
+                KeyCode::Esc => self.clear_search(),
+                KeyCode::Enter => self.commit_search(),
+                KeyCode::Backspace => {
+                    self.search_query.pop();
+                    self.search_line = None;
+                }
+                KeyCode::Char('u') if ctrl => {
+                    self.search_query.clear();
+                    self.search_line = None;
+                }
+                KeyCode::Char(c) if !ctrl && !alt => {
+                    self.search_query.push(c);
+                    self.search_line = None;
+                }
+                _ => {}
+            }
+            return;
+        }
         if self.interactive {
             self.handle_interactive_key(key, now);
             return;
@@ -638,6 +2425,40 @@ impl App {
         }
 
         match key.code {
+            KeyCode::Char(c)
+                if !ctrl && !alt && c == self.keymap.search() && self.focus == Focus::Sidebar =>
+            {
+                self.open_filter()
+            }
+            KeyCode::Char(c) if !ctrl && !alt && c == self.keymap.search() => self.open_search(),
+            KeyCode::Char(c) if !ctrl && !alt && c == self.keymap.copy() => {
+                self.copy_selection_or_visible()
+            }
+            KeyCode::Char(c) if !ctrl && !alt && c == self.keymap.select() => {
+                self.toggle_keyboard_selection()
+            }
+            KeyCode::Char(c) if !ctrl && !alt && c == self.keymap.reload() => self.reload_config(),
+            KeyCode::Char(c) if !ctrl && !alt && c == self.keymap.workspace() => {
+                self.load_workspace_picker()
+            }
+            KeyCode::Char(c) if !ctrl && !alt && c == self.keymap.open() => {
+                self.open_selected_url()
+            }
+            KeyCode::Char('e') if !ctrl && !alt => self.open_service_editor(),
+            KeyCode::Char('E') if !ctrl && !alt => self.request_edit_config(),
+            KeyCode::Char('p') if ctrl && !alt => self.open_palette(),
+            KeyCode::Char('n') if !ctrl && !alt && !self.search_query.is_empty() => {
+                self.search_jump(true)
+            }
+            KeyCode::Char('N') if !ctrl && !alt && !self.search_query.is_empty() => {
+                self.search_jump(false)
+            }
+            KeyCode::Esc if !ctrl && !alt && !self.search_query.is_empty() => {
+                self.clear_search();
+            }
+            KeyCode::Esc if !ctrl && !alt && self.selection.is_some() => {
+                self.clear_selection();
+            }
             KeyCode::Tab | KeyCode::BackTab if !ctrl && !alt => {
                 self.focus = match self.focus {
                     Focus::Sidebar => Focus::Preview,
@@ -660,16 +2481,16 @@ impl App {
             KeyCode::Char('c') if ctrl && !alt => {
                 self.set_msg("q quits, x stops the selected service");
             }
-            KeyCode::Char('q') if !ctrl && !alt => {
+            KeyCode::Char(c) if !ctrl && !alt && c == self.keymap.quit() => {
                 self.quit = true;
                 let _ = self.tx.send(PollCmd::Shutdown);
             }
-            KeyCode::Char('?') if !ctrl && !alt => {
+            KeyCode::Char(c) if !ctrl && !alt && c == self.keymap.help() => {
                 self.help_open = true;
                 self.help_query.clear();
                 self.help_scroll = 0;
             }
-            KeyCode::Char('X') if !ctrl && !alt => {
+            KeyCode::Char(c) if !ctrl && !alt && c == self.keymap.kill() => {
                 self.mode = Mode::ConfirmKill;
             }
             KeyCode::Char(c @ '1'..='9') if !ctrl && !alt => {
@@ -684,7 +2505,13 @@ impl App {
                         self.select(self.selected + 1);
                     }
                 }
-                Focus::Preview => self.scroll_selected_lines(false),
+                Focus::Preview => {
+                    if self.selection_keyboard {
+                        self.move_selection_head(true);
+                    } else {
+                        self.scroll_selected_lines(false);
+                    }
+                }
             },
             KeyCode::Down if !ctrl && !alt => match self.focus {
                 Focus::Sidebar => {
@@ -692,7 +2519,13 @@ impl App {
                         self.select(self.selected + 1);
                     }
                 }
-                Focus::Preview => self.scroll_selected_lines(false),
+                Focus::Preview => {
+                    if self.selection_keyboard {
+                        self.move_selection_head(true);
+                    } else {
+                        self.scroll_selected_lines(false);
+                    }
+                }
             },
             KeyCode::Char('k') if !ctrl && !alt => match self.focus {
                 Focus::Sidebar => {
@@ -700,7 +2533,13 @@ impl App {
                         self.select(self.selected - 1);
                     }
                 }
-                Focus::Preview => self.scroll_selected_lines(true),
+                Focus::Preview => {
+                    if self.selection_keyboard {
+                        self.move_selection_head(false);
+                    } else {
+                        self.scroll_selected_lines(true);
+                    }
+                }
             },
             KeyCode::Up if !ctrl && !alt => match self.focus {
                 Focus::Sidebar => {
@@ -708,34 +2547,41 @@ impl App {
                         self.select(self.selected - 1);
                     }
                 }
-                Focus::Preview => self.scroll_selected_lines(true),
+                Focus::Preview => {
+                    if self.selection_keyboard {
+                        self.move_selection_head(false);
+                    } else {
+                        self.scroll_selected_lines(true);
+                    }
+                }
             },
             KeyCode::Enter if !ctrl && !alt => {
                 if self.selected_service().ids.is_some() {
-                    if self.focus == Focus::Preview {
-                        self.interactive = true;
-                        self.set_msg("interactive preview: keys go to pane, Esc/Ctrl+q exits");
-                    } else {
-                        self.attach_request = Some(self.selected);
-                    }
+                    self.clear_search();
+                    self.clear_selection();
+                    self.focus = Focus::Preview;
+                    self.interactive = true;
+                    let name = self.services[self.selected].cfg.name.clone();
+                    tmux::clear_exit_status(&self.tmux, &self.session, &name);
+                    self.set_msg("interactive preview: keys go to pane, Esc/Ctrl+q exits");
                 } else {
                     self.set_msg("service is missing: press s to recreate it");
                 }
             }
-            KeyCode::Char('s') if !ctrl && !alt => {
+            KeyCode::Char(c) if !ctrl && !alt && c == self.keymap.start() => {
                 let idx = self.selected;
                 match start_key(&self.services[idx].state) {
                     Ok(acts) => {
                         for a in acts {
                             if matches!(a, Action::Start) {
-                                self.start_service(idx);
+                                let _ = self.start_service(idx);
                             }
                         }
                     }
                     Err(msg) => self.set_msg(msg),
                 }
             }
-            KeyCode::Char('x') if !ctrl && !alt => {
+            KeyCode::Char(c) if !ctrl && !alt && c == self.keymap.stop() => {
                 let idx = self.selected;
                 match stop_key(&self.services[idx].state, self.services[idx].op, now) {
                     Ok((op, acts)) => {
@@ -749,14 +2595,16 @@ impl App {
                     Err(msg) => self.set_msg(msg),
                 }
             }
-            KeyCode::Char('r') if !ctrl && !alt => {
+            KeyCode::Char(c) if !ctrl && !alt && c == self.keymap.restart() => {
                 let idx = self.selected;
                 let (op, acts) = restart_key(&self.services[idx].state, self.services[idx].op, now);
                 self.services[idx].op = op;
                 for a in acts {
                     match a {
                         Action::SendCtrlC => self.send_ctrl_c(idx),
-                        Action::Start => self.start_service(idx),
+                        Action::Start => {
+                            let _ = self.start_service(idx);
+                        }
                         Action::SlowNotice { .. } => {}
                     }
                 }
@@ -817,6 +2665,11 @@ mod tests {
             autostart: false,
             stop_timeout_secs: 15,
             env: Vec::new(),
+            shell: None,
+            groups: Vec::new(),
+            depends_on: Vec::new(),
+            port: None,
+            url: None,
         };
         Config {
             path: std::path::PathBuf::new(),
@@ -825,6 +2678,12 @@ mod tests {
             detach_key: "C-q".into(),
             stop_timeout_secs: 15,
             preview_lines: 500,
+            log_dir: None,
+            theme: Default::default(),
+            notify: false,
+            profiles: Default::default(),
+            keymap: Default::default(),
+            active_profile: None,
             services: vec![svc("alpha"), svc("beta")],
         }
     }
@@ -845,6 +2704,89 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let app = App::new(&test_cfg(), vec![None, None], Tmux::new(None), tx, None);
         (app, rx)
+    }
+
+    #[test]
+    fn topo_orders_dependencies_and_blocks_unknown_dependency() {
+        let mut cfg = test_cfg();
+        cfg.services[1].depends_on = vec!["alpha".into()];
+        let (tx, _rx) = mpsc::channel();
+        let mut app = App::new(&cfg, vec![None, None], Tmux::new(None), tx, None);
+        assert_eq!(app.topo_order(&[1]), vec![0, 1]);
+        assert_eq!(app.topo_order(&[1, 0]), vec![0, 1]);
+
+        app.services[0].state = ServiceState::Unknown;
+        app.services[1].state = ServiceState::Idle;
+        assert!(!app.start_service(1));
+        assert!(app
+            .status_msg
+            .as_ref()
+            .is_some_and(|(m, _)| m.contains("blocked by dependency alpha")));
+    }
+
+    #[test]
+    fn crash_exit_status_sets_crashed_and_stop_discards_it() {
+        let mut cfg = test_cfg();
+        cfg.session = "s-crash".into();
+        cfg.socket = Some("tux-app-crash-test".into());
+        let tmux = Tmux::new(cfg.socket.clone());
+        let status = tmux::exit_status_path(&tmux, &cfg.session, "alpha");
+        std::fs::write(&status, "7\n").unwrap();
+
+        let (tx, _rx) = mpsc::channel();
+        let mut app = App::new(
+            &cfg,
+            vec![
+                Some(("@0".into(), "%0".into())),
+                Some(("@1".into(), "%1".into())),
+            ],
+            tmux.clone(),
+            tx,
+            None,
+        );
+        app.notify = true;
+        let now = Instant::now();
+        let idle = PaneObs {
+            command: "bash".into(),
+            shell_in_foreground: Some(true),
+            ..obs("alpha", "@0", "%0")
+        };
+        app.apply(PollMsg::Panes(vec![idle.clone()]), now);
+        assert_eq!(app.services[0].state, ServiceState::Crashed(7));
+        assert!(app
+            .status_msg
+            .as_ref()
+            .is_some_and(|(m, _)| m.contains("crashed (exit 7)")));
+        let (title, body) = app.notify_request.take().expect("crash notification");
+        assert!(title.contains("alpha crashed"), "{title}");
+        assert!(body.contains('7'), "{body}");
+
+        // A requested stop clears the recorded status instead of reporting a crash.
+        std::fs::write(&status, "1\n").unwrap();
+        app.services[0].op = Op::Stopping {
+            since: now,
+            restart: false,
+        };
+        app.apply(PollMsg::Panes(vec![idle]), now);
+        assert_eq!(app.services[0].state, ServiceState::Idle);
+        assert!(!status.exists());
+
+        // Ctrl+C (130) while idle is not a crash either.
+        std::fs::write(&status, "130\n").unwrap();
+        let idle2 = PaneObs {
+            command: "bash".into(),
+            shell_in_foreground: Some(true),
+            ..obs("alpha", "@0", "%0")
+        };
+        app.apply(PollMsg::Panes(vec![idle2]), now);
+        assert_eq!(app.services[0].state, ServiceState::Idle);
+
+        // Starting something manually in the pane clears the stale crash file.
+        std::fs::write(&status, "7\n").unwrap();
+        app.apply(PollMsg::Panes(vec![obs("alpha", "@0", "%0")]), now);
+        assert!(matches!(app.services[0].state, ServiceState::Running(_)));
+        assert!(!status.exists());
+        let _ = std::fs::remove_file(&status);
     }
 
     #[test]

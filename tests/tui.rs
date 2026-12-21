@@ -5,15 +5,18 @@ use ratatui::crossterm::event::{
 use ratatui::style::{Color, Modifier};
 use ratatui::text::{Line, Text};
 use ratatui::Terminal;
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 use tux::app::{App, Focus, Mode, Preview};
 use tux::config::{Config, ServiceCfg};
+use tux::external_editor::{self, EditOutcome, EditRequest, EditTarget, ValidationContext};
 use tux::poller::{PollCmd, PollMsg};
 use tux::state::{max_scroll, Op, ServiceState};
 use tux::tmux::{PaneObs, Tmux};
 use tux::ui;
+use tux::workspaces::WorkspaceEntry;
 
 enum Ev {
     Key(KeyCode, KeyModifiers),
@@ -141,17 +144,28 @@ fn svc(name: &str) -> ServiceCfg {
         autostart: false,
         stop_timeout_secs: 2,
         env: Vec::new(),
+        shell: None,
+        groups: Vec::new(),
+        depends_on: Vec::new(),
+        port: None,
+        url: None,
     }
 }
 
 fn fixture_config() -> Config {
     Config {
-        path: PathBuf::from("/tmp/demo/tux.yaml"),
+        path: PathBuf::from("/tmp/demo/tux.json"),
         session: "demo".into(),
         socket: Some(format!("tux-unit-{}", std::process::id())),
         detach_key: "C-q".into(),
         stop_timeout_secs: 2,
         preview_lines: 500,
+        log_dir: None,
+        theme: Default::default(),
+        notify: false,
+        profiles: Default::default(),
+        keymap: Default::default(),
+        active_profile: None,
         services: vec![svc("alpha"), svc("beta"), svc("gamma")],
     }
 }
@@ -216,6 +230,7 @@ fn capture_meta(pane: &str, lines: &[&str], history_delta: usize) -> PollMsg {
         ),
         lines: lines.len(),
         history_delta,
+        cursor: None,
     }
 }
 
@@ -425,7 +440,8 @@ fn help_opens_searches_and_closes_on_esc() {
     assert_eq!(h.app.help_query, "pag");
     h.ctrl('u');
     assert!(h.app.help_query.is_empty());
-    h.expect_text("kill session + services");
+    h.expect_text("reload config")
+        .expect_text("switch workspace");
 
     h.key(KeyCode::Char('j'));
     assert_eq!(h.app.help_query, "j");
@@ -570,17 +586,19 @@ fn active_pane_highlight_switches_between_sidebar_output_and_interactive() {
 }
 
 #[test]
-fn enter_requests_attach_only_when_ids_exist() {
+fn enter_starts_interactive_output_only_when_ids_exist() {
     let (app, rx) = fixture_app();
     let mut h = Harness::new(app, rx, 80, 24);
     h.key(KeyCode::Enter);
-    assert_eq!(h.app.attach_request, Some(0));
-    assert!(!h.app.interactive);
+    assert!(h.app.interactive);
+    assert_eq!(h.app.focus, Focus::Preview);
+    assert!(!h.app.quit);
 
-    h.app.attach_request = None;
+    h.key(KeyCode::Esc);
+    assert!(!h.app.interactive);
     h.key(KeyCode::Char('3'));
     h.key(KeyCode::Enter);
-    assert_eq!(h.app.attach_request, None);
+    assert!(!h.app.interactive);
     h.expect_text("service is missing: press s to recreate it");
 }
 
@@ -689,6 +707,1051 @@ fn panes_capture_and_error_messages_apply_one_cycle_at_a_time() {
     h.expect_text("tmux exploded");
     h.expect_text("Can't reach tmux.");
     h.snap("poll_error");
+}
+
+#[test]
+fn crashed_service_renders_distinct_status() {
+    let (app, rx) = fixture_app();
+    let mut h = Harness::new(app, rx, 100, 30);
+    h.app.services[0].state = ServiceState::Crashed(7);
+    h.tick();
+    h.expect_text("▲")
+        .expect_text("crashed")
+        .expect_text("exit 7");
+}
+
+#[test]
+fn search_logs_highlights_navigates_and_clears() {
+    let (app, rx) = fixture_app();
+    let mut h = Harness::new(app, rx, 80, 24);
+    let lines: Vec<Line<'static>> = (0..60)
+        .map(|i| {
+            if i % 10 == 0 {
+                Line::from(format!("error {i}"))
+            } else {
+                Line::from(format!("line {i}"))
+            }
+        })
+        .collect();
+    h.app.services[0].preview = Preview {
+        text: Text::from(lines),
+        lines: 60,
+        scroll_from_bottom: 0,
+        follow: true,
+        new_lines: 0,
+    };
+    h.tick();
+    h.key(KeyCode::Tab);
+
+    // `/` opens the log search and focuses the output pane.
+    h.key(KeyCode::Char('/'));
+    assert!(h.app.search_editing);
+    assert_eq!(h.app.focus, Focus::Preview);
+    h.expect_text("search")
+        .expect_text("type to find")
+        .expect_text("enter · esc");
+
+    for c in "error".chars() {
+        h.key(KeyCode::Char(c));
+    }
+    assert_eq!(h.app.search_query, "error");
+    h.expect_text("6 matches");
+
+    // Enter jumps to the newest match and leaves search active.
+    h.key(KeyCode::Enter);
+    assert!(!h.app.search_editing);
+    assert_eq!(h.app.search_line, Some(50));
+    assert!(!h.app.services[0].preview.follow);
+    h.expect_text("error 50")
+        .expect_text("6 matches")
+        .expect_text("n/N");
+
+    // N goes to the previous match; n cycles back.
+    h.key(KeyCode::Char('N'));
+    assert_eq!(h.app.search_line, Some(40));
+    h.expect_text("error 40");
+    h.key(KeyCode::Char('n'));
+    assert_eq!(h.app.search_line, Some(50));
+    h.expect_text("error 50");
+
+    // Esc clears an active search first; a second Esc leaves output focus.
+    h.key(KeyCode::Esc);
+    assert_eq!(h.app.search_query, "");
+    assert_eq!(h.app.focus, Focus::Preview);
+    h.expect_text("enter type");
+    h.key(KeyCode::Esc);
+    assert_eq!(h.app.focus, Focus::Sidebar);
+
+    // Typing while editing captures q/? instead of triggering global actions.
+    h.key(KeyCode::Tab);
+    h.key(KeyCode::Char('/'));
+    assert_eq!(h.app.search_query, "");
+    h.key(KeyCode::Char('q'));
+    h.key(KeyCode::Char('?'));
+    assert_eq!(h.app.search_query, "q?");
+    assert!(!h.app.quit);
+    assert!(!h.app.help_open);
+    h.key(KeyCode::Esc);
+    assert!(!h.app.search_editing);
+    assert_eq!(h.app.search_query, "");
+
+    // No matches reports and stays inspectable.
+    h.key(KeyCode::Char('/'));
+    for c in "zzz".chars() {
+        h.key(KeyCode::Char(c));
+    }
+    h.key(KeyCode::Enter);
+    assert!(h
+        .app
+        .status_msg
+        .as_ref()
+        .is_some_and(|(m, _)| m.contains("no matches")));
+    h.expect_text("0 matches");
+}
+
+#[test]
+fn sidebar_filter_fuzzy_jumps_cancels_and_restores() {
+    let (app, rx) = fixture_app();
+    let mut h = Harness::new(app, rx, 80, 24);
+
+    h.key(KeyCode::Char('/'));
+    assert!(h.app.filter_editing);
+    assert_eq!(h.app.focus, Focus::Sidebar);
+    h.expect_text("/ ")
+        .expect_text("3 matches")
+        .expect_text("enter choose");
+
+    for c in "ga".chars() {
+        h.key(KeyCode::Char(c));
+    }
+    assert_eq!(h.app.filter_query, "ga");
+    assert_eq!(h.app.selected, 2);
+    h.expect_text("1 match").expect_text("gamma");
+    assert!(
+        !h.screen().contains("01 ● alpha"),
+        "non-matching service hidden:\n{}",
+        h.screen()
+    );
+
+    h.key(KeyCode::Enter);
+    assert!(!h.app.filter_editing);
+    assert_eq!(h.app.selected, 2);
+    assert_eq!(h.app.filter_query, "");
+
+    // Esc restores the selection captured when the filter opened.
+    h.key(KeyCode::Char('/'));
+    h.key(KeyCode::Char('b'));
+    assert_eq!(h.app.selected, 1);
+    h.key(KeyCode::Esc);
+    assert!(!h.app.filter_editing);
+    assert_eq!(h.app.selected, 2);
+
+    // No matches keeps the prompt open and doesn't accept.
+    h.key(KeyCode::Char('/'));
+    for c in "zzz".chars() {
+        h.key(KeyCode::Char(c));
+    }
+    h.expect_text("0 matches")
+        .expect_text("no matching services");
+    h.key(KeyCode::Enter);
+    assert!(h.app.filter_editing);
+    h.key(KeyCode::Esc);
+    assert!(!h.app.filter_editing);
+}
+
+fn preview_cell_for(h: &Harness, line: usize, col: usize) -> (u16, u16) {
+    let (w, height) = h.app.term_size;
+    let svc = &h.app.services[h.app.selected];
+    for row in 0..height {
+        for x in 0..w {
+            if let Some((l, c)) = ui::preview_text_position(
+                (w, height),
+                svc.preview.lines,
+                svc.preview.scroll_from_bottom,
+                x,
+                row,
+            ) {
+                if l == line && c == col {
+                    return (x, row);
+                }
+            }
+        }
+    }
+    panic!("no preview cell for line {line} col {col}");
+}
+
+#[test]
+fn y_requests_clipboard_copy_of_visible_lines() {
+    let (app, rx) = fixture_app();
+    let mut h = Harness::new(app, rx, 80, 24);
+    h.key(KeyCode::Char('y'));
+    let text = h.app.copy_request.take().expect("copy request");
+    assert!(text.starts_with("line 20"), "{text}");
+    assert!(text.ends_with("line 30"), "{text}");
+    assert_eq!(text.lines().count(), 11);
+    h.expect_text("copied 11 lines");
+}
+
+#[test]
+fn mouse_drag_and_right_click_copy_log_selection() {
+    let (app, rx) = fixture_app();
+    let mut h = Harness::new(app, rx, 80, 24);
+    h.app.services[0].preview = Preview {
+        text: Text::from(vec![
+            Line::from("hello world"),
+            Line::from("second line"),
+            Line::from("third line"),
+        ]),
+        lines: 3,
+        scroll_from_bottom: 0,
+        follow: true,
+        new_lines: 0,
+    };
+    h.tick();
+
+    // Left-drag selects characters inclusively.
+    let (x0, y0) = preview_cell_for(&h, 1, 2);
+    let (x1, y1) = preview_cell_for(&h, 1, 5);
+    h.mouse(MouseEventKind::Down(MouseButton::Left), x0, y0);
+    h.mouse(MouseEventKind::Drag(MouseButton::Left), x1, y1);
+    h.mouse(MouseEventKind::Up(MouseButton::Left), x1, y1);
+    assert!(h.app.selection.is_some());
+    h.key(KeyCode::Char('y'));
+    assert_eq!(h.app.copy_request.take().as_deref(), Some("cond"));
+    assert!(h.app.selection.is_none());
+
+    // Multi-line drag joins line fragments with newlines.
+    let (x0, y0) = preview_cell_for(&h, 0, 6);
+    let (x1, y1) = preview_cell_for(&h, 2, 4);
+    h.mouse(MouseEventKind::Down(MouseButton::Left), x0, y0);
+    h.mouse(MouseEventKind::Drag(MouseButton::Left), x1, y1);
+    h.mouse(MouseEventKind::Up(MouseButton::Left), x1, y1);
+    h.key(KeyCode::Char('y'));
+    assert_eq!(
+        h.app.copy_request.take().as_deref(),
+        Some("world\nsecond line\nthird")
+    );
+
+    // Right-click without dragging copies the clicked log line.
+    let (x, y) = preview_cell_for(&h, 1, 0);
+    h.mouse(MouseEventKind::Down(MouseButton::Right), x, y);
+    h.mouse(MouseEventKind::Up(MouseButton::Right), x, y);
+    assert_eq!(h.app.copy_request.take().as_deref(), Some("second line"));
+    h.expect_text("copied 1 line");
+}
+
+#[test]
+fn keyboard_visual_selection_extends_and_copies() {
+    let (app, rx) = fixture_app();
+    let mut h = Harness::new(app, rx, 80, 24);
+    h.app.services[0].preview = Preview {
+        text: Text::from(vec![
+            Line::from("hello world"),
+            Line::from("second line"),
+            Line::from("third line"),
+        ]),
+        lines: 3,
+        scroll_from_bottom: 0,
+        follow: true,
+        new_lines: 0,
+    };
+    h.tick();
+
+    h.key(KeyCode::Char('v'));
+    assert!(h.app.selection_keyboard);
+    assert_eq!(h.app.focus, Focus::Preview);
+    h.key(KeyCode::Char('j'));
+    assert_eq!(h.app.selection.unwrap().head.line, 1);
+    h.key(KeyCode::Char('y'));
+    assert_eq!(
+        h.app.copy_request.take().as_deref(),
+        Some("hello world\nsecond line")
+    );
+    assert!(h.app.selection.is_none());
+
+    // Esc cancels an active keyboard selection.
+    h.key(KeyCode::Char('v'));
+    h.key(KeyCode::Esc);
+    assert!(h.app.selection.is_none());
+    assert_eq!(h.app.focus, Focus::Preview);
+}
+
+#[test]
+fn interactive_log_cursor_is_rendered_in_preview() {
+    let (app, rx) = fixture_app();
+    let mut h = Harness::new(app, rx, 80, 24);
+    h.key(KeyCode::Tab);
+    h.key(KeyCode::Enter);
+    assert!(h.app.interactive);
+    h.msg(PollMsg::Capture {
+        pane_id: "%0".into(),
+        text: Text::from(vec![Line::from("prompt ❯ ")]),
+        lines: 1,
+        history_delta: 0,
+        cursor: Some((0, 9)),
+    });
+    assert_eq!(h.app.services[0].cursor, Some((0, 9)));
+    let (x, y) = preview_cell_for(&h, 0, 9);
+    let cell = h.term.backend().buffer()[(x, y)].clone();
+    assert_eq!(cell.style().fg, Some(Color::Cyan));
+    assert!(cell.style().add_modifier.contains(Modifier::REVERSED));
+}
+
+#[test]
+fn palette_filters_runs_actions_and_closes() {
+    let (app, rx) = fixture_app();
+    let mut h = Harness::new(app, rx, 120, 30);
+
+    h.ctrl('p');
+    assert!(h.app.palette_open);
+    h.expect_text("command palette")
+        .expect_text("start all services")
+        .expect_text("cycle theme");
+
+    // Filter to one action; typing q must not quit.
+    for c in "theme".chars() {
+        h.key(KeyCode::Char(c));
+    }
+    assert_eq!(h.app.palette_query, "theme");
+    h.expect_text("cycle theme")
+        .expect_no_text("start all services");
+    h.key(KeyCode::Char('q'));
+    assert!(!h.app.quit);
+    h.key(KeyCode::Backspace);
+    assert_eq!(h.app.palette_query, "theme");
+    h.key(KeyCode::Enter);
+    assert!(!h.app.palette_open);
+    assert_eq!(h.app.theme, tux::config::Theme::Dark);
+    h.expect_text("theme: dark");
+}
+
+#[test]
+fn palette_bulk_actions_stop_restart_kill_and_misc() {
+    let (app, rx) = fixture_app();
+    let mut h = Harness::new(app, rx, 120, 30);
+
+    // Stop all: running alpha enters Stopping; idle beta is ignored.
+    h.ctrl('p');
+    for c in "stop all".chars() {
+        h.key(KeyCode::Char(c));
+    }
+    h.key(KeyCode::Enter);
+    assert!(matches!(
+        h.app.services[0].op,
+        Op::Stopping { restart: false, .. }
+    ));
+    assert_eq!(h.app.services[1].op, Op::None);
+    h.expect_text("stop all: 1 service");
+
+    // Restart all sets running services into restarting stop state.
+    h.app.services[1].state = ServiceState::Running("node".into());
+    h.app.services[0].op = Op::None;
+    h.ctrl('p');
+    for c in "restart all".chars() {
+        h.key(KeyCode::Char(c));
+    }
+    h.key(KeyCode::Enter);
+    assert!(matches!(
+        h.app.services[0].op,
+        Op::Stopping { restart: true, .. }
+    ));
+    assert!(matches!(
+        h.app.services[1].op,
+        Op::Stopping { restart: true, .. }
+    ));
+
+    // Kill all opens the confirmation modal.
+    h.ctrl('p');
+    for c in "kill session".chars() {
+        h.key(KeyCode::Char(c));
+    }
+    h.key(KeyCode::Enter);
+    assert_eq!(h.app.mode, Mode::ConfirmKill);
+    h.key(KeyCode::Esc);
+    assert_eq!(h.app.mode, Mode::Normal);
+
+    // Switch workspace opens the picker.
+    h.ctrl('p');
+    for c in "switch workspace".chars() {
+        h.key(KeyCode::Char(c));
+    }
+    h.key(KeyCode::Enter);
+    assert!(h.app.workspace_picker.is_some());
+    h.key(KeyCode::Esc);
+    assert!(h.app.workspace_picker.is_none());
+
+    // Search logs opens the search prompt.
+    h.ctrl('p');
+    for c in "search logs".chars() {
+        h.key(KeyCode::Char(c));
+    }
+    h.key(KeyCode::Enter);
+    assert!(h.app.search_editing);
+    h.key(KeyCode::Esc);
+
+    // Copy logs copies visible lines.
+    h.ctrl('p');
+    for c in "copy logs".chars() {
+        h.key(KeyCode::Char(c));
+    }
+    h.key(KeyCode::Enter);
+    assert!(h.app.copy_request.is_some());
+
+    // Esc closes the palette.
+    h.ctrl('p');
+    h.key(KeyCode::Esc);
+    assert!(!h.app.palette_open);
+}
+
+#[test]
+fn theme_remaps_named_colors_and_mono_clears_them() {
+    let (app, rx) = fixture_app();
+    let mut h = Harness::new(app, rx, 80, 24);
+    let has_fg = |h: &Harness, color: Color| {
+        let buf = h.term.backend().buffer();
+        (0..80).any(|x| (0..24).any(|y| buf[(x, y)].style().fg == Some(color)))
+    };
+    assert!(has_fg(&h, Color::Cyan));
+    h.app.theme = tux::config::Theme::Mono;
+    h.tick();
+    let buf = h.term.backend().buffer();
+    assert!(
+        !(0..80).any(|x| (0..24).any(|y| buf[(x, y)].style().fg == Some(Color::Cyan))),
+        "mono theme should remove explicit named colours"
+    );
+}
+
+#[test]
+fn hero_shows_service_usage_telemetry() {
+    let (app, rx) = fixture_app();
+    let mut h = Harness::new(app, rx, 120, 30);
+    h.app.services[0].usage = Some(tux::tmux::PaneUsage {
+        cpu_pct: 12.4,
+        rss_kb: 86_016,
+    });
+    h.tick();
+    h.expect_text("cpu 12% · rss 84M");
+}
+
+#[test]
+fn palette_group_actions_stop_only_group_members() {
+    let (app, rx) = fixture_app();
+    let mut h = Harness::new(app, rx, 120, 30);
+    h.app.services[0].cfg.groups = vec!["backend".into()];
+    h.app.services[1].cfg.groups = vec!["backend".into()];
+    h.tick();
+
+    h.ctrl('p');
+    for c in "group backend".chars() {
+        h.key(KeyCode::Char(c));
+    }
+    h.expect_text("stop group backend")
+        .expect_text("start group backend");
+    for _ in 0..20 {
+        h.key(KeyCode::Down);
+    }
+    // Filter directly to the stop action and run it.
+    h.key(KeyCode::Esc);
+    h.ctrl('p');
+    for c in "stop group backend".chars() {
+        h.key(KeyCode::Char(c));
+    }
+    h.key(KeyCode::Enter);
+    assert!(matches!(
+        h.app.services[0].op,
+        Op::Stopping { restart: false, .. }
+    ));
+    assert_eq!(h.app.services[1].op, Op::None);
+    h.expect_text("stop group backend: 1 service");
+}
+
+#[test]
+fn remapped_keys_work_and_help_shows_custom_labels() {
+    let (app, rx) = fixture_app();
+    let mut h = Harness::new(app, rx, 100, 30);
+    let mut overrides = BTreeMap::new();
+    overrides.insert("quit".to_string(), "Q".to_string());
+    overrides.insert("help".to_string(), "H".to_string());
+    h.app.keymap = tux::config::Keymap::from_overrides(&overrides).unwrap();
+
+    h.key(KeyCode::Char('?'));
+    assert!(!h.app.help_open, "old help key must be ignored");
+    h.key(KeyCode::Char('H'));
+    assert!(h.app.help_open);
+    h.expect_text("H").expect_text("show this help");
+    h.key(KeyCode::Esc);
+
+    h.key(KeyCode::Char('q'));
+    assert!(!h.app.quit, "old quit key must be ignored");
+    h.key(KeyCode::Char('Q'));
+    assert!(h.app.quit);
+}
+
+#[test]
+fn snapshot_save_restore_and_open_url() {
+    let (app, rx) = fixture_app();
+    let mut h = Harness::new(app, rx, 120, 30);
+    let unique = format!(
+        "tux-snap-tui-{}-{}.json",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let cfg_path = std::env::temp_dir().join(&unique);
+    h.app.config_path = cfg_path.clone();
+    let snap_path = tux::snapshot::path_for(&cfg_path);
+    let _ = std::fs::remove_file(&snap_path);
+
+    h.key(KeyCode::Tab);
+    h.key(KeyCode::PageUp);
+    h.app.search_query = "line".into();
+    let saved_offset = h.app.services[0].preview.scroll_from_bottom;
+    assert!(saved_offset > 0);
+
+    h.ctrl('p');
+    for c in "save snapshot".chars() {
+        h.key(KeyCode::Char(c));
+    }
+    h.key(KeyCode::Enter);
+    h.expect_text("snapshot saved");
+    assert!(snap_path.exists());
+
+    h.key(KeyCode::Char('2'));
+    h.key(KeyCode::Char('h'));
+    h.app.search_query.clear();
+    h.app.services[0].preview.scroll_from_bottom = 0;
+
+    h.ctrl('p');
+    for c in "restore snapshot".chars() {
+        h.key(KeyCode::Char(c));
+    }
+    h.key(KeyCode::Enter);
+    h.expect_text("snapshot restored");
+    assert_eq!(h.app.selected, 0);
+    assert_eq!(h.app.focus, Focus::Preview);
+    assert_eq!(h.app.search_query, "line");
+    assert_eq!(h.app.services[0].preview.scroll_from_bottom, saved_offset);
+    let _ = std::fs::remove_file(&snap_path);
+
+    // Open URL from configured url, then from port fallback, then error.
+    h.app.services[0].cfg.url = Some("http://localhost:1234".into());
+    h.key(KeyCode::Char('o'));
+    assert_eq!(
+        h.app.open_request.take().as_deref(),
+        Some("http://localhost:1234")
+    );
+    h.app.services[0].cfg.url = None;
+    h.app.services[0].cfg.port = Some(19000);
+    h.key(KeyCode::Char('o'));
+    assert_eq!(
+        h.app.open_request.take().as_deref(),
+        Some("http://localhost:19000")
+    );
+    h.app.services[0].cfg.port = None;
+    h.key(KeyCode::Char('o'));
+    h.expect_text("no url or port configured");
+}
+
+#[test]
+fn blocked_dependency_and_port_readiness_are_rendered() {
+    let (app, rx) = fixture_app();
+    let mut h = Harness::new(app, rx, 120, 30);
+    h.app.services[0].state = ServiceState::Idle;
+    h.app.services[1].cfg.depends_on = vec!["alpha".into()];
+    h.key(KeyCode::Char('2'));
+    h.tick();
+    h.expect_text("blocked")
+        .expect_text("waiting for dependency alpha");
+
+    h.key(KeyCode::Char('1'));
+    h.app.services[0].state = ServiceState::Running("node".into());
+    h.app.services[0].cfg.port = Some(19000);
+    h.app.services[0].port_ready = Some(true);
+    h.tick();
+    h.expect_text(":19000 ready");
+}
+
+#[test]
+fn slow_stop_sets_notification_request_when_enabled() {
+    let (app, rx) = fixture_app();
+    let mut h = Harness::new(app, rx, 80, 24);
+    h.app.notify = true;
+    h.key(KeyCode::Char('x'));
+    h.advance(Duration::from_secs(3));
+    h.msg(PollMsg::Panes(vec![obs("alpha", "@0", "%0", false)]));
+    let (title, body) = h.app.notify_request.take().expect("notification");
+    assert!(title.contains("alpha slow stop"), "{title}");
+    assert!(body.contains("3s"), "{body}");
+}
+
+#[test]
+fn service_editor_edits_cmd_and_saves_config_file() {
+    let dir = std::env::temp_dir().join(format!(
+        "tux-edit-tui-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let cfg_path = dir.join("tux.json");
+    std::fs::write(
+        &cfg_path,
+        r#"{"session":"ed","services":[{"name":"alpha","cmd":"sleep 30"}]}"#,
+    )
+    .unwrap();
+    let cfg = tux::config::load(&cfg_path).unwrap();
+    let (tx, rx) = mpsc::channel();
+    let app = App::new(
+        &cfg,
+        vec![Some(("@0".into(), "%0".into()))],
+        Tmux::new(Some("tux-edit-no-server".into())),
+        tx,
+        None,
+    );
+    let mut h = Harness::new(app, rx, 100, 30);
+    h.key(KeyCode::Char('e'));
+    assert!(h.app.service_editor.is_some());
+    h.expect_text("edit service: alpha").expect_text("sleep 30");
+    h.key(KeyCode::Down); // cmd
+    h.key(KeyCode::Enter);
+    h.ctrl('u');
+    for c in "echo edited; sleep 5".chars() {
+        h.key(KeyCode::Char(c));
+    }
+    h.key(KeyCode::Enter);
+    h.expect_text("echo edited; sleep 5");
+    h.ctrl('s');
+    assert!(h.app.service_editor.is_none());
+    let saved = tux::config::load(&cfg_path).unwrap();
+    assert_eq!(saved.services[0].cmd, "echo edited; sleep 5");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn service_editor_adds_new_service_with_ctrl_n() {
+    let dir = std::env::temp_dir().join(format!(
+        "tux-edit-new-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let cfg_path = dir.join("tux.json");
+    std::fs::write(
+        &cfg_path,
+        r#"{"session":"ed","services":[{"name":"alpha","cmd":"sleep 30"}]}"#,
+    )
+    .unwrap();
+    let cfg = tux::config::load(&cfg_path).unwrap();
+    let (tx, rx) = mpsc::channel();
+    let app = App::new(
+        &cfg,
+        vec![Some(("@0".into(), "%0".into()))],
+        Tmux::new(Some("tux-edit-no-server".into())),
+        tx,
+        None,
+    );
+    let mut h = Harness::new(app, rx, 100, 30);
+    h.key(KeyCode::Char('e'));
+    assert!(h.app.service_editor.is_some());
+    h.ctrl('n');
+    let ed = h.app.service_editor.as_ref().unwrap();
+    assert!(ed.is_new);
+    assert_eq!(ed.service_name, "new service");
+    h.expect_text("edit service: new service");
+
+    h.key(KeyCode::Enter);
+    for c in "beta".chars() {
+        h.key(KeyCode::Char(c));
+    }
+    h.key(KeyCode::Enter);
+    h.key(KeyCode::Down);
+    h.key(KeyCode::Enter);
+    for c in "echo beta".chars() {
+        h.key(KeyCode::Char(c));
+    }
+    h.key(KeyCode::Enter);
+    h.ctrl('s');
+    assert!(h.app.service_editor.is_none());
+    let saved = tux::config::load(&cfg_path).unwrap();
+    assert_eq!(saved.services.len(), 2);
+    assert_eq!(saved.services[1].name, "beta");
+    assert_eq!(saved.services[1].cmd, "echo beta");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn service_env_editor_edits_dotenv_and_saves() {
+    let dir = std::env::temp_dir().join(format!(
+        "tux-env-tui-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let svc_dir = dir.join("svc");
+    std::fs::create_dir_all(&svc_dir).unwrap();
+    std::fs::write(svc_dir.join(".env"), "# comment\nFOO=one\n").unwrap();
+    let cfg_path = dir.join("tux.json");
+    std::fs::write(
+        &cfg_path,
+        format!(
+            "{{\"session\":\"ed\",\"services\":[{{\"name\":\"alpha\",\"cwd\":\"{}\",\"cmd\":\"sleep 30\"}}]}}",
+            svc_dir.display()
+        ),
+    )
+    .unwrap();
+    let cfg = tux::config::load(&cfg_path).unwrap();
+    let (tx, rx) = mpsc::channel();
+    let app = App::new(
+        &cfg,
+        vec![Some(("@0".into(), "%0".into()))],
+        Tmux::new(Some("tux-edit-no-server".into())),
+        tx,
+        None,
+    );
+    let mut h = Harness::new(app, rx, 100, 30);
+    h.key(KeyCode::Char('e'));
+    h.ctrl('e');
+    assert!(h.app.env_editor.is_some());
+    h.expect_text("env vars: alpha").expect_text("FOO=one");
+    h.key(KeyCode::Enter);
+    h.ctrl('u');
+    for c in "FOO=\"two words\"".chars() {
+        h.key(KeyCode::Char(c));
+    }
+    h.key(KeyCode::Enter);
+    h.key(KeyCode::Char('a'));
+    for c in "BAR=two".chars() {
+        h.key(KeyCode::Char(c));
+    }
+    h.key(KeyCode::Enter);
+    h.ctrl('s');
+    assert!(h.app.env_editor.is_none());
+    assert!(h.app.service_editor.is_some());
+    let text = std::fs::read_to_string(svc_dir.join(".env")).unwrap();
+    assert!(text.contains("# comment"), "{text}");
+    assert!(text.contains("FOO=\"two words\""), "{text}");
+    assert!(text.contains("BAR=two"), "{text}");
+    h.ctrl('s');
+    assert!(h.app.service_editor.is_none());
+    let saved = tux::config::load(&cfg_path).unwrap();
+    assert!(saved.services[0]
+        .env
+        .contains(&("FOO".into(), "two words".into())));
+    assert!(saved.services[0]
+        .env
+        .contains(&("BAR".into(), "two".into())));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn service_env_editor_toggles_inline_and_saves_tux_json() {
+    let dir = std::env::temp_dir().join(format!(
+        "tux-env-inline-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let cfg_path = dir.join("tux.json");
+    std::fs::write(
+        &cfg_path,
+        r#"{"session":"ed","services":[{"name":"alpha","cwd":".","cmd":"sleep 30","env":{"A":"1"}}]}"#,
+    )
+    .unwrap();
+    let cfg = tux::config::load(&cfg_path).unwrap();
+    let (tx, rx) = mpsc::channel();
+    let app = App::new(
+        &cfg,
+        vec![Some(("@0".into(), "%0".into()))],
+        Tmux::new(Some("tux-edit-no-server".into())),
+        tx,
+        None,
+    );
+    let mut h = Harness::new(app, rx, 100, 30);
+    h.key(KeyCode::Char('e'));
+    h.ctrl('e');
+    let env = h.app.env_editor.as_ref().unwrap();
+    assert_eq!(env.target, tux::editor::EnvTarget::Inline);
+    h.expect_text("inline env").expect_text("A=1");
+    h.key(KeyCode::Enter);
+    h.ctrl('u');
+    for c in "A=updated".chars() {
+        h.key(KeyCode::Char(c));
+    }
+    h.key(KeyCode::Enter);
+    h.ctrl('s');
+    assert!(h.app.env_editor.is_none());
+    let saved = tux::config::load(&cfg_path).unwrap();
+    assert_eq!(
+        saved.services[0].env,
+        vec![("A".to_string(), "updated".to_string())]
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn external_config_edit_requests_and_failure_overlay() {
+    let dir = std::env::temp_dir().join(format!(
+        "tux-ext-tui-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let cfg_path = dir.join("tux.json");
+    let original = "{\"session\":\"ed\",\"services\":[{\"name\":\"alpha\",\"cwd\":\".\",\"cmd\":\"sleep 30\"}]}";
+    std::fs::write(&cfg_path, original).unwrap();
+    let cfg = tux::config::load(&cfg_path).unwrap();
+    let (tx, rx) = mpsc::channel();
+    let app = App::new(
+        &cfg,
+        vec![Some(("@0".into(), "%0".into()))],
+        Tmux::new(Some(format!("tux-ext-tui-{}", std::process::id()))),
+        tx,
+        None,
+    );
+    let mut h = Harness::new(app, rx, 100, 30);
+    h.key(KeyCode::Char('E'));
+    let request = h.app.edit_request.take().expect("E requests external edit");
+    assert!(matches!(request, EditRequest::Open(EditTarget::Config)));
+
+    let session = external_editor::prepare(EditTarget::Config, &cfg_path).unwrap();
+    std::fs::write(&session.temp_path, "{ broken").unwrap();
+    let ctx = ValidationContext {
+        active_profile: None,
+        session: Some("ed".into()),
+        socket: None,
+    };
+    let outcome = external_editor::finish(session, &ctx);
+    let temp_path = match &outcome {
+        EditOutcome::Invalid { session, .. } => session.temp_path.clone(),
+        _ => panic!("expected invalid outcome"),
+    };
+    h.app.apply_external_edit(outcome);
+    h.tick();
+    assert!(h.app.edit_failure.is_some());
+    h.expect_text("edit not saved").expect_text("d discard");
+
+    // Invalid edit leaves the live file untouched and reopens the same temp file.
+    h.key(KeyCode::Char('e'));
+    assert!(h.app.edit_failure.is_none());
+    let request = h.app.edit_request.take().expect("retry request");
+    let EditRequest::Retry(session) = request else {
+        panic!("expected retry request");
+    };
+    assert_eq!(session.temp_path, temp_path);
+    std::fs::write(&session.temp_path, "{ still broken").unwrap();
+    let outcome = external_editor::finish(session, &ctx);
+    h.app.apply_external_edit(outcome);
+    assert!(h.app.edit_failure.is_some());
+    h.key(KeyCode::Char('d'));
+    assert!(h.app.edit_failure.is_none());
+    assert!(!temp_path.exists());
+    assert_eq!(std::fs::read_to_string(&cfg_path).unwrap(), original);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn external_edit_saved_refreshes_service_and_env_editors() {
+    let dir = std::env::temp_dir().join(format!(
+        "tux-ext-save-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let svc_dir = dir.join("svc");
+    std::fs::create_dir_all(&svc_dir).unwrap();
+    std::fs::write(svc_dir.join(".env"), "FOO=one\n").unwrap();
+    let cfg_path = dir.join("tux.json");
+    let socket = format!("tux-ext-save-{}", std::process::id());
+    std::fs::write(
+        &cfg_path,
+        format!(
+            "{{\"session\":\"ed\",\"socket\":\"{socket}\",\"services\":[{{\"name\":\"alpha\",\"cwd\":\"./svc\",\"cmd\":\"sleep 30\",\"env_file\":\".env\"}}]}}"
+        ),
+    )
+    .unwrap();
+    let cfg = tux::config::load(&cfg_path).unwrap();
+    let (tx, rx) = mpsc::channel();
+    let app = App::new(
+        &cfg,
+        vec![Some(("@0".into(), "%0".into()))],
+        Tmux::new(Some(socket.clone())),
+        tx,
+        None,
+    );
+    let mut h = Harness::new(app, rx, 100, 30);
+    let ctx = ValidationContext {
+        active_profile: None,
+        session: Some("ed".into()),
+        socket: Some(socket.clone()),
+    };
+
+    // Env editor Ctrl+O opens the resolved .env file.
+    h.key(KeyCode::Char('e'));
+    h.ctrl('e');
+    assert_eq!(
+        h.app.env_editor.as_ref().unwrap().target,
+        tux::editor::EnvTarget::File
+    );
+    h.ctrl('o');
+    let request = h.app.edit_request.take().expect("env raw request");
+    let EditRequest::Open(EditTarget::EnvFile(path)) = request else {
+        panic!("expected env file request");
+    };
+    assert_eq!(
+        path.canonicalize().unwrap(),
+        svc_dir.join(".env").canonicalize().unwrap()
+    );
+    let session = external_editor::prepare(EditTarget::EnvFile(path), &cfg_path).unwrap();
+    std::fs::write(&session.temp_path, "FOO=two\nBAR=three\n").unwrap();
+    let outcome = external_editor::finish(session, &ctx);
+    assert!(matches!(outcome, EditOutcome::Saved { .. }));
+    h.app.apply_external_edit(outcome);
+    let env = h.app.env_editor.as_ref().expect("env editor refreshed");
+    assert_eq!(env.entries().len(), 2);
+    assert_eq!(env.entries()[0].value, "two");
+    assert_eq!(env.entries()[1].key, "BAR");
+    assert!(h.app.status_msg.as_ref().unwrap().0.contains("edit saved"));
+
+    // Service editor Ctrl+O opens tux.json and refreshes fields after reload.
+    h.key(KeyCode::Esc);
+    assert!(h.app.env_editor.is_none());
+    assert!(h.app.service_editor.is_some());
+    h.ctrl('o');
+    let request = h.app.edit_request.take().expect("config raw request");
+    assert!(matches!(request, EditRequest::Open(EditTarget::Config)));
+    let session = external_editor::prepare(EditTarget::Config, &cfg_path).unwrap();
+    let edited = std::fs::read_to_string(&session.temp_path)
+        .unwrap()
+        .replace("sleep 30", "echo raw");
+    std::fs::write(&session.temp_path, edited).unwrap();
+    let outcome = external_editor::finish(session, &ctx);
+    assert!(matches!(outcome, EditOutcome::Saved { .. }));
+    h.app.apply_external_edit(outcome);
+    let ed = h
+        .app
+        .service_editor
+        .as_ref()
+        .expect("service editor refreshed");
+    let cmd = ed
+        .fields
+        .iter()
+        .find(|f| f.label == "cmd")
+        .map(|f| f.value.as_str())
+        .unwrap();
+    assert_eq!(cmd, "echo raw");
+    let _ = std::process::Command::new("tmux")
+        .args(["-L", &socket, "kill-server"])
+        .output();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn palette_requests_external_config_and_env_edits() {
+    let dir = std::env::temp_dir().join(format!(
+        "tux-ext-pal-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let svc_dir = dir.join("svc");
+    std::fs::create_dir_all(&svc_dir).unwrap();
+    std::fs::write(svc_dir.join(".env"), "A=1\n").unwrap();
+    let cfg_path = dir.join("tux.json");
+    std::fs::write(
+        &cfg_path,
+        "{\"session\":\"ed\",\"services\":[{\"name\":\"alpha\",\"cwd\":\"./svc\",\"cmd\":\"sleep 30\",\"env_file\":\".env\"}]}",
+    )
+    .unwrap();
+    let cfg = tux::config::load(&cfg_path).unwrap();
+    let (tx, rx) = mpsc::channel();
+    let app = App::new(
+        &cfg,
+        vec![Some(("@0".into(), "%0".into()))],
+        Tmux::new(Some(format!("tux-ext-pal-{}", std::process::id()))),
+        tx,
+        None,
+    );
+    let mut h = Harness::new(app, rx, 110, 30);
+    h.ctrl('p');
+    for c in "edit config in".chars() {
+        h.key(KeyCode::Char(c));
+    }
+    h.key(KeyCode::Enter);
+    assert!(matches!(
+        h.app.edit_request.take(),
+        Some(EditRequest::Open(EditTarget::Config))
+    ));
+    h.ctrl('p');
+    for c in "edit env file".chars() {
+        h.key(KeyCode::Char(c));
+    }
+    h.key(KeyCode::Enter);
+    let request = h.app.edit_request.take().expect("env palette request");
+    let EditRequest::Open(EditTarget::EnvFile(path)) = request else {
+        panic!("expected env file request");
+    };
+    assert_eq!(
+        path.canonicalize().unwrap(),
+        svc_dir.join(".env").canonicalize().unwrap()
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn workspace_picker_popup_selects_and_cancels() {
+    let (app, rx) = fixture_app();
+    let mut h = Harness::new(app, rx, 80, 24);
+    let entries = vec![
+        WorkspaceEntry {
+            path: PathBuf::from("/tmp/a/tux.json"),
+            session: "alpha".into(),
+            services: 2,
+        },
+        WorkspaceEntry {
+            path: PathBuf::from("/tmp/b/tux.json"),
+            session: "beta".into(),
+            services: 1,
+        },
+    ];
+    h.app.open_workspace_picker(entries);
+    h.tick();
+    h.expect_text("workspaces")
+        .expect_text("alpha")
+        .expect_text("beta");
+    h.key(KeyCode::Char('j'));
+    assert_eq!(h.app.workspace_picker.as_ref().unwrap().selected, 1);
+    h.key(KeyCode::Enter);
+    assert!(h.app.workspace_picker.is_none());
+    assert_eq!(
+        h.app.workspace_request,
+        Some(PathBuf::from("/tmp/b/tux.json"))
+    );
+
+    // Empty registry still opens the popup with guidance; Esc closes it.
+    h.app.open_workspace_picker(vec![]);
+    h.tick();
+    h.expect_text("no workspaces registered yet");
+    h.key(KeyCode::Esc);
+    assert!(h.app.workspace_picker.is_none());
 }
 
 #[test]
@@ -1186,41 +2249,39 @@ fn slow_stopping_visuals_follow_injected_clock() {
 fn actionline_tracks_focus_and_typing_prompt() {
     let (app, rx) = fixture_app();
     let mut h = Harness::new(app, rx, 120, 30);
-    h.expect_text("enter attach")
+    h.expect_text("enter type")
         .expect_text("restart")
-        .expect_text("enter acts on services");
+        .expect_text("enter types into output");
     h.key(KeyCode::Tab);
     h.expect_text("enter type")
-        .expect_text("enter types into output")
-        .expect_no_text("enter acts on services");
+        .expect_text("enter types into output");
     h.key(KeyCode::Enter);
     assert!(h.app.interactive);
     h.expect_text("typing")
-        .expect_text("alpha ›")
+        .expect_text("alpha › ▌")
         .expect_text("keys go to pane");
     h.key(KeyCode::Esc);
     h.expect_no_text("keys go to pane");
 }
 
 #[test]
-fn help_uses_configured_detach_key_label() {
-    let (mut app, rx) = fixture_app();
-    app.detach_key = "M-x".into();
-    let mut h = Harness::new(app, rx, 100, 30);
-    h.key(KeyCode::Char('?'));
-    for c in "detach".chars() {
-        h.key(KeyCode::Char(c));
-    }
-    h.expect_text("Alt+x").expect_no_text("Ctrl+q");
+fn interactive_mouse_sidebar_click_exits_and_selects() {
+    let (app, rx) = fixture_app();
+    let mut h = Harness::new(app, rx, 80, 24);
+    h.key(KeyCode::Tab);
+    h.key(KeyCode::Enter);
+    assert!(h.app.interactive);
+    assert_eq!(h.app.focus, Focus::Preview);
 
-    let (mut app, rx) = fixture_app();
-    app.detach_key = "F5".into();
-    let mut h = Harness::new(app, rx, 100, 30);
-    h.key(KeyCode::Char('?'));
-    for c in "detach".chars() {
-        h.key(KeyCode::Char(c));
-    }
-    h.expect_text("F5").expect_no_text("Ctrl+q");
+    h.mouse(MouseEventKind::Down(MouseButton::Left), 5, 5);
+    assert!(!h.app.interactive);
+    assert_eq!(h.app.focus, Focus::Sidebar);
+    assert_eq!(h.app.selected, 1);
+
+    h.key(KeyCode::Enter);
+    assert!(h.app.interactive);
+    assert_eq!(h.app.focus, Focus::Preview);
+    h.expect_text("beta › ▌");
 }
 
 #[test]
@@ -1242,7 +2303,7 @@ fn capture_error_renders_footer_without_state_change_and_recovers() {
     h.advance(Duration::from_secs(4));
     h.tick();
     h.expect_no_text("preview capture failed: boom");
-    h.expect_text("enter attach");
+    h.expect_text("enter type");
 }
 
 #[test]

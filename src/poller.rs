@@ -1,18 +1,23 @@
 use crate::state::{plain_text_to_text, strip_ansi, trim_trailing_blanks};
-use crate::tmux::{PaneObs, Tmux};
+use crate::tmux::{CursorPos, PaneObs, PaneUsage, Tmux};
 use ratatui::text::Text;
+use std::collections::HashMap;
+use std::net::{SocketAddr, TcpStream};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 pub enum PollMsg {
     Panes(Vec<PaneObs>),
+    Usage(HashMap<String, PaneUsage>),
+    Health(HashMap<String, bool>),
     SessionLost,
     Capture {
         pane_id: String,
         text: Text<'static>,
         lines: usize,
         history_delta: usize,
+        cursor: Option<(usize, usize)>,
     },
     CaptureError(String),
     Warning(String),
@@ -26,10 +31,12 @@ pub enum PollCmd {
     Resume,
     Shutdown,
     CaptureNow,
+    HealthConfig(Vec<(String, u16)>),
 }
 
 const PANES_INTERVAL: Duration = Duration::from_millis(500);
 const CAPTURE_INTERVAL: Duration = Duration::from_millis(200);
+const USAGE_INTERVAL: Duration = Duration::from_secs(1);
 
 pub fn spawn(
     tmux: Tmux,
@@ -45,10 +52,14 @@ pub fn spawn(
 
         let mut next_panes = Instant::now();
         let mut next_capture = Instant::now();
+        let mut next_usage = Instant::now();
+        let mut next_health = Instant::now();
+        let mut health_targets: Vec<(String, u16)> = Vec::new();
         let mut force_capture = true;
         let mut last_pane: Option<String> = None;
         let mut last_bytes: Vec<u8> = Vec::new();
         let mut last_history: usize = 0;
+        let mut last_cursor: Option<CursorPos> = None;
         let mut last_capture_error: Option<String> = None;
         let mut session_lost_sent = false;
 
@@ -111,10 +122,12 @@ pub fn spawn(
                         paused = false;
                         next_panes = Instant::now();
                         next_capture = Instant::now();
+                        next_usage = Instant::now();
                         force_capture = true;
                         last_bytes.clear();
                         last_pane = None;
                         last_history = 0;
+                        last_cursor = None;
                         last_capture_error = None;
                         session_lost_sent = false;
                     }
@@ -124,6 +137,10 @@ pub fn spawn(
                     PollCmd::CaptureNow => {
                         next_capture = Instant::now();
                         force_capture = true;
+                    }
+                    PollCmd::HealthConfig(targets) => {
+                        health_targets = targets;
+                        next_health = Instant::now();
                     }
                 }
             }
@@ -140,6 +157,28 @@ pub fn spawn(
                 match tmux.poll_panes(&session) {
                     Ok(panes) => {
                         session_lost_sent = false;
+                        if now >= next_usage {
+                            next_usage = now + USAGE_INTERVAL;
+                            if let Some(usage) = tmux.pane_usage(&panes) {
+                                let _ = tx_msg.send(PollMsg::Usage(usage));
+                            }
+                        }
+                        if !health_targets.is_empty() && now >= next_health {
+                            next_health = now + USAGE_INTERVAL;
+                            let mut health = HashMap::new();
+                            for (service, port) in &health_targets {
+                                let present =
+                                    panes.iter().any(|p| !p.dead && p.window_name == *service);
+                                let ready = present
+                                    && TcpStream::connect_timeout(
+                                        &SocketAddr::from(([127, 0, 0, 1], *port)),
+                                        Duration::from_millis(100),
+                                    )
+                                    .is_ok();
+                                health.insert(service.clone(), ready);
+                            }
+                            let _ = tx_msg.send(PollMsg::Health(health));
+                        }
                         let _ = tx_msg.send(PollMsg::Panes(panes));
                     }
                     Err(e) => {
@@ -178,19 +217,28 @@ pub fn spawn(
                                 || !same_pane
                                 || captured.bytes != last_bytes
                                 || captured.history_size != last_history
+                                || captured.cursor != last_cursor
                             {
                                 force_capture = false;
                                 last_pane = Some(pane_id.clone());
                                 last_bytes = captured.bytes.clone();
                                 last_history = captured.history_size;
-                                let (mut text, _) = parse_capture(&captured.bytes);
+                                last_cursor = captured.cursor.clone();
+                                let mut text = parse_capture_raw(&captured.bytes);
+                                let raw_lines = text.lines.len();
+                                let cursor = captured
+                                    .cursor
+                                    .as_ref()
+                                    .map(|c| (raw_lines.saturating_sub(c.height) + c.y, c.x));
                                 trim_trailing_blanks(&mut text);
                                 let lines = text.lines.len();
+                                let cursor = cursor.filter(|&(line, _)| line < lines);
                                 let _ = tx_msg.send(PollMsg::Capture {
                                     pane_id,
                                     text,
                                     lines,
                                     history_delta,
+                                    cursor,
                                 });
                             }
                         }
@@ -219,17 +267,20 @@ pub fn spawn(
     })
 }
 
-fn parse_capture(bytes: &[u8]) -> (Text<'static>, usize) {
+fn parse_capture_raw(bytes: &[u8]) -> Text<'static> {
     use ansi_to_tui::IntoText;
     if std::str::from_utf8(bytes).is_ok() {
-        if let Ok(mut t) = bytes.into_text() {
-            trim_trailing_blanks(&mut t);
-            let n = t.lines.len();
-            return (t, n);
+        if let Ok(t) = bytes.into_text() {
+            return t;
         }
     }
     let s = strip_ansi(bytes);
-    let mut t = plain_text_to_text(&s);
+    plain_text_to_text(&s)
+}
+
+#[cfg(test)]
+fn parse_capture(bytes: &[u8]) -> (Text<'static>, usize) {
+    let mut t = parse_capture_raw(bytes);
     trim_trailing_blanks(&mut t);
     let n = t.lines.len();
     (t, n)

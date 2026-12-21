@@ -1,0 +1,5 @@
+/target/
+/pkg/
+/.SRCINFO
+/*.pkg.tar.zst
+/tux.simple.json

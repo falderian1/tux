@@ -3,31 +3,41 @@ use clap::error::ErrorKind;
 use clap::{Parser, Subcommand};
 use ratatui::backend::CrosstermBackend;
 use ratatui::crossterm::event::{
-    self, DisableMouseCapture, EnableMouseCapture, Event, KeyEventKind,
+    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind,
 };
 use ratatui::crossterm::execute;
 use ratatui::crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
 };
 use ratatui::Terminal;
-use std::io::{self, Stdout};
+use std::io::{self, Stdout, Write};
 use std::path::PathBuf;
+use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Sender};
 use std::time::{Duration, Instant};
 use tux::app::App;
 use tux::config::{self, Config};
+use tux::external_editor::{self, EditRequest, ValidationContext};
 use tux::poller::{self, PollCmd, PollMsg};
+use tux::state::{self, ServiceState};
 use tux::tmux::{self, Tmux};
 use tux::ui;
+use tux::workspaces::{self, WorkspaceEntry};
 
 type Term = Terminal<CrosstermBackend<Stdout>>;
 
 #[derive(Parser, Debug)]
 #[command(name = "tux", version, about = "tmux service manager TUI")]
 struct Cli {
-    /// Path to tux.yaml (default: search cwd and parents)
+    /// Path to tux.json (default: search cwd and parents)
     #[arg(short = 'c', long = "config", global = true)]
     config: Option<PathBuf>,
+    /// Pick a registered workspace instead of using the local config
+    #[arg(long = "workspaces")]
+    workspaces: bool,
+    /// Limit services to a named profile from the config
+    #[arg(long, global = true)]
+    profile: Option<String>,
     #[command(subcommand)]
     cmd: Option<Cmd>,
 }
@@ -38,6 +48,18 @@ enum Cmd {
     Up,
     /// Kill the session
     Down,
+    /// Print service status
+    Status {
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Attach to a service in tmux
+    Attach { name: String },
+    /// Send the start command to a service
+    Start { name: String },
+    /// Send Ctrl+C to a service
+    Stop { name: String },
 }
 
 fn main() {
@@ -61,18 +83,83 @@ fn run() -> Result<()> {
     };
     let cfg_path = match cli.config {
         Some(p) => p,
+        None if cli.workspaces => {
+            let entries = workspaces::registered_entries();
+            if cli.cmd.is_some() {
+                if entries.len() == 1 {
+                    entries[0].path.clone()
+                } else if entries.is_empty() {
+                    anyhow::bail!(
+                        "no workspaces registered yet; run tux in a project directory or with -c PATH once"
+                    );
+                } else {
+                    anyhow::bail!("multiple workspaces registered; pass -c PATH for this command");
+                }
+            } else {
+                match pick_workspace(&entries)? {
+                    Some(path) => path,
+                    None => return Ok(()),
+                }
+            }
+        }
         None => {
             let cwd = std::env::current_dir().context("cannot determine current directory")?;
-            config::discover(&cwd)?
+            match config::discover(&cwd) {
+                Ok(path) => path,
+                Err(err) => {
+                    let entries = workspaces::registered_entries();
+                    if cli.cmd.is_some() {
+                        if entries.len() == 1 {
+                            entries[0].path.clone()
+                        } else if entries.is_empty() {
+                            return Err(err.context(
+                                "run tux in a project directory or with -c PATH once to register it",
+                            ));
+                        } else {
+                            anyhow::bail!(
+                                "multiple workspaces registered; pass -c PATH for this command"
+                            );
+                        }
+                    } else {
+                        match pick_workspace(&entries)? {
+                            Some(path) => path,
+                            None => return Ok(()),
+                        }
+                    }
+                }
+            }
         }
     };
-    let cfg = config::load(&cfg_path)?;
+    let mut cfg = config::load(&cfg_path)?;
+    if let Some(profile) = cli.profile.as_deref() {
+        cfg.apply_profile(profile)?;
+    }
+    workspaces::register(&cfg_path);
     let tmux = Tmux::new(cfg.socket.clone());
 
     match cli.cmd {
         Some(Cmd::Up) => cmd_up(&cfg, &tmux),
         Some(Cmd::Down) => cmd_down(&cfg, &tmux),
-        None => cmd_tui(&cfg, tmux),
+        Some(Cmd::Status { json }) => cmd_status(&cfg, &tmux, json),
+        Some(Cmd::Attach { name }) => cmd_attach(&cfg, &tmux, &name),
+        Some(Cmd::Start { name }) => cmd_start(&cfg, &tmux, &name),
+        Some(Cmd::Stop { name }) => cmd_stop(&cfg, &tmux, &name),
+        None => run_workspace_tui(cfg, tmux),
+    }
+}
+
+fn run_workspace_tui(mut cfg: Config, mut tmux: Tmux) -> Result<()> {
+    loop {
+        let Some(next_path) = cmd_tui(&cfg, tmux)? else {
+            return Ok(());
+        };
+        let mut next_cfg = config::load(&next_path)?;
+        if let Some(profile) = cfg.active_profile.as_deref() {
+            next_cfg.apply_profile(profile)?;
+        }
+        workspaces::register(&next_path);
+        tmux = Tmux::new(next_cfg.socket.clone());
+        cfg = next_cfg;
     }
 }
 
@@ -90,7 +177,14 @@ fn cmd_up(cfg: &Config, tmux: &Tmux) -> Result<()> {
         if rec.created[i] && svc.autostart {
             if let Some((_, pane)) = &rec.ids[i] {
                 let cwd = svc.cwd.to_string_lossy();
-                match tmux::start_service(tmux, &cwd, &svc.cmd, pane) {
+                match tmux::start_tracked_service(
+                    tmux,
+                    &cfg.session,
+                    &svc.name,
+                    &cwd,
+                    &svc.cmd,
+                    pane,
+                ) {
                     Ok(()) => started[i] = true,
                     Err(e) => {
                         failed[i] = true;
@@ -122,6 +216,255 @@ fn cmd_up(cfg: &Config, tmux: &Tmux) -> Result<()> {
 
 fn cmd_down(cfg: &Config, tmux: &Tmux) -> Result<()> {
     tmux.kill_session(&cfg.session)
+}
+
+fn find_service<'a>(cfg: &'a Config, name: &str) -> Result<&'a tux::config::ServiceCfg> {
+    cfg.services
+        .iter()
+        .find(|s| s.name == name)
+        .ok_or_else(|| anyhow::anyhow!("unknown service {name:?}"))
+}
+
+fn status_parts(state: &ServiceState) -> (&'static str, Option<String>, Option<i32>) {
+    match state {
+        ServiceState::Running(cmd) => ("running", Some(cmd.clone()), None),
+        ServiceState::Idle => ("idle", None, None),
+        ServiceState::Crashed(code) => ("crashed", None, Some(*code)),
+        ServiceState::Missing => ("missing", None, None),
+        ServiceState::Unknown => ("unknown", None, None),
+    }
+}
+
+fn json_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn cmd_status(cfg: &Config, tmux: &Tmux, json: bool) -> Result<()> {
+    let panes = if tmux.has_session(&cfg.session)? {
+        Some(tmux.poll_panes(&cfg.session)?)
+    } else {
+        None
+    };
+    let mut rows = Vec::with_capacity(cfg.services.len());
+    for svc in &cfg.services {
+        let obs = panes
+            .as_ref()
+            .and_then(|ps| ps.iter().find(|p| !p.dead && p.window_name == svc.name));
+        let mut state = match (&panes, obs) {
+            (None, _) => ServiceState::Missing,
+            (Some(_), Some(o)) => state::classify(Some(o)),
+            (Some(_), None) => ServiceState::Missing,
+        };
+        if matches!(state, ServiceState::Idle) {
+            let path = tmux::exit_status_path(tmux, &cfg.session, &svc.name);
+            if let Some(code) = tmux::read_exit_status(&path) {
+                state = state::state_from_exit(code);
+            }
+        }
+        rows.push((svc, state, obs));
+    }
+    if json {
+        let mut out = String::from("{");
+        out.push_str(&format!("\"session\":{},", json_str(&cfg.session)));
+        out.push_str("\"services\":[");
+        for (i, (svc, state, obs)) in rows.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            let (label, process, exit_code) = status_parts(state);
+            out.push('{');
+            out.push_str(&format!("\"name\":{},", json_str(&svc.name)));
+            out.push_str(&format!("\"state\":{}", json_str(label)));
+            if let Some(process) = process {
+                out.push_str(&format!(",\"process\":{}", json_str(&process)));
+            }
+            if let Some(code) = exit_code {
+                out.push_str(&format!(",\"exit_code\":{code}"));
+            }
+            if let Some(o) = obs {
+                out.push_str(&format!(",\"pane\":{}", json_str(&o.pane_id)));
+            }
+            if let Some(log_dir) = &cfg.log_dir {
+                let path = tmux::service_log_path(log_dir, &cfg.session, &svc.name);
+                out.push_str(&format!(",\"log\":{}", json_str(&path.to_string_lossy())));
+            }
+            out.push('}');
+        }
+        out.push_str("]}");
+        println!("{out}");
+    } else {
+        for (svc, state, _) in rows {
+            let (label, process, exit_code) = status_parts(&state);
+            match (process, exit_code) {
+                (Some(process), _) => println!("{:<20} {} [{}]", svc.name, label, process),
+                (None, Some(code)) => println!("{:<20} {} [exit {}]", svc.name, label, code),
+                _ => println!("{:<20} {}", svc.name, label),
+            }
+        }
+    }
+    Ok(())
+}
+
+fn cmd_attach(cfg: &Config, tmux: &Tmux, name: &str) -> Result<()> {
+    find_service(cfg, name)?;
+    let rec = tmux::reconcile(tmux, cfg)?;
+    for w in &rec.warnings {
+        eprintln!("warning: {w}");
+    }
+    let idx = cfg
+        .services
+        .iter()
+        .position(|s| s.name == name)
+        .expect("service name validated");
+    let (window_id, _) = rec.ids[idx]
+        .clone()
+        .ok_or_else(|| anyhow::anyhow!("service {name:?} has no window"))?;
+    tmux.select_window(&window_id)?;
+    tmux.resize_window_auto(&window_id)?;
+    tmux.attach(&cfg.session)
+}
+
+fn cmd_start(cfg: &Config, tmux: &Tmux, name: &str) -> Result<()> {
+    let svc = find_service(cfg, name)?;
+    let rec = tmux::reconcile(tmux, cfg)?;
+    let idx = cfg
+        .services
+        .iter()
+        .position(|s| s.name == name)
+        .expect("service name validated");
+    let (_, pane) = rec.ids[idx]
+        .clone()
+        .ok_or_else(|| anyhow::anyhow!("service {name:?} has no window"))?;
+    let cwd = svc.cwd.to_string_lossy();
+    tmux::start_tracked_service(tmux, &cfg.session, &svc.name, &cwd, &svc.cmd, &pane)?;
+    println!("{}: start sent", svc.name);
+    Ok(())
+}
+
+fn cmd_stop(cfg: &Config, tmux: &Tmux, name: &str) -> Result<()> {
+    let svc = find_service(cfg, name)?;
+    let panes = tmux.poll_panes(&cfg.session)?;
+    let pane = panes
+        .iter()
+        .find(|p| !p.dead && p.window_name == svc.name)
+        .ok_or_else(|| anyhow::anyhow!("service {name:?} has no window"))?;
+    tmux.send_key(&pane.pane_id, "C-c")?;
+    println!("{}: stop sent", svc.name);
+    Ok(())
+}
+
+fn base64_encode(data: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = u32::from(*chunk.get(1).unwrap_or(&0));
+        let b2 = u32::from(*chunk.get(2).unwrap_or(&0));
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((n >> 6) & 63) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(n & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+fn pick_workspace(entries: &[WorkspaceEntry]) -> Result<Option<PathBuf>> {
+    install_panic_hook();
+    let mut terminal = setup_terminal()?;
+    let mut selected = 0usize;
+    let mut dirty = true;
+    let res = (|| -> Result<Option<PathBuf>> {
+        loop {
+            if dirty {
+                terminal.draw(|f| ui::render_workspace_picker(f, entries, selected))?;
+                dirty = false;
+            }
+            if !event::poll(Duration::from_millis(50))? {
+                continue;
+            }
+            match event::read()? {
+                Event::Key(key) if key.kind == KeyEventKind::Press => match key.code {
+                    KeyCode::Esc | KeyCode::Char('q') => return Ok(None),
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        if selected > 0 {
+                            selected -= 1;
+                            dirty = true;
+                        }
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        if selected + 1 < entries.len() {
+                            selected += 1;
+                            dirty = true;
+                        }
+                    }
+                    KeyCode::Enter => {
+                        if let Some(entry) = entries.get(selected) {
+                            return Ok(Some(entry.path.clone()));
+                        }
+                    }
+                    _ => {}
+                },
+                Event::Resize(_, _) => dirty = true,
+                _ => {}
+            }
+        }
+    })();
+    let _ = teardown_terminal(&mut terminal);
+    res
+}
+
+fn open_url(url: &str) {
+    let program = if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    let _ = Command::new(program)
+        .arg(url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+}
+
+fn send_notification(title: &str, body: &str) {
+    let _ = Command::new("notify-send")
+        .args(["-a", "tux", title, body])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+}
+
+fn write_osc52(text: &str) -> Result<()> {
+    let seq = format!("\x1b]52;c;{}\x07", base64_encode(text.as_bytes()));
+    let mut out = io::stdout().lock();
+    out.write_all(seq.as_bytes())?;
+    out.flush()?;
+    Ok(())
 }
 
 fn setup_terminal() -> Result<Term> {
@@ -162,7 +505,7 @@ fn install_panic_hook() {
     }));
 }
 
-fn cmd_tui(cfg: &Config, tmux: Tmux) -> Result<()> {
+fn cmd_tui(cfg: &Config, tmux: Tmux) -> Result<Option<PathBuf>> {
     let mut initial_msgs: Vec<String> = Vec::new();
     if let Some(w) = tmux.version_warning()? {
         initial_msgs.push(w);
@@ -173,7 +516,14 @@ fn cmd_tui(cfg: &Config, tmux: Tmux) -> Result<()> {
         if rec.created[i] && svc.autostart {
             if let Some((_, pane)) = &rec.ids[i] {
                 let cwd = svc.cwd.to_string_lossy();
-                if let Err(e) = tmux::start_service(&tmux, &cwd, &svc.cmd, pane) {
+                if let Err(e) = tmux::start_tracked_service(
+                    &tmux,
+                    &cfg.session,
+                    &svc.name,
+                    &cwd,
+                    &svc.cmd,
+                    pane,
+                ) {
                     initial_msgs.push(format!("autostart {} failed: {e}", svc.name));
                 }
             }
@@ -220,8 +570,8 @@ fn run_tui_loop(
     tx_cmd: Sender<PollCmd>,
     rx_msg: mpsc::Receiver<PollMsg>,
     initial_msg: Option<String>,
-) -> Result<()> {
-    let mut app = App::new(cfg, ids, tmux.clone(), tx_cmd.clone(), initial_msg);
+) -> Result<Option<PathBuf>> {
+    let mut app = App::new(cfg, ids, tmux, tx_cmd.clone(), initial_msg);
     let size = terminal.size()?;
     app.set_terminal_size(size.width, size.height);
     app.request_capture_for_selected();
@@ -236,12 +586,25 @@ fn run_tui_loop(
             app.apply(msg, now);
         }
         app.tick(now);
-        if app.attach_request.is_some() {
-            do_attach(terminal, &mut app, &tmux, &tx_cmd)?;
+        if let Some(request) = app.edit_request.take() {
+            handle_external_edit(terminal, &mut app, &tx_cmd, request)?;
+        }
+        if let Some(path) = app.workspace_request.take() {
+            let _ = tx_cmd.send(PollCmd::Shutdown);
+            return Ok(Some(path));
         }
         if app.dirty {
             terminal.draw(|f| ui::render(f, &app))?;
             app.dirty = false;
+        }
+        if let Some(text) = app.copy_request.take() {
+            write_osc52(&text)?;
+        }
+        if let Some(url) = app.open_request.take() {
+            open_url(&url);
+        }
+        if let Some((title, body)) = app.notify_request.take() {
+            send_notification(&title, &body);
         }
         if app.quit {
             let _ = tx_cmd.send(PollCmd::Shutdown);
@@ -249,6 +612,62 @@ fn run_tui_loop(
         }
     }
     let _ = tx_cmd.send(PollCmd::Shutdown);
+    Ok(None)
+}
+
+fn handle_external_edit(
+    terminal: &mut Term,
+    app: &mut App,
+    tx_cmd: &Sender<PollCmd>,
+    request: EditRequest,
+) -> Result<()> {
+    let session = match request {
+        EditRequest::Open(target) => match external_editor::prepare(target, &app.config_path) {
+            Ok(session) => session,
+            Err(e) => {
+                app.set_msg(format!("edit failed: {e}"));
+                app.dirty = true;
+                return Ok(());
+            }
+        },
+        EditRequest::Retry(session) => session,
+    };
+    let (ack_tx, ack_rx) = mpsc::channel();
+    let _ = tx_cmd.send(PollCmd::Pause(ack_tx));
+    let _ = ack_rx.recv_timeout(Duration::from_millis(500));
+    let teardown = teardown_terminal(terminal);
+    let edit_result = match teardown {
+        Ok(()) => external_editor::run_editor(&session.temp_path),
+        Err(e) => Err(e.context("failed to suspend terminal")),
+    };
+    let restore = setup_terminal().and_then(|new_term| {
+        *terminal = new_term;
+        let size = terminal.size()?;
+        app.set_terminal_size(size.width, size.height);
+        Ok(())
+    });
+    let _ = tx_cmd.send(PollCmd::Resume);
+    if let Err(e) = restore {
+        drop(session);
+        return Err(e).context("failed to restore terminal after editor");
+    }
+    app.dirty = true;
+    match edit_result {
+        Ok(()) => {
+            let ctx = ValidationContext {
+                active_profile: app.active_profile.clone(),
+                session: Some(app.session.clone()),
+                socket: app.tmux.socket.clone(),
+            };
+            let outcome = external_editor::finish(session, &ctx);
+            app.apply_external_edit(outcome);
+        }
+        Err(e) => {
+            drop(session);
+            app.set_msg(format!("editor failed: {e}"));
+            app.dirty = true;
+        }
+    }
     Ok(())
 }
 
@@ -259,64 +678,6 @@ fn handle_terminal_event(app: &mut App, ev: Event, now: Instant) {
         Event::Resize(w, h) => app.set_terminal_size(w, h),
         _ => {}
     }
-}
-
-fn do_attach(
-    terminal: &mut Term,
-    app: &mut App,
-    tmux: &Tmux,
-    tx_cmd: &Sender<PollCmd>,
-) -> Result<()> {
-    let idx = match app.attach_request.take() {
-        Some(i) => i,
-        None => return Ok(()),
-    };
-    let Some((window_id, _)) = app.services[idx].ids.clone() else {
-        return Ok(());
-    };
-    let (tx_pause, rx_pause) = mpsc::channel();
-    let _ = tx_cmd.send(PollCmd::Pause(tx_pause));
-    // Wait until the poller has processed all earlier resize/select commands
-    // and is actually paused, otherwise a late resize can shrink the attached view.
-    let _ = rx_pause.recv_timeout(Duration::from_secs(1));
-    app.refresh_window_keys();
-    if let Err(e) = tmux.select_window(&window_id) {
-        app.set_msg(format!("{e}"));
-        let _ = tx_cmd.send(PollCmd::Resume);
-        return Ok(());
-    }
-    for svc in &app.services {
-        if let Some((window_id, _)) = &svc.ids {
-            let _ = tmux.resize_window_auto(window_id);
-        }
-    }
-    teardown_terminal(terminal)?;
-    let attach_res = tmux.attach(&app.session);
-    if let Err(e) = &attach_res {
-        eprintln!("{e}");
-        eprintln!("Press Enter to return to tux...");
-        let mut s = String::new();
-        let _ = io::stdin().read_line(&mut s);
-    }
-    enable_raw_mode()?;
-    execute!(io::stdout(), EnterAlternateScreen, EnableMouseCapture)?;
-    *terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
-    terminal.clear()?;
-    while event::poll(Duration::from_millis(0))? {
-        let _ = event::read()?;
-    }
-    let size = terminal.size()?;
-    app.set_terminal_size(size.width, size.height);
-    app.dirty = true;
-    if let Some((win, pane)) = app.services[app.selected].ids.clone() {
-        let _ = tx_cmd.send(PollCmd::Select {
-            window_id: win,
-            pane_id: pane,
-        });
-    }
-    let _ = tx_cmd.send(PollCmd::Resume);
-    app.dirty = true;
-    Ok(())
 }
 
 #[cfg(test)]
@@ -338,6 +699,11 @@ mod tests {
             autostart: false,
             stop_timeout_secs: 15,
             env: Vec::new(),
+            shell: None,
+            groups: Vec::new(),
+            depends_on: Vec::new(),
+            port: None,
+            url: None,
         };
         let cfg = Config {
             path: PathBuf::new(),
@@ -346,6 +712,12 @@ mod tests {
             detach_key: "C-q".into(),
             stop_timeout_secs: 15,
             preview_lines: 500,
+            log_dir: None,
+            theme: Default::default(),
+            notify: false,
+            profiles: Default::default(),
+            keymap: Default::default(),
+            active_profile: None,
             services: vec![svc("alpha"), svc("beta")],
         };
         let (tx, _rx) = mpsc::channel();
@@ -356,6 +728,20 @@ mod tests {
             tx,
             None,
         )
+    }
+
+    #[test]
+    fn base64_encodes_clipboard_payloads() {
+        assert_eq!(base64_encode(b""), "");
+        assert_eq!(base64_encode(b"f"), "Zg==");
+        assert_eq!(base64_encode(b"fo"), "Zm8=");
+        assert_eq!(base64_encode(b"foo"), "Zm9v");
+        assert_eq!(base64_encode(b"hello\nworld"), "aGVsbG8Kd29ybGQ=");
+    }
+
+    #[test]
+    fn json_string_escapes_control_and_quotes() {
+        assert_eq!(json_str("a\"b\\c\n"), "\"a\\\"b\\\\c\\n\"");
     }
 
     #[test]

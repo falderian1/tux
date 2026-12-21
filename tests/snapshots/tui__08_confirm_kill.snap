@@ -23,6 +23,6 @@ expression: self.screen()
 "│                           │║ │                                             │ ║"
 "│                           │║ └─────────────────────────────────────────────┘ ║"
 "│                           │║ enter type · r restart · x stop · s start       ║"
-"│ tux.yaml · 3 services     │║                                                 ║"
+"│ tux.json · 3 services     │║                                                 ║"
 "└───────────────────────────┘╚═════════════════════════════════════════════════╝"
-" j/k scroll  PgUp/PgDn page  enter type  ? help  q quit            session demo "
+" j/k scroll  / search  PgUp/PgDn page  enter type  ? help  q quit  session demo "

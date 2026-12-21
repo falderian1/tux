@@ -1,6 +1,10 @@
 pub mod app;
 pub mod config;
+pub mod editor;
+pub mod external_editor;
 pub mod poller;
+pub mod snapshot;
 pub mod state;
 pub mod tmux;
 pub mod ui;
+pub mod workspaces;

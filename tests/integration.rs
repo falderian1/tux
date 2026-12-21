@@ -2,7 +2,7 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::mpsc;
+use std::sync::{mpsc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tux::config::{self, Config};
 use tux::poller::{self, PollCmd, PollMsg};
@@ -17,13 +17,17 @@ fn tmux_available() -> bool {
         .unwrap_or(false)
 }
 
+static TEST_LOCK: Mutex<()> = Mutex::new(());
+
 struct TestEnv {
     dir: PathBuf,
     socket: String,
+    _guard: MutexGuard<'static, ()>,
 }
 
 impl TestEnv {
     fn new(tag: &str) -> Self {
+        let guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -36,15 +40,19 @@ impl TestEnv {
         let _ = Command::new("tmux")
             .args(["-L", &socket, "kill-server"])
             .output();
-        Self { dir, socket }
+        Self {
+            dir,
+            socket,
+            _guard: guard,
+        }
     }
     fn write_cfg(&self, body: &str) -> PathBuf {
-        let p = self.dir.join("tux.yaml");
+        let p = self.dir.join("tux.json");
         fs::write(&p, body).unwrap();
         p
     }
     fn config(&self) -> Config {
-        config::load(&self.dir.join("tux.yaml")).unwrap()
+        config::load(&self.dir.join("tux.json")).unwrap()
     }
     fn tmux(&self) -> Tmux {
         Tmux::new(Some(self.socket.clone()))
@@ -80,7 +88,7 @@ fn bootstrap_reconcile_autostart() {
     let env = TestEnv::new("boot");
     let dir = env.dir.to_string_lossy().replace('\'', "''");
     env.write_cfg(&format!(
-        "session: s1\nsocket: {}\nservices:\n  - name: a\n    cwd: {dir}\n    cmd: echo ran > marker_a\n    autostart: true\n  - name: b\n    cwd: {dir}\n    cmd: echo ran > marker_b\n",
+        "{{\"session\": \"s1\", \"socket\": \"{}\", \"services\": [{{\"name\": \"a\", \"cwd\": \"{dir}\", \"cmd\": \"echo ran > marker_a\", \"autostart\": true}}, {{\"name\": \"b\", \"cwd\": \"{dir}\", \"cmd\": \"echo ran > marker_b\"}}]}}",
         env.socket
     ));
     let cfg = env.config();
@@ -108,7 +116,7 @@ fn bootstrap_reconcile_autostart() {
 
     // Add service c: only c created
     env.write_cfg(&format!(
-        "session: s1\nsocket: {}\nservices:\n  - name: a\n    cwd: {dir}\n    cmd: echo ran > marker_a\n    autostart: true\n  - name: b\n    cwd: {dir}\n    cmd: echo ran > marker_b\n  - name: c\n    cwd: {dir}\n    cmd: echo ran > marker_c\n",
+        "{{\"session\": \"s1\", \"socket\": \"{}\", \"services\": [{{\"name\": \"a\", \"cwd\": \"{dir}\", \"cmd\": \"echo ran > marker_a\", \"autostart\": true}}, {{\"name\": \"b\", \"cwd\": \"{dir}\", \"cmd\": \"echo ran > marker_b\"}}, {{\"name\": \"c\", \"cwd\": \"{dir}\", \"cmd\": \"echo ran > marker_c\"}}]}}",
         env.socket
     ));
     let cfg3 = env.config();
@@ -131,7 +139,7 @@ fn running_stop_idle_restart() {
     let env = TestEnv::new("run");
     let dir = env.dir.to_string_lossy();
     env.write_cfg(&format!(
-        "session: s2\nsocket: {}\nservices:\n  - name: sleeper\n    cwd: {dir}\n    cmd: sleep 30\n    autostart: true\n",
+        "{{\"session\": \"s2\", \"socket\": \"{}\", \"services\": [{{\"name\": \"sleeper\", \"cwd\": \"{dir}\", \"cmd\": \"sleep 30\", \"autostart\": true}}]}}",
         env.socket
     ));
     let cfg = env.config();
@@ -183,7 +191,7 @@ fn service_ignoring_ctrl_c_reaches_slow_stop() {
     let env = TestEnv::new("slow");
     let dir = env.dir.to_string_lossy();
     env.write_cfg(&format!(
-        "session: s3\nsocket: {}\nservices:\n  - name: stubborn\n    cwd: {dir}\n    cmd: bash -c 'trap \"\" INT; while true; do sleep 1; done'\n",
+        "{{\"session\": \"s3\", \"socket\": \"{}\", \"services\": [{{\"name\": \"stubborn\", \"cwd\": \"{dir}\", \"cmd\": \"bash -c 'trap \\\"\\\" INT; while true; do sleep 1; done'\"}}]}}",
         env.socket
     ));
     let cfg = env.config();
@@ -243,7 +251,7 @@ fn cli_help_version_and_missing_config() {
     assert!(stdout.contains("--config"), "{stdout}");
 
     let missing = Command::new(bin)
-        .args(["-c", "/definitely/missing/tux.yaml", "up"])
+        .args(["-c", "/definitely/missing/tux.json", "up"])
         .output()
         .unwrap();
     assert!(!missing.status.success());
@@ -269,12 +277,12 @@ fn cli_up_and_down() {
     let env = TestEnv::new("cli");
     let dir = env.dir.to_string_lossy();
     env.write_cfg(&format!(
-        "session: s4\nsocket: {}\nservices:\n  - name: a\n    cwd: {dir}\n    cmd: sleep 20\n    autostart: true\n  - name: b\n    cwd: {dir}\n    cmd: sleep 20\n",
+        "{{\"session\": \"s4\", \"socket\": \"{}\", \"services\": [{{\"name\": \"a\", \"cwd\": \"{dir}\", \"cmd\": \"sleep 20\", \"autostart\": true}}, {{\"name\": \"b\", \"cwd\": \"{dir}\", \"cmd\": \"sleep 20\"}}]}}",
         env.socket
     ));
     let bin = env!("CARGO_BIN_EXE_tux");
     let out = Command::new(bin)
-        .args(["-c", env.dir.join("tux.yaml").to_str().unwrap(), "up"])
+        .args(["-c", env.dir.join("tux.json").to_str().unwrap(), "up"])
         .output()
         .unwrap();
     assert!(
@@ -287,7 +295,7 @@ fn cli_up_and_down() {
     assert!(stdout.contains("b: created"), "{stdout}");
 
     let out2 = Command::new(bin)
-        .args(["-c", env.dir.join("tux.yaml").to_str().unwrap(), "up"])
+        .args(["-c", env.dir.join("tux.json").to_str().unwrap(), "up"])
         .output()
         .unwrap();
     assert!(out2.status.success());
@@ -296,7 +304,7 @@ fn cli_up_and_down() {
     assert!(stdout2.contains("b: existing"), "{stdout2}");
 
     let down = Command::new(bin)
-        .args(["-c", env.dir.join("tux.yaml").to_str().unwrap(), "down"])
+        .args(["-c", env.dir.join("tux.json").to_str().unwrap(), "down"])
         .output()
         .unwrap();
     assert!(
@@ -307,7 +315,7 @@ fn cli_up_and_down() {
     assert!(!env.tmux().has_session("s4").unwrap());
     // down again is still 0
     let down2 = Command::new(bin)
-        .args(["-c", env.dir.join("tux.yaml").to_str().unwrap(), "down"])
+        .args(["-c", env.dir.join("tux.json").to_str().unwrap(), "down"])
         .output()
         .unwrap();
     assert!(down2.status.success());
@@ -373,7 +381,7 @@ fn poller_pause_resume_capture_resize_and_shutdown() {
     let env = TestEnv::new("poll");
     let dir = env.dir.to_string_lossy();
     env.write_cfg(&format!(
-        "session: sp\nsocket: {}\nservices:\n  - name: sleeper\n    cwd: {dir}\n    cmd: sh -c 'echo poller-ready; sleep 30'\n    autostart: true\n",
+        "{{\"session\": \"sp\", \"socket\": \"{}\", \"services\": [{{\"name\": \"sleeper\", \"cwd\": \"{dir}\", \"cmd\": \"sh -c 'echo poller-ready; sleep 30'\", \"autostart\": true}}]}}",
         env.socket
     ));
     let cfg = env.config();
@@ -511,7 +519,7 @@ fn detach_key_conflict_aborts_reconcile() {
     let env = TestEnv::new("conflict");
     let dir = env.dir.to_string_lossy();
     env.write_cfg(&format!(
-        "session: sc\nsocket: {}\nservices:\n  - name: a\n    cwd: {dir}\n    cmd: sleep 30\n",
+        "{{\"session\": \"sc\", \"socket\": \"{}\", \"services\": [{{\"name\": \"a\", \"cwd\": \"{dir}\", \"cmd\": \"sleep 30\"}}]}}",
         env.socket
     ));
     let cfg = env.config();
@@ -554,6 +562,392 @@ fn detach_key_conflict_aborts_reconcile() {
 }
 
 #[test]
+fn pane_usage_reports_running_process() {
+    if !tmux_available() {
+        eprintln!("skipping: tmux not available");
+        return;
+    }
+    let env = TestEnv::new("usage");
+    let dir = env.dir.to_string_lossy();
+    env.write_cfg(&format!(
+        "{{\"session\": \"suse\", \"socket\": \"{}\", \"services\": [{{\"name\": \"a\", \"cwd\": \"{dir}\", \"cmd\": \"sleep 30\"}}]}}",
+        env.socket
+    ));
+    let cfg = env.config();
+    let tmux = env.tmux();
+    let rec = tmux::reconcile(&tmux, &cfg).unwrap();
+    let (_, pane) = rec.ids[0].clone().unwrap();
+    let cwd = cfg.services[0].cwd.to_string_lossy();
+    tmux::start_service(&tmux, &cwd, "sleep 30", &pane).unwrap();
+    assert!(
+        wait_until(
+            || {
+                let panes = tmux.poll_panes(&cfg.session).unwrap_or_default();
+                tmux.pane_usage(&panes)
+                    .and_then(|u| u.get(&pane).copied())
+                    .map(|u| u.rss_kb > 0)
+                    .unwrap_or(false)
+            },
+            Duration::from_secs(5)
+        ),
+        "no usage reported for sleeping service"
+    );
+}
+
+#[test]
+fn auto_dotenv_inline_env_and_shell_apply_to_window() {
+    if !tmux_available() {
+        eprintln!("skipping: tmux not available");
+        return;
+    }
+    let env = TestEnv::new("envshell");
+    let svc_dir = env.dir.join("svc");
+    fs::create_dir_all(&svc_dir).unwrap();
+    fs::write(svc_dir.join(".env"), "AUTO=auto-val\nOVERRIDE=file-val\n").unwrap();
+    env.write_cfg(&format!(
+        "{{\"session\": \"sshell\", \"socket\": \"{}\", \"services\": [{{\"name\": \"a\", \"cwd\": \"{}\", \"cmd\": \"sh -c 'printf \\\"%s|%s|%s\\\" \\\"$AUTO\\\" \\\"$OVERRIDE\\\" \\\"$INLINE\\\" > marker; sleep 5'\", \"env\": {{\"OVERRIDE\": \"inline-val\", \"INLINE\": \"inline-ok\"}}, \"shell\": \"sh\"}}]}}",
+        env.socket,
+        svc_dir.to_string_lossy()
+    ));
+    let cfg = env.config();
+    let tmux = env.tmux();
+    let rec = tmux::reconcile(&tmux, &cfg).unwrap();
+    let (_, pane) = rec.ids[0].clone().unwrap();
+    assert!(
+        wait_until(
+            || tmux
+                .pane_current_command(&pane)
+                .map(|c| c == "sh")
+                .unwrap_or(false),
+            Duration::from_secs(10)
+        ),
+        "custom shell was not started"
+    );
+    let cwd = cfg.services[0].cwd.to_string_lossy();
+    tmux::start_service(&tmux, &cwd, &cfg.services[0].cmd, &pane).unwrap();
+    let marker = svc_dir.join("marker");
+    assert!(
+        wait_until(|| marker.exists(), Duration::from_secs(5)),
+        "marker not created"
+    );
+    assert_eq!(
+        fs::read_to_string(&marker).unwrap(),
+        "auto-val|inline-val|inline-ok"
+    );
+}
+
+#[test]
+fn cli_profile_limits_services_and_status_json_works() {
+    let env = TestEnv::new("profile");
+    let dir = env.dir.to_string_lossy();
+    let cfg_path = env.write_cfg(&format!(
+        "{{\"session\": \"sprof\", \"socket\": \"{}\", \"profiles\": {{\"backend\": [\"backend\"], \"all\": [\"a\", \"b\"]}}, \"services\": [{{\"name\": \"a\", \"cwd\": \"{dir}\", \"cmd\": \"sleep 30\", \"groups\": [\"backend\"]}}, {{\"name\": \"b\", \"cwd\": \"{dir}\", \"cmd\": \"sleep 30\", \"groups\": [\"frontend\"]}}]}}",
+        env.socket
+    ));
+    let cfg_arg = cfg_path.to_string_lossy().into_owned();
+    let bin = env!("CARGO_BIN_EXE_tux");
+    let out = Command::new(bin)
+        .args(["-c", &cfg_arg, "--profile", "backend", "status", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("\"name\":\"a\""), "{stdout}");
+    assert!(!stdout.contains("\"name\":\"b\""), "{stdout}");
+
+    let out = Command::new(bin)
+        .args(["-c", &cfg_arg, "--profile", "all", "status", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("\"name\":\"a\""), "{stdout}");
+    assert!(stdout.contains("\"name\":\"b\""), "{stdout}");
+
+    let out = Command::new(bin)
+        .args(["-c", &cfg_arg, "--profile", "missing", "status", "--json"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("unknown profile"));
+}
+
+#[test]
+fn poller_reports_health_for_configured_port() {
+    if !tmux_available() {
+        eprintln!("skipping: tmux not available");
+        return;
+    }
+    let env = TestEnv::new("health");
+    let dir = env.dir.to_string_lossy();
+    env.write_cfg(&format!(
+        "{{\"session\": \"shealth\", \"socket\": \"{}\", \"services\": [{{\"name\": \"a\", \"cwd\": \"{dir}\", \"cmd\": \"sleep 30\"}}]}}",
+        env.socket
+    ));
+    let cfg = env.config();
+    let tmux = env.tmux();
+    tmux::reconcile(&tmux, &cfg).unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (tx_cmd, rx_cmd) = mpsc::channel();
+    let (tx_msg, rx_msg) = mpsc::channel();
+    let handle = poller::spawn(tmux, cfg.session.clone(), 100, rx_cmd, tx_msg);
+    tx_cmd
+        .send(PollCmd::HealthConfig(vec![("a".into(), port)]))
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut ready = false;
+    while Instant::now() < deadline && !ready {
+        if let Ok(PollMsg::Health(map)) = rx_msg.recv_timeout(Duration::from_millis(200)) {
+            ready = map.get("a").copied().unwrap_or(false);
+        }
+    }
+    drop(listener);
+    tx_cmd.send(PollCmd::Shutdown).unwrap();
+    handle.join().unwrap();
+    assert!(ready, "healthy port was not reported ready");
+}
+
+#[test]
+fn cli_workspace_registry_works_from_any_directory() {
+    let env = TestEnv::new("wscli");
+    let dir = env.dir.to_string_lossy();
+    let project = env.dir.join("project");
+    fs::create_dir_all(&project).unwrap();
+    let cfg_a = project.join("tux.json");
+    fs::write(
+        &cfg_a,
+        format!(
+            r#"{{"session":"sws","socket":"{}","services":[{{"name":"a","cwd":"{dir}","cmd":"sleep 30"}}]}}"#,
+            env.socket
+        ),
+    )
+    .unwrap();
+    let cfg_b = env.dir.join("other.json");
+    fs::write(
+        &cfg_b,
+        format!(
+            r#"{{"session":"sws2","socket":"{}","services":[{{"name":"b","cwd":"{dir}","cmd":"sleep 30"}}]}}"#,
+            env.socket
+        ),
+    )
+    .unwrap();
+    let xdg = env.dir.join("xdg");
+    let registry = xdg.join("tux").join("workspaces");
+    fs::create_dir_all(registry.parent().unwrap()).unwrap();
+    fs::write(&registry, format!("{}\n", cfg_a.display())).unwrap();
+    let empty = env.dir.join("empty");
+    fs::create_dir_all(&empty).unwrap();
+    let bin = env!("CARGO_BIN_EXE_tux");
+
+    let out = Command::new(bin)
+        .current_dir(&empty)
+        .env("XDG_CONFIG_HOME", &xdg)
+        .args(["--workspaces", "status", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "workspace status failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("\"session\":\"sws\""), "{stdout}");
+    assert!(stdout.contains("\"name\":\"a\""), "{stdout}");
+
+    fs::write(
+        &registry,
+        format!("{}\n{}\n", cfg_a.display(), cfg_b.display()),
+    )
+    .unwrap();
+    let out = Command::new(bin)
+        .current_dir(&empty)
+        .env("XDG_CONFIG_HOME", &xdg)
+        .args(["--workspaces", "status", "--json"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("multiple workspaces"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn log_dir_pipes_service_output_to_files() {
+    if !tmux_available() {
+        eprintln!("skipping: tmux not available");
+        return;
+    }
+    let env = TestEnv::new("logtee");
+    let dir = env.dir.to_string_lossy();
+    env.write_cfg(&format!(
+        "{{\"session\": \"slog\", \"socket\": \"{}\", \"log_dir\": \"logs\", \"services\": [{{\"name\": \"a\", \"cwd\": \"{dir}\", \"cmd\": \"sleep 30\"}}]}}",
+        env.socket
+    ));
+    let cfg = env.config();
+    assert_eq!(cfg.log_dir, Some(env.dir.join("logs")));
+    let tmux = env.tmux();
+    let rec = tmux::reconcile(&tmux, &cfg).unwrap();
+    let (_, pane) = rec.ids[0].clone().unwrap();
+    tmux::start_tracked_service(
+        &tmux,
+        &cfg.session,
+        "a",
+        &dir,
+        "printf 'logged-line\\n'; sleep 5",
+        &pane,
+    )
+    .unwrap();
+    let log_path = tmux::service_log_path(cfg.log_dir.as_ref().unwrap(), &cfg.session, "a");
+    assert!(
+        wait_until(
+            || std::fs::read_to_string(&log_path)
+                .map(|s| s.contains("logged-line"))
+                .unwrap_or(false),
+            Duration::from_secs(5)
+        ),
+        "log tee did not write {}",
+        log_path.display()
+    );
+}
+
+#[test]
+fn cli_status_start_and_stop_shortcuts() {
+    if !tmux_available() {
+        eprintln!("skipping: tmux not available");
+        return;
+    }
+    let env = TestEnv::new("clistatus");
+    let dir = env.dir.to_string_lossy();
+    let cfg_path = env.write_cfg(&format!(
+        "{{\"session\": \"scli\", \"socket\": \"{}\", \"services\": [{{\"name\": \"a\", \"cwd\": \"{dir}\", \"cmd\": \"sh -c 'echo cli-ready; sleep 30'\"}}, {{\"name\": \"b\", \"cwd\": \"{dir}\", \"cmd\": \"sleep 30\"}}]}}",
+        env.socket
+    ));
+    let cfg_arg = cfg_path.to_string_lossy().into_owned();
+    let bin = env!("CARGO_BIN_EXE_tux");
+    let status_json = || -> String {
+        let out = Command::new(bin)
+            .args(["-c", &cfg_arg, "status", "--json"])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "status failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    assert!(status_json().contains("\"state\":\"missing\""));
+
+    let out = Command::new(bin)
+        .args(["-c", &cfg_arg, "start", "a"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "start failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("a: start sent"));
+    assert!(
+        wait_until(
+            || {
+                let s = status_json();
+                s.contains("\"name\":\"a\"") && s.contains("\"state\":\"running\"")
+            },
+            Duration::from_secs(5)
+        ),
+        "status never reported a running: {}",
+        status_json()
+    );
+
+    let out = Command::new(bin)
+        .args(["-c", &cfg_arg, "stop", "a"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stop failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("a: stop sent"));
+    assert!(
+        wait_until(
+            || {
+                let s = status_json();
+                s.contains("\"name\":\"a\"") && s.contains("\"state\":\"idle\"")
+            },
+            Duration::from_secs(5)
+        ),
+        "status never reported a idle: {}",
+        status_json()
+    );
+
+    let out = Command::new(bin)
+        .args(["-c", &cfg_arg, "attach", "nope"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("unknown service"));
+}
+
+#[test]
+fn start_tracked_service_records_exit_codes() {
+    if !tmux_available() {
+        eprintln!("skipping: tmux not available");
+        return;
+    }
+    let env = TestEnv::new("tracked");
+    let dir = env.dir.to_string_lossy();
+    env.write_cfg(&format!(
+        "{{\"session\": \"strack\", \"socket\": \"{}\", \"services\": [{{\"name\": \"a\", \"cwd\": \"{dir}\", \"cmd\": \"sleep 30\"}}]}}",
+        env.socket
+    ));
+    let cfg = env.config();
+    let tmux = env.tmux();
+    let rec = tmux::reconcile(&tmux, &cfg).unwrap();
+    let (_, pane) = rec.ids[0].clone().unwrap();
+    let status = tmux::exit_status_path(&tmux, &cfg.session, "a");
+    tmux::clear_exit_status(&tmux, &cfg.session, "a");
+
+    tmux::start_tracked_service(&tmux, &cfg.session, "a", &dir, "sh -c 'exit 7'", &pane).unwrap();
+    assert!(
+        wait_until(
+            || tmux::read_exit_status(&status) == Some(7),
+            Duration::from_secs(5)
+        ),
+        "tracked command did not record exit 7"
+    );
+
+    tmux::start_tracked_service(
+        &tmux,
+        &cfg.session,
+        "a",
+        &dir,
+        "sh -c 'printf ok > marker; exit 0'",
+        &pane,
+    )
+    .unwrap();
+    assert!(wait_until(
+        || env.dir.join("marker").exists(),
+        Duration::from_secs(5)
+    ));
+    assert!(wait_until(
+        || tmux::read_exit_status(&status) == Some(0),
+        Duration::from_secs(5)
+    ));
+
+    tmux::clear_exit_status(&tmux, &cfg.session, "a");
+    assert!(!status.exists());
+}
+
+#[test]
 fn start_service_changes_cwd_before_running_command() {
     if !tmux_available() {
         eprintln!("skipping: tmux not available");
@@ -565,7 +959,7 @@ fn start_service_changes_cwd_before_running_command() {
     let sub = fs::canonicalize(&sub).unwrap();
     let sub_str = sub.to_string_lossy();
     env.write_cfg(&format!(
-        "session: scwd\nsocket: {}\nservices:\n  - name: a\n    cwd: {sub_str}\n    cmd: echo x\n",
+        "{{\"session\": \"scwd\", \"socket\": \"{}\", \"services\": [{{\"name\": \"a\", \"cwd\": \"{sub_str}\", \"cmd\": \"echo x\"}}]}}",
         env.socket
     ));
     let cfg = env.config();
@@ -600,7 +994,7 @@ fn detach_key_m1_is_not_overwritten_by_window_keys() {
     let env = TestEnv::new("m1");
     let dir = env.dir.to_string_lossy();
     env.write_cfg(&format!(
-        "session: sm1\nsocket: {}\ndetach_key: M-1\nservices:\n  - name: a\n    cwd: {dir}\n    cmd: sleep 30\n  - name: b\n    cwd: {dir}\n    cmd: sleep 30\n",
+        "{{\"session\": \"sm1\", \"socket\": \"{}\", \"detach_key\": \"M-1\", \"services\": [{{\"name\": \"a\", \"cwd\": \"{dir}\", \"cmd\": \"sleep 30\"}}, {{\"name\": \"b\", \"cwd\": \"{dir}\", \"cmd\": \"sleep 30\"}}]}}",
         env.socket
     ));
     let cfg = env.config();
@@ -622,7 +1016,7 @@ fn poller_reports_capture_error_while_session_alive() {
     let env = TestEnv::new("caperr");
     let dir = env.dir.to_string_lossy();
     env.write_cfg(&format!(
-        "session: scape\nsocket: {}\nservices:\n  - name: a\n    cwd: {dir}\n    cmd: sleep 30\n",
+        "{{\"session\": \"scape\", \"socket\": \"{}\", \"services\": [{{\"name\": \"a\", \"cwd\": \"{dir}\", \"cmd\": \"sleep 30\"}}]}}",
         env.socket
     ));
     let cfg = env.config();
@@ -710,7 +1104,7 @@ fn poller_resize_failure_is_warning_not_error() {
     let env = TestEnv::new("resizewarn");
     let dir = env.dir.to_string_lossy();
     env.write_cfg(&format!(
-        "session: sres\nsocket: {}\nservices:\n  - name: a\n    cwd: {dir}\n    cmd: sleep 30\n",
+        "{{\"session\": \"sres\", \"socket\": \"{}\", \"services\": [{{\"name\": \"a\", \"cwd\": \"{dir}\", \"cmd\": \"sleep 30\"}}]}}",
         env.socket
     ));
     let cfg = env.config();
@@ -759,7 +1153,7 @@ fn ensure_window_creates_named_window_in_cwd_in_existing_session() {
     });
     let sub_str = sub.to_string_lossy();
     env.write_cfg(&format!(
-        "session: sew\nsocket: {}\nservices:\n  - name: a\n    cwd: {sub_str}\n    cmd: sleep 30\n  - name: b\n    cwd: {sub_str}\n    cmd: sleep 30\n",
+        "{{\"session\": \"sew\", \"socket\": \"{}\", \"services\": [{{\"name\": \"a\", \"cwd\": \"{sub_str}\", \"cmd\": \"sleep 30\"}}, {{\"name\": \"b\", \"cwd\": \"{sub_str}\", \"cmd\": \"sleep 30\"}}]}}",
         env.socket
     ));
     let cfg = env.config();
@@ -808,7 +1202,7 @@ fn ensure_window_creates_missing_session_with_options_and_detach_key() {
     });
     let sub_str = sub.to_string_lossy();
     env.write_cfg(&format!(
-        "session: ses\nsocket: {}\ndetach_key: M-x\nservices:\n  - name: a\n    cwd: {sub_str}\n    cmd: sleep 30\n",
+        "{{\"session\": \"ses\", \"socket\": \"{}\", \"detach_key\": \"M-x\", \"services\": [{{\"name\": \"a\", \"cwd\": \"{sub_str}\", \"cmd\": \"sleep 30\"}}]}}",
         env.socket
     ));
     let cfg = env.config();
@@ -859,7 +1253,7 @@ fn reconcile_does_not_warn_for_split_window_panes() {
     let env = TestEnv::new("splitwarn");
     let dir = env.dir.to_string_lossy();
     env.write_cfg(&format!(
-        "session: ssplit\nsocket: {}\nservices:\n  - name: alpha\n    cwd: {dir}\n    cmd: sleep 30\n",
+        "{{\"session\": \"ssplit\", \"socket\": \"{}\", \"services\": [{{\"name\": \"alpha\", \"cwd\": \"{dir}\", \"cmd\": \"sleep 30\"}}]}}",
         env.socket
     ));
     let cfg = env.config();
@@ -937,7 +1331,7 @@ fn reconcile_recreates_all_dead_window() {
     let env = TestEnv::new("deadwarn");
     let dir = env.dir.to_string_lossy();
     env.write_cfg(&format!(
-        "session: sdead\nsocket: {}\nservices:\n  - name: alpha\n    cwd: {dir}\n    cmd: sleep 30\n",
+        "{{\"session\": \"sdead\", \"socket\": \"{}\", \"services\": [{{\"name\": \"alpha\", \"cwd\": \"{dir}\", \"cmd\": \"sleep 30\"}}]}}",
         env.socket
     ));
     let cfg = env.config();
@@ -1059,7 +1453,7 @@ fn ensure_window_conflict_does_not_create_window() {
     let env = TestEnv::new("ensureconflict");
     let dir = env.dir.to_string_lossy();
     env.write_cfg(&format!(
-        "session: sec\nsocket: {}\ndetach_key: M-x\nservices:\n  - name: alpha\n    cwd: {dir}\n    cmd: sleep 30\n",
+        "{{\"session\": \"sec\", \"socket\": \"{}\", \"detach_key\": \"M-x\", \"services\": [{{\"name\": \"alpha\", \"cwd\": \"{dir}\", \"cmd\": \"sleep 30\"}}]}}",
         env.socket
     ));
     let cfg = env.config();
@@ -1117,7 +1511,7 @@ fn cli_up_continues_after_autostart_failure() {
     let env = TestEnv::new("upfail");
     let dir = env.dir.to_string_lossy();
     env.write_cfg(&format!(
-        "session: s5\nsocket: {}\nservices:\n  - name: bad\n    cwd: {dir}\n    cmd: FAIL_START\n    autostart: true\n  - name: good\n    cwd: {dir}\n    cmd: sh -c 'echo ok > marker'\n    autostart: true\n",
+        "{{\"session\": \"s5\", \"socket\": \"{}\", \"services\": [{{\"name\": \"bad\", \"cwd\": \"{dir}\", \"cmd\": \"FAIL_START\", \"autostart\": true}}, {{\"name\": \"good\", \"cwd\": \"{dir}\", \"cmd\": \"sh -c 'echo ok > marker'\", \"autostart\": true}}]}}",
         env.socket
     ));
     let real = Command::new("sh")
@@ -1131,7 +1525,7 @@ fn cli_up_continues_after_autostart_failure() {
     fs::write(
         &script,
         format!(
-            "#!/bin/sh\nfor arg in \"$@\"; do\n  if [ \"$arg\" = \"FAIL_START\" ]; then\n    echo 'simulated start failure' >&2\n    exit 1\n  fi\ndone\nexec \"{real}\" \"$@\"\n"
+            "#!/bin/sh\nfor arg in \"$@\"; do\n  case \"$arg\" in\n    \". '/tmp/tux-\"*)\n      path=$(printf '%s' \"$arg\" | cut -d\"'\" -f2)\n      if grep -q FAIL_START \"$path\" 2>/dev/null; then\n        echo 'simulated start failure' >&2\n        exit 1\n      fi\n      ;;\n  esac\ndone\nexec \"{real}\" \"$@\"\n"
         ),
     )
     .unwrap();
@@ -1146,7 +1540,7 @@ fn cli_up_continues_after_autostart_failure() {
     let bin = env!("CARGO_BIN_EXE_tux");
     let out = Command::new(bin)
         .env("PATH", &path)
-        .args(["-c", env.dir.join("tux.yaml").to_str().unwrap(), "up"])
+        .args(["-c", env.dir.join("tux.json").to_str().unwrap(), "up"])
         .output()
         .unwrap();
     assert_eq!(
@@ -1184,7 +1578,7 @@ fn env_file_values_are_injected_into_windows() {
     )
     .unwrap();
     env.write_cfg(&format!(
-        "session: senv\nsocket: {}\nservices:\n  - name: alpha\n    cwd: {dir}\n    cmd: sh -c 'printf \"%s|%s\" \"$FOO\" \"$BAR\" > alpha-env; sleep 30'\n    env_file: .env\n  - name: beta\n    cwd: {dir}\n    cmd: sh -c 'printf \"%s|%s\" \"$FOO\" \"$BAR\" > beta-env; sleep 30'\n    env_file: .env\n",
+        "{{\"session\": \"senv\", \"socket\": \"{}\", \"services\": [{{\"name\": \"alpha\", \"cwd\": \"{dir}\", \"cmd\": \"sh -c 'printf \\\"%s|%s\\\" \\\"$FOO\\\" \\\"$BAR\\\" > alpha-env; sleep 30'\", \"env_file\": \".env\"}}, {{\"name\": \"beta\", \"cwd\": \"{dir}\", \"cmd\": \"sh -c 'printf \\\"%s|%s\\\" \\\"$FOO\\\" \\\"$BAR\\\" > beta-env; sleep 30'\", \"env_file\": \".env\"}}]}}",
         env.socket
     ));
     let cfg = env.config();
@@ -1257,7 +1651,7 @@ fn poller_parses_ansi_capture_and_suppresses_unchanged_frames() {
     let env = TestEnv::new("ansicap");
     let dir = env.dir.to_string_lossy();
     env.write_cfg(&format!(
-        "session: sansi\nsocket: {}\nservices:\n  - name: color\n    cwd: {dir}\n    cmd: sh -c 'printf \"\\033[31mred\\033[0m\\n\"; echo poller-ready; sleep 30'\n    autostart: true\n",
+        "{{\"session\": \"sansi\", \"socket\": \"{}\", \"services\": [{{\"name\": \"color\", \"cwd\": \"{dir}\", \"cmd\": \"sh -c 'printf \\\"\\\\033[31mred\\\\033[0m\\\\n\\\"; echo poller-ready; sleep 30'\", \"autostart\": true}}]}}",
         env.socket
     ));
     let cfg = env.config();

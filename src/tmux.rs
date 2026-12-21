@@ -1,6 +1,8 @@
 use crate::config::{Config, ServiceCfg};
 use anyhow::{anyhow, bail, Result};
 use std::collections::{HashMap, HashSet};
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -14,10 +16,24 @@ pub struct PaneObs {
     pub shell_in_foreground: Option<bool>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PaneUsage {
+    pub cpu_pct: f32,
+    pub rss_kb: u64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CursorPos {
+    pub x: usize,
+    pub y: usize,
+    pub height: usize,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct CapturePane {
     pub bytes: Vec<u8>,
     pub history_size: usize,
+    pub cursor: Option<CursorPos>,
 }
 
 pub const PANE_FORMAT: &str =
@@ -116,18 +132,18 @@ impl Tmux {
         Self { socket }
     }
 
-    fn command(&self) -> Command {
+    fn tmux_command(&self, args: &[&str]) -> Command {
         let mut c = Command::new("tmux");
         if let Some(s) = &self.socket {
             c.arg("-L").arg(s);
         }
+        c.args(args);
         c
     }
 
     fn run(&self, args: &[&str]) -> Result<String> {
         let out = self
-            .command()
-            .args(args)
+            .tmux_command(args)
             .output()
             .map_err(|e| map_spawn_err(e, args))?;
         if !out.status.success() {
@@ -139,8 +155,7 @@ impl Tmux {
 
     fn run_bytes(&self, args: &[&str]) -> Result<Vec<u8>> {
         let out = self
-            .command()
-            .args(args)
+            .tmux_command(args)
             .output()
             .map_err(|e| map_spawn_err(e, args))?;
         if !out.status.success() {
@@ -169,8 +184,7 @@ impl Tmux {
     pub fn has_session(&self, session: &str) -> Result<bool> {
         let target = format!("={session}");
         let out = self
-            .command()
-            .args(["has-session", "-t", &target])
+            .tmux_command(&["has-session", "-t", &target])
             .output()
             .map_err(|e| map_spawn_err(e, &["has-session"]))?;
         if out.status.success() {
@@ -189,6 +203,7 @@ impl Tmux {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn new_session(
         &self,
         session: &str,
@@ -197,6 +212,7 @@ impl Tmux {
         cols: u16,
         rows: u16,
         env: &[(String, String)],
+        shell: Option<&str>,
     ) -> Result<(String, String)> {
         let format = "#{window_id}|#{pane_id}";
         let mut args: Vec<String> = vec![
@@ -224,6 +240,9 @@ impl Tmux {
         args.push("-P".into());
         args.push("-F".into());
         args.push(format.into());
+        if let Some(shell) = shell {
+            args.push(shell.into());
+        }
         let refs: Vec<&str> = args.iter().map(String::as_str).collect();
         let out = self.run(&refs)?;
         parse_ids(&out)
@@ -235,6 +254,7 @@ impl Tmux {
         name: &str,
         cwd: &str,
         env: &[(String, String)],
+        shell: Option<&str>,
     ) -> Result<(String, String)> {
         let target = format!("={session}:");
         let format = "#{window_id}|#{pane_id}";
@@ -257,6 +277,9 @@ impl Tmux {
         args.push("-P".into());
         args.push("-F".into());
         args.push(format.into());
+        if let Some(shell) = shell {
+            args.push(shell.into());
+        }
         let refs: Vec<&str> = args.iter().map(String::as_str).collect();
         let out = self.run(&refs)?;
         parse_ids(&out)
@@ -304,6 +327,77 @@ impl Tmux {
         Ok(panes)
     }
 
+    pub fn pane_usage(&self, panes: &[PaneObs]) -> Option<HashMap<String, PaneUsage>> {
+        let live: Vec<u32> = panes.iter().filter(|p| !p.dead).map(|p| p.pid).collect();
+        if live.is_empty() {
+            return Some(HashMap::new());
+        }
+        let list = live
+            .iter()
+            .map(|p| p.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        let out = Command::new("ps")
+            .args(["-o", "pid=,tpgid=", "-p", &list])
+            .stdin(Stdio::null())
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let tpgids: HashMap<u32, u32> = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter_map(|line| {
+                let mut parts = line.split_whitespace();
+                let pid = parts.next()?.parse().ok()?;
+                let tpgid = parts.next()?.parse().ok()?;
+                Some((pid, tpgid))
+            })
+            .collect();
+        let out = Command::new("ps")
+            .args(["-e", "-o", "pgid=,pcpu=,rss="])
+            .stdin(Stdio::null())
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let mut sums: HashMap<u32, (f32, u64)> = HashMap::new();
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            let mut parts = line.split_whitespace();
+            let Some(pgid) = parts.next().and_then(|v| v.parse::<u32>().ok()) else {
+                continue;
+            };
+            let Some(cpu) = parts.next().and_then(|v| v.parse::<f32>().ok()) else {
+                continue;
+            };
+            let Some(rss) = parts.next().and_then(|v| v.parse::<u64>().ok()) else {
+                continue;
+            };
+            let entry = sums.entry(pgid).or_insert((0.0, 0));
+            entry.0 += cpu;
+            entry.1 += rss;
+        }
+        let mut usage = HashMap::new();
+        for p in panes.iter().filter(|p| !p.dead) {
+            let pgid = tpgids
+                .get(&p.pid)
+                .copied()
+                .filter(|&t| t > 0)
+                .unwrap_or(p.pid);
+            if let Some(&(cpu, rss)) = sums.get(&pgid) {
+                usage.insert(
+                    p.pane_id.clone(),
+                    PaneUsage {
+                        cpu_pct: cpu,
+                        rss_kb: rss,
+                    },
+                );
+            }
+        }
+        Some(usage)
+    }
+
     pub fn capture_pane(&self, pane_id: &str, lines: usize) -> Result<CapturePane> {
         let start = format!("-{lines}");
         let out = self.run_bytes(&[
@@ -319,7 +413,7 @@ impl Tmux {
             "-p",
             "-t",
             pane_id,
-            "TUXH:#{history_size}",
+            "TUXH:#{history_size}:#{cursor_x}:#{cursor_y}:#{pane_height}",
         ])?;
         Ok(parse_capture_output(out))
     }
@@ -333,6 +427,23 @@ impl Tmux {
             "#{pane_current_path}",
         ])?;
         Ok(out.trim().to_string())
+    }
+
+    pub fn pane_current_command(&self, pane_id: &str) -> Result<String> {
+        let out = self.run(&[
+            "display-message",
+            "-p",
+            "-t",
+            pane_id,
+            "#{pane_current_command}",
+        ])?;
+        Ok(out.trim().to_string())
+    }
+
+    pub fn default_shell(&self) -> Option<String> {
+        let out = self.run(&["show-options", "-gv", "default-shell"]).ok()?;
+        let shell = out.trim();
+        (!shell.is_empty()).then(|| shell.to_string())
     }
 
     pub fn send_literal(&self, pane_id: &str, text: &str) -> Result<()> {
@@ -359,8 +470,7 @@ impl Tmux {
 
     pub fn list_keys(&self, table: &str, key: &str) -> Option<String> {
         let out = self
-            .command()
-            .args(["list-keys", "-T", table, key])
+            .tmux_command(&["list-keys", "-T", table, key])
             .output()
             .ok()?;
         if !out.status.success() {
@@ -473,10 +583,25 @@ impl Tmux {
         Ok(())
     }
 
+    pub fn kill_window(&self, window_id: &str) -> Result<()> {
+        self.run(&["kill-window", "-t", window_id])?;
+        Ok(())
+    }
+
+    pub fn ensure_log_pipe(&self, pane_id: &str, log_path: &Path) -> Result<()> {
+        if let Some(parent) = log_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let quoted = shell_quote(&log_path.to_string_lossy());
+        let cmd = format!("cat >> {quoted}");
+        self.run(&["pipe-pane", "-o", "-t", pane_id, &cmd])?;
+        Ok(())
+    }
+
     pub fn attach(&self, session: &str) -> Result<()> {
         let target = format!("={session}");
-        let mut c = self.command();
-        c.args(["attach-session", "-t", &target]).env_remove("TMUX");
+        let mut c = self.tmux_command(&["attach-session", "-t", &target]);
+        c.env_remove("TMUX");
         let status = c
             .status()
             .map_err(|e| anyhow!("failed to run tmux attach-session: {e}"))?;
@@ -489,8 +614,7 @@ impl Tmux {
     pub fn kill_session(&self, session: &str) -> Result<()> {
         let target = format!("={session}");
         let out = self
-            .command()
-            .args(["kill-session", "-t", &target])
+            .tmux_command(&["kill-session", "-t", &target])
             .output()
             .map_err(|e| map_spawn_err(e, &["kill-session"]))?;
         if out.status.success() {
@@ -528,20 +652,31 @@ fn parse_capture_output(mut out: Vec<u8>) -> CapturePane {
         .map(|i| i + 1)
         .unwrap_or(0);
     if let Ok(line) = std::str::from_utf8(&out[start..end]) {
-        if let Some(history_size) = line
-            .strip_prefix("TUXH:")
-            .and_then(|v| v.parse::<usize>().ok())
-        {
-            out.truncate(start);
-            return CapturePane {
-                bytes: out,
-                history_size,
-            };
+        if let Some(rest) = line.strip_prefix("TUXH:") {
+            let mut parts = rest.split(':');
+            if let Some(history_size) = parts.next().and_then(|v| v.parse::<usize>().ok()) {
+                let cursor = match (parts.next(), parts.next(), parts.next()) {
+                    (Some(x), Some(y), Some(h)) => {
+                        match (x.parse().ok(), y.parse().ok(), h.parse().ok()) {
+                            (Some(x), Some(y), Some(height)) => Some(CursorPos { x, y, height }),
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                };
+                out.truncate(start);
+                return CapturePane {
+                    bytes: out,
+                    history_size,
+                    cursor,
+                };
+            }
         }
     }
     CapturePane {
         bytes: out,
         history_size: 0,
+        cursor: None,
     }
 }
 
@@ -582,6 +717,7 @@ pub fn reconcile(tmux: &Tmux, cfg: &Config) -> Result<Reconcile> {
             200,
             50,
             &first.env,
+            first.shell.as_deref(),
         )?;
         res.ids[0] = Some(ids);
         res.created[0] = true;
@@ -591,6 +727,7 @@ pub fn reconcile(tmux: &Tmux, cfg: &Config) -> Result<Reconcile> {
                 &svc.name,
                 &svc.cwd.to_string_lossy(),
                 &svc.env,
+                svc.shell.as_deref(),
             )?);
             res.created[i] = true;
         }
@@ -625,8 +762,20 @@ pub fn reconcile(tmux: &Tmux, cfg: &Config) -> Result<Reconcile> {
                     &svc.name,
                     &svc.cwd.to_string_lossy(),
                     &svc.env,
+                    svc.shell.as_deref(),
                 )?);
                 res.created[i] = true;
+            }
+        }
+    }
+
+    if let Some(log_dir) = &cfg.log_dir {
+        for (i, svc) in cfg.services.iter().enumerate() {
+            if let Some((_, pane)) = &res.ids[i] {
+                let path = service_log_path(log_dir, &cfg.session, &svc.name);
+                if let Err(e) = tmux.ensure_log_pipe(pane, &path) {
+                    res.warnings.push(format!("log tee {}: {e}", svc.name));
+                }
             }
         }
     }
@@ -652,16 +801,110 @@ pub fn ensure_window(
     tmux.check_detach_key(detach_key)?;
     let cwd = svc.cwd.to_string_lossy();
     let ids = if !tmux.has_session(session)? {
-        tmux.new_session(session, &svc.name, &cwd, 200, 50, &svc.env)?
+        tmux.new_session(
+            session,
+            &svc.name,
+            &cwd,
+            200,
+            50,
+            &svc.env,
+            svc.shell.as_deref(),
+        )?
     } else {
-        tmux.new_window(session, &svc.name, &cwd, &svc.env)?
+        tmux.new_window(session, &svc.name, &cwd, &svc.env, svc.shell.as_deref())?
     };
     tmux.configure_session(session, detach_key)?;
     Ok(ids)
 }
 
-/// Start a service in its pane: cd if needed, then type cmd.
-pub fn start_service(tmux: &Tmux, cwd: &str, cmd: &str, pane_id: &str) -> Result<()> {
+fn path_hash(parts: &[&str]) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for part in parts {
+        for byte in part.as_bytes() {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+        hash ^= 0xff;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+/// Per-service file written by the tracked command wrapper with its exit code.
+pub fn exit_status_path(tmux: &Tmux, session: &str, service: &str) -> PathBuf {
+    let socket = tmux.socket.as_deref().unwrap_or("default");
+    let hash = path_hash(&[socket, session, service]);
+    std::env::temp_dir().join(format!("tux-{hash:016x}.rc"))
+}
+
+pub fn read_exit_status(path: &Path) -> Option<i32> {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| s.trim().parse::<i32>().ok())
+}
+
+pub fn clear_exit_status(tmux: &Tmux, session: &str, service: &str) {
+    let status = exit_status_path(tmux, session, service);
+    let _ = std::fs::remove_file(&status);
+    let _ = std::fs::remove_file(status.with_extension("sh"));
+    let _ = std::fs::remove_file(status.with_extension("fish"));
+}
+
+pub fn service_log_path(log_dir: &Path, session: &str, service: &str) -> PathBuf {
+    log_dir.join(session).join(format!("{service}.log"))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShellKind {
+    Posix,
+    Fish,
+}
+
+fn shell_kind(shell: &str) -> Option<ShellKind> {
+    match crate::state::basename(shell.trim()) {
+        "sh" | "bash" | "zsh" | "dash" | "ksh" | "mksh" | "ash" => Some(ShellKind::Posix),
+        "fish" => Some(ShellKind::Fish),
+        _ => None,
+    }
+}
+
+fn shell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+fn tracked_script(kind: ShellKind, cmd: &str, status_path: &str) -> String {
+    match kind {
+        ShellKind::Posix => format!(
+            "{cmd}\n__tux_rc=$?\nprintf '%s\\n' \"$__tux_rc\" > {}\n",
+            shell_quote(status_path)
+        ),
+        ShellKind::Fish => format!(
+            "{cmd}\nset __tux_rc $status\nprintf '%s\\n' \"$__tux_rc\" > {}\n",
+            shell_quote(status_path)
+        ),
+    }
+}
+
+fn tracked_invoke(kind: ShellKind, script_path: &str) -> String {
+    match kind {
+        ShellKind::Posix => format!(". {}", shell_quote(script_path)),
+        ShellKind::Fish => format!("source {}", shell_quote(script_path)),
+    }
+}
+
+fn write_private(path: &Path, contents: &str) -> std::io::Result<()> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).write(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path)?;
+    file.write_all(contents.as_bytes())
+}
+
+fn prepare_service_cwd(tmux: &Tmux, cwd: &str, pane_id: &str) -> Result<()> {
     let current = tmux.pane_current_path(pane_id)?;
     let want = std::fs::canonicalize(cwd)
         .map(|p| p.to_string_lossy().into_owned())
@@ -669,7 +912,54 @@ pub fn start_service(tmux: &Tmux, cwd: &str, cmd: &str, pane_id: &str) -> Result
     if current != want {
         tmux.send_line(pane_id, &cd_line(&want))?;
     }
+    Ok(())
+}
+
+/// Start a service in its pane without exit-code tracking.
+pub fn start_service(tmux: &Tmux, cwd: &str, cmd: &str, pane_id: &str) -> Result<()> {
+    prepare_service_cwd(tmux, cwd, pane_id)?;
     tmux.send_line(pane_id, &escape_cmd(cmd))?;
+    Ok(())
+}
+
+/// Start a service through a per-service wrapper that records its exit code.
+/// Falls back to plain `start_service` for shells we cannot classify.
+pub fn start_tracked_service(
+    tmux: &Tmux,
+    session: &str,
+    service: &str,
+    cwd: &str,
+    cmd: &str,
+    pane_id: &str,
+) -> Result<()> {
+    let status_path = exit_status_path(tmux, session, service);
+    let _ = std::fs::remove_file(&status_path);
+    let pane_shell = tmux.pane_current_command(pane_id).unwrap_or_default();
+    let env_shell = std::env::var("SHELL").unwrap_or_default();
+    let default_shell = tmux.default_shell().unwrap_or_default();
+    let kind = [
+        pane_shell.as_str(),
+        default_shell.as_str(),
+        env_shell.as_str(),
+        "sh",
+    ]
+    .into_iter()
+    .find_map(shell_kind);
+    let Some(kind) = kind else {
+        return start_service(tmux, cwd, cmd, pane_id);
+    };
+    let ext = match kind {
+        ShellKind::Posix => "sh",
+        ShellKind::Fish => "fish",
+    };
+    let script_path = status_path.with_extension(ext);
+    let status_str = status_path.to_string_lossy();
+    let script = tracked_script(kind, cmd, &status_str);
+    write_private(&script_path, &script)
+        .map_err(|e| anyhow!("cannot write {}: {e}", script_path.display()))?;
+    prepare_service_cwd(tmux, cwd, pane_id)?;
+    let invoke = tracked_invoke(kind, &script_path.to_string_lossy());
+    tmux.send_line(pane_id, &invoke)?;
     Ok(())
 }
 
@@ -698,13 +988,59 @@ mod tests {
     }
 
     #[test]
+    fn shell_kind_and_tracked_script() {
+        assert_eq!(shell_kind("bash"), Some(ShellKind::Posix));
+        assert_eq!(shell_kind("-zsh"), Some(ShellKind::Posix));
+        assert_eq!(shell_kind("/usr/bin/fish"), Some(ShellKind::Fish));
+        assert_eq!(shell_kind("nu"), None);
+
+        let posix = tracked_script(ShellKind::Posix, "exit 7", "/tmp/rc file");
+        assert_eq!(
+            posix,
+            "exit 7\n__tux_rc=$?\nprintf '%s\\n' \"$__tux_rc\" > '/tmp/rc file'\n"
+        );
+        let fish = tracked_script(ShellKind::Fish, "false", "/tmp/rc");
+        assert_eq!(
+            fish,
+            "false\nset __tux_rc $status\nprintf '%s\\n' \"$__tux_rc\" > '/tmp/rc'\n"
+        );
+        assert_eq!(tracked_invoke(ShellKind::Posix, "/tmp/a"), ". '/tmp/a'");
+        assert_eq!(tracked_invoke(ShellKind::Fish, "/tmp/a"), "source '/tmp/a'");
+        assert_eq!(shell_quote("a'b"), "'a'\\''b'");
+    }
+
+    #[test]
+    fn exit_status_path_is_deterministic_and_scoped() {
+        let a = exit_status_path(&Tmux::new(Some("sock".into())), "sess", "svc");
+        let b = exit_status_path(&Tmux::new(Some("sock".into())), "sess", "svc");
+        let other = exit_status_path(&Tmux::new(Some("sock".into())), "sess", "svc2");
+        assert_eq!(a, b);
+        assert_ne!(a, other);
+        assert!(a.starts_with(std::env::temp_dir()));
+        let name = a.file_name().unwrap().to_string_lossy();
+        assert!(name.starts_with("tux-") && name.ends_with(".rc"), "{name}");
+    }
+
+    #[test]
     fn parse_capture_output_strips_history_marker() {
         let parsed = parse_capture_output(b"line 1\nline 2\nTUXH:42\n".to_vec());
         assert_eq!(parsed.bytes, b"line 1\nline 2\n");
         assert_eq!(parsed.history_size, 42);
+        assert_eq!(parsed.cursor, None);
+        let with_cursor = parse_capture_output(b"line 1\nTUXH:42:5:3:40\n".to_vec());
+        assert_eq!(with_cursor.history_size, 42);
+        assert_eq!(
+            with_cursor.cursor,
+            Some(CursorPos {
+                x: 5,
+                y: 3,
+                height: 40
+            })
+        );
         let plain = parse_capture_output(b"line 1\nline 2\n".to_vec());
         assert_eq!(plain.bytes, b"line 1\nline 2\n");
         assert_eq!(plain.history_size, 0);
+        assert_eq!(plain.cursor, None);
     }
 
     #[test]
