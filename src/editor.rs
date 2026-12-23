@@ -381,13 +381,25 @@ pub fn write_env_file(path: &Path, entries: &[EnvVar]) -> Result<()> {
         return Ok(());
     }
     let original = original.unwrap_or_default();
+    let blocks = config::parse_env_blocks(&original)?;
+    let lines: Vec<&str> = original.lines().collect();
     let mut out: Vec<String> = Vec::new();
     let mut written: HashSet<String> = HashSet::new();
-    for line in original.lines() {
-        if let Some((key, _)) = config::parse_env_line(line, 0).ok().flatten() {
-            if written.insert(key.clone()) {
-                if let Some(entry) = entries.iter().find(|e| e.key == key) {
-                    let prefix = if line.trim_start().starts_with("export ") {
+    let mut cursor = 0usize;
+    for block in blocks {
+        while cursor < block.start {
+            out.push(lines[cursor].to_string());
+            cursor += 1;
+        }
+        let first = written.insert(block.key.clone());
+        if first {
+            if let Some(entry) = entries.iter().find(|e| e.key == block.key) {
+                if entry.value == block.value {
+                    for line in &lines[block.start..=block.end] {
+                        out.push((*line).to_string());
+                    }
+                } else {
+                    let prefix = if lines[block.start].trim_start().starts_with("export ") {
                         "export "
                     } else {
                         ""
@@ -399,9 +411,12 @@ pub fn write_env_file(path: &Path, entries: &[EnvVar]) -> Result<()> {
                     ));
                 }
             }
-        } else {
-            out.push(line.to_string());
         }
+        cursor = block.end + 1;
+    }
+    while cursor < lines.len() {
+        out.push(lines[cursor].to_string());
+        cursor += 1;
     }
     for entry in entries {
         if !written.contains(&entry.key) {
@@ -830,6 +845,62 @@ mod tests {
         assert_eq!(cfg.services[1].name, "b");
         assert_eq!(cfg.services[1].cmd, "echo new");
         assert_eq!(cfg.services[1].groups, vec!["extra"]);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn env_file_editor_preserves_and_edits_multiline_values() {
+        let d = tmpdir("envmultiedit");
+        fs::create_dir(d.join("svc")).unwrap();
+        let env_path = d.join("svc/.env");
+        fs::write(
+            &env_path,
+            "# header\nMULTI='first\nsecond\n# kept inside value\nthird'\nFOO=one\n",
+        )
+        .unwrap();
+        let cfg_path = d.join("tux.json");
+        fs::write(
+            &cfg_path,
+            "{\"session\": \"demo\", \"services\": [{\"name\": \"a\", \"cwd\": \"./svc\", \"cmd\": \"sleep 30\"}]}",
+        )
+        .unwrap();
+        let cfg = config::load(&cfg_path).unwrap();
+        let fields = load_fields(&cfg_path, 0, &cfg.services[0]);
+        let mut env = load_env_editor(&cfg_path, 0, "a", false, &fields).unwrap();
+        assert_eq!(env.entries().len(), 2);
+        assert_eq!(env.entries()[0].key, "MULTI");
+        assert_eq!(
+            env.entries()[0].value,
+            "first\nsecond\n# kept inside value\nthird"
+        );
+
+        env.selected = 1;
+        env.start_edit_selected();
+        env.buffer = "FOO=updated value".into();
+        env.commit_buffer().unwrap();
+        env.save_changes(&cfg_path).unwrap();
+        let text = fs::read_to_string(&env_path).unwrap();
+        assert!(text.contains("# header"), "{text}");
+        assert!(
+            text.contains("MULTI='first\nsecond\n# kept inside value\nthird'"),
+            "{text}"
+        );
+        assert!(text.contains("FOO=\"updated value\""), "{text}");
+
+        env.selected = 0;
+        env.start_edit_selected();
+        env.buffer = "MULTI='new line 1\nnew line 2'".into();
+        env.commit_buffer().unwrap();
+        env.save_changes(&cfg_path).unwrap();
+        let parsed = config::parse_env_file(&env_path).unwrap();
+        assert_eq!(parsed[0], ("MULTI".into(), "new line 1\nnew line 2".into()));
+
+        env.selected = 0;
+        env.delete_selected();
+        env.save_changes(&cfg_path).unwrap();
+        let text = fs::read_to_string(&env_path).unwrap();
+        assert!(!text.contains("MULTI"), "{text}");
+        assert!(text.contains("FOO=\"updated value\""), "{text}");
         let _ = fs::remove_dir_all(&d);
     }
 

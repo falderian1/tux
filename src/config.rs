@@ -329,29 +329,133 @@ pub(crate) fn parse_env_line(raw_line: &str, line_no: usize) -> Result<Option<(S
     Ok(Some((key.to_string(), value)))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct EnvBlock {
+    pub key: String,
+    pub value: String,
+    pub start: usize,
+    pub end: usize,
+}
+
+fn quote_is_unclosed(raw: &str, quote: char) -> bool {
+    let mut chars = raw.chars();
+    if chars.next() != Some(quote) {
+        return false;
+    }
+    let mut escaped = false;
+    for c in chars {
+        if quote == '"' && escaped {
+            escaped = false;
+            continue;
+        }
+        if quote == '"' && c == '\\' {
+            escaped = true;
+            continue;
+        }
+        if c == quote {
+            return false;
+        }
+    }
+    true
+}
+
+fn valid_env_key(key: &str) -> bool {
+    key.chars()
+        .next()
+        .map(|c| c.is_ascii_alphabetic() || c == '_')
+        .unwrap_or(false)
+        && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+pub(crate) fn parse_env_blocks(text: &str) -> Result<Vec<EnvBlock>> {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut blocks = Vec::new();
+    let mut i = 0usize;
+    while i < lines.len() {
+        let mut line = lines[i].trim();
+        if line.is_empty() || line.starts_with('#') {
+            i += 1;
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("export ") {
+            line = rest.trim_start();
+        }
+        let Some(eq) = line.find('=') else {
+            bail!("line {}: expected KEY=VALUE", i + 1);
+        };
+        let key = line[..eq].trim();
+        if !valid_env_key(key) {
+            bail!("line {}: invalid variable name {:?}", i + 1, key);
+        }
+        let start = i;
+        let mut combined = line[eq + 1..].trim_start().to_string();
+        if let Some(quote) = combined.chars().next().filter(|c| *c == '\'' || *c == '"') {
+            while quote_is_unclosed(&combined, quote) && i + 1 < lines.len() {
+                i += 1;
+                combined.push('\n');
+                combined.push_str(lines[i]);
+            }
+        }
+        let value = parse_env_value(combined.trim(), start + 1)?;
+        blocks.push(EnvBlock {
+            key: key.to_string(),
+            value,
+            start,
+            end: i,
+        });
+        i += 1;
+    }
+    Ok(blocks)
+}
+
 pub(crate) fn parse_env_file(path: &Path) -> Result<Vec<(String, String)>> {
     let text =
         std::fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?;
     let mut vars: Vec<(String, String)> = Vec::new();
-    for (idx, raw_line) in text.lines().enumerate() {
-        let Some((key, value)) = parse_env_line(raw_line, idx + 1)? else {
-            continue;
-        };
-        if let Some(slot) = vars.iter_mut().find(|(k, _)| k == &key) {
-            slot.1 = value;
+    for block in parse_env_blocks(&text)? {
+        if let Some(slot) = vars.iter_mut().find(|(k, _)| k == &block.key) {
+            slot.1 = block.value;
         } else {
-            vars.push((key, value));
+            vars.push((block.key, block.value));
         }
     }
     Ok(vars)
 }
 
 fn parse_env_value(raw: &str, line_no: usize) -> Result<String> {
-    if raw.starts_with('"') {
-        if raw.len() < 2 || !raw.ends_with('"') {
-            bail!("line {}: unterminated double quote", line_no);
+    let raw = raw.trim();
+    if raw.starts_with('"') || raw.starts_with('\'') {
+        let quote = raw.chars().next().unwrap();
+        let mut chars = raw.char_indices();
+        chars.next();
+        let mut escaped = false;
+        let mut close = None;
+        for (idx, c) in chars {
+            if quote == '"' && escaped {
+                escaped = false;
+                continue;
+            }
+            if quote == '"' && c == '\\' {
+                escaped = true;
+                continue;
+            }
+            if c == quote {
+                close = Some(idx);
+                break;
+            }
         }
-        let inner = &raw[1..raw.len() - 1];
+        let Some(close) = close else {
+            let kind = if quote == '"' { "double" } else { "single" };
+            bail!("line {}: unterminated {} quote", line_no, kind);
+        };
+        let rest = raw[close + 1..].trim();
+        if !rest.is_empty() && !rest.starts_with('#') {
+            bail!("line {}: unexpected text after closing quote", line_no);
+        }
+        let inner = &raw[1..close];
+        if quote == '\'' {
+            return Ok(inner.to_string());
+        }
         let mut out = String::new();
         let mut chars = inner.chars();
         while let Some(c) = chars.next() {
@@ -373,11 +477,6 @@ fn parse_env_value(raw: &str, line_no: usize) -> Result<String> {
             }
         }
         Ok(out)
-    } else if raw.starts_with('\'') {
-        if raw.len() < 2 || !raw.ends_with('\'') {
-            bail!("line {}: unterminated single quote", line_no);
-        }
-        Ok(raw[1..raw.len() - 1].to_string())
     } else {
         let mut value = raw.to_string();
         let mut prev_ws = false;
@@ -983,6 +1082,68 @@ mod tests {
             let p = write_cfg(&d, body);
             assert!(load(&p).is_err(), "should reject:\n{body}");
         }
+    }
+
+    #[test]
+    fn parses_multiline_quoted_env_values() {
+        let d = tmpdir("multiline-env");
+        let p = d.join("values.env");
+        fs::write(
+            &p,
+            "PLAIN=one\n\
+             SINGLE='line one\n\
+             line two\n\
+             \n\
+             # inside value\n\
+             last'\n\
+             export DOUBLE=\"line a\n\
+             line \\\"b\\\"\n\
+             \n\
+             end\"\n\
+             TAIL='closed' # trailing comment\n\
+             AFTER=after\n",
+        )
+        .unwrap();
+        let vars = parse_env_file(&p).unwrap();
+        let get = |k: &str| {
+            vars.iter()
+                .find(|(key, _)| key == k)
+                .map(|(_, v)| v.as_str())
+        };
+        assert_eq!(get("PLAIN"), Some("one"));
+        assert_eq!(
+            get("SINGLE"),
+            Some("line one\nline two\n\n# inside value\nlast")
+        );
+        assert_eq!(get("DOUBLE"), Some("line a\nline \"b\"\n\nend"));
+        assert_eq!(get("TAIL"), Some("closed"));
+        assert_eq!(get("AFTER"), Some("after"));
+        assert_eq!(vars.len(), 5);
+
+        fs::write(&p, "A=1\nB='oops\nC=3\n").unwrap();
+        let err = parse_env_file(&p).unwrap_err().to_string();
+        assert!(err.contains("line 2"), "{err}");
+        assert!(err.contains("unterminated single quote"), "{err}");
+    }
+
+    #[test]
+    fn loads_multiline_env_file_into_service_environment() {
+        let d = tmpdir("multiline-load");
+        fs::create_dir(d.join("svc")).unwrap();
+        fs::write(
+            d.join("svc/.env"),
+            "CERT='-----BEGIN KEY-----\nline 2\n-----END KEY-----'\nOTHER=ok\n",
+        )
+        .unwrap();
+        let p = write_cfg(
+            &d,
+            "{\"session\": \"ok\", \"services\": [{\"name\": \"a\", \"cwd\": \"./svc\", \"cmd\": \"x\"}]}",
+        );
+        let cfg = load(&p).unwrap();
+        let env = &cfg.services[0].env;
+        let cert = env.iter().find(|(k, _)| k == "CERT").unwrap().1.as_str();
+        assert_eq!(cert, "-----BEGIN KEY-----\nline 2\n-----END KEY-----");
+        assert!(env.iter().any(|(k, v)| k == "OTHER" && v == "ok"));
     }
 
     #[test]
