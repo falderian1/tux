@@ -309,6 +309,7 @@ pub struct App {
     pub interactive: bool,
     pub term_size: (u16, u16),
     pub status_msg: Option<(String, Instant)>,
+    queued_msgs: Vec<String>,
     pub preview_size: (u16, u16),
     pub dirty: bool,
     pub quit: bool,
@@ -318,6 +319,14 @@ pub struct App {
     pub shell_name: String,
     relink_on_next_panes: bool,
     tx: Sender<PollCmd>,
+}
+
+fn clear_status_file(path: &std::path::Path, app: &mut App) {
+    if let Err(e) = std::fs::remove_file(path) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            app.set_msg(format!("cannot clear {}: {e}", path.display()));
+        }
+    }
 }
 
 fn same_workspace(recorded: &str, path: &std::path::Path) -> bool {
@@ -395,6 +404,7 @@ impl App {
             interactive: false,
             term_size: (0, 0),
             status_msg: initial_msg.map(|m| (m, Instant::now())),
+            queued_msgs: Vec::new(),
             preview_size: (0, 0),
             dirty: true,
             quit: false,
@@ -539,6 +549,15 @@ impl App {
         self.status_msg = Some((msg.into(), Instant::now()));
     }
 
+    pub fn queue_msg(&mut self, msg: impl Into<String>) {
+        let msg = msg.into();
+        if self.status_msg.is_none() {
+            self.status_msg = Some((msg, Instant::now()));
+        } else {
+            self.queued_msgs.push(msg);
+        }
+    }
+
     fn report(&mut self, r: anyhow::Result<()>) {
         if let Err(e) = r {
             self.set_msg(format!("{e}"));
@@ -597,7 +616,6 @@ impl App {
     fn open_search(&mut self) {
         self.focus = Focus::Preview;
         self.search_editing = true;
-        self.search_query.clear();
         self.search_line = None;
         self.clear_selection();
     }
@@ -925,10 +943,14 @@ impl App {
             Err(e) => {
                 if let Some(rb) = rollback {
                     match external_editor::rollback_env(&rb) {
-                        Ok(()) => {
-                            let _ = self.try_reload_config();
-                            self.set_msg(format!("reload failed: {e}; env file restored"));
-                        }
+                        Ok(()) => match self.try_reload_config() {
+                            Ok(()) => self.set_msg(format!(
+                                "reload failed: {e}; env file restored and config reloaded"
+                            )),
+                            Err(e2) => self.set_msg(format!(
+                                "reload failed: {e}; env file restored, reload failed again: {e2}"
+                            )),
+                        },
                         Err(rb_err) => {
                             self.set_msg(format!("reload failed: {e}; rollback failed: {rb_err}"));
                         }
@@ -1594,7 +1616,24 @@ impl App {
         self.dirty = true;
     }
 
+    fn collapse_selection_to_head(&mut self) {
+        let Some(sel) = &mut self.selection else {
+            return;
+        };
+        let line = sel.head.line;
+        sel.anchor = LogPos { line, col: 0 };
+        sel.head = LogPos {
+            line,
+            col: usize::MAX,
+        };
+        self.dirty = true;
+    }
+
     fn move_selection_head(&mut self, down: bool) {
+        self.move_selection_head_by(if down { 1 } else { -1 });
+    }
+
+    fn move_selection_head_by(&mut self, delta: i32) {
         let total = self.services[self.selected].preview.lines;
         if total == 0 {
             return;
@@ -1603,18 +1642,35 @@ impl App {
             return;
         };
         let max_line = total.saturating_sub(1);
-        let new_line = if down {
-            (sel.head.line + 1).min(max_line)
+        let new_line = if delta >= 0 {
+            sel.head.line.saturating_add(delta as usize).min(max_line)
         } else {
-            sel.head.line.saturating_sub(1)
+            sel.head.line.saturating_sub(delta.unsigned_abs() as usize)
         };
         if new_line == sel.head.line {
             return;
         }
         sel.head.line = new_line;
         sel.head.col = usize::MAX;
-        let head_line = new_line;
-        self.ensure_line_visible(head_line);
+        self.ensure_line_visible(new_line);
+        self.dirty = true;
+    }
+
+    fn set_selection_head_line(&mut self, line: usize) {
+        let total = self.services[self.selected].preview.lines;
+        if total == 0 {
+            return;
+        }
+        let new_line = line.min(total - 1);
+        let Some(sel) = &mut self.selection else {
+            return;
+        };
+        if new_line == sel.head.line {
+            return;
+        }
+        sel.head.line = new_line;
+        sel.head.col = usize::MAX;
+        self.ensure_line_visible(new_line);
         self.dirty = true;
     }
 
@@ -1705,7 +1761,9 @@ impl App {
         for name in removed {
             if let Some(old) = old_by_name.remove(&name) {
                 if let Some((window_id, _)) = old.ids {
-                    let _ = self.tmux.kill_window(&window_id);
+                    if let Err(e) = self.tmux.kill_window(&window_id) {
+                        self.set_msg(format!("{name}: kill window failed: {e}"));
+                    }
                 }
             }
             tmux::clear_exit_status(&self.tmux, &self.session, &name);
@@ -1792,7 +1850,12 @@ impl App {
     pub fn tick(&mut self, now: Instant) {
         if let Some((_, t)) = &self.status_msg {
             if now.duration_since(*t) > Duration::from_secs(3) {
-                self.status_msg = None;
+                if self.queued_msgs.is_empty() {
+                    self.status_msg = None;
+                } else {
+                    let next = self.queued_msgs.remove(0);
+                    self.status_msg = Some((next, now));
+                }
                 self.dirty = true;
             }
         }
@@ -1846,7 +1909,7 @@ impl App {
                         match old_op {
                             // A exit status from a requested stop is not a crash.
                             Op::Stopping { .. } => {
-                                let _ = std::fs::remove_file(&status_path);
+                                clear_status_file(&status_path, self);
                                 ServiceState::Idle
                             }
                             Op::None => tmux::read_exit_status(&status_path)
@@ -1855,7 +1918,7 @@ impl App {
                         }
                     } else {
                         if matches!(base_observed, ServiceState::Running(_)) {
-                            let _ = std::fs::remove_file(&status_path);
+                            clear_status_file(&status_path, self);
                         }
                         base_observed
                     };
@@ -2039,7 +2102,9 @@ impl App {
         let ids = tmux::ensure_window(&self.tmux, &self.session, &svc, &self.detach_key)?;
         if let Some(log_dir) = &self.log_dir {
             let path = tmux::service_log_path(log_dir, &self.session, &svc.name);
-            let _ = self.tmux.ensure_log_pipe(&ids.1, &path);
+            if let Err(e) = self.tmux.ensure_log_pipe(&ids.1, &path) {
+                self.set_msg(format!("{}: log pipe failed: {e}", svc.name));
+            }
         }
         self.services[idx].ids = Some(ids.clone());
         self.refresh_window_keys();
@@ -2115,11 +2180,54 @@ impl App {
         }
     }
 
-    pub fn handle_mouse(&mut self, me: MouseEvent, now: Instant) {
-        if self.help_open || self.mode == Mode::ConfirmKill || self.filter_editing {
+    pub fn handle_mouse(&mut self, me: MouseEvent) {
+        if self.help_open
+            || self.mode == Mode::ConfirmKill
+            || self.filter_editing
+            || self.palette_open
+            || self.service_editor.is_some()
+            || self.env_editor.is_some()
+            || self.workspace_picker.is_some()
+            || self.edit_failure.is_some()
+        {
             return;
         }
         match me.kind {
+            MouseEventKind::Moved => {
+                if self.interactive || self.selection.is_some() || self.selection_pending.is_some()
+                {
+                    return;
+                }
+                let (w, h) = self.term_size;
+                if me.row < 1 || me.row >= h.saturating_sub(1) {
+                    return;
+                }
+                let target = if crate::ui::is_narrow(w) {
+                    if self.focus == Focus::Sidebar
+                        && !crate::ui::narrow_overlay_contains(
+                            self.term_size,
+                            me.column,
+                            me.row,
+                            self.services.len(),
+                        )
+                    {
+                        Focus::Preview
+                    } else if self.focus == Focus::Sidebar {
+                        Focus::Sidebar
+                    } else {
+                        Focus::Preview
+                    }
+                } else if me.column < crate::ui::sidebar_width(w) {
+                    Focus::Sidebar
+                } else {
+                    Focus::Preview
+                };
+                if self.focus != target {
+                    self.focus = target;
+                    self.dirty = true;
+                }
+                return;
+            }
             MouseEventKind::ScrollUp => {
                 self.selection_pending = None;
                 self.focus = Focus::Preview;
@@ -2132,7 +2240,6 @@ impl App {
             }
             MouseEventKind::Down(MouseButton::Left) => {
                 if self.selection_start_pending(me.column, me.row) {
-                    let _ = now;
                     self.dirty = true;
                     return;
                 }
@@ -2181,7 +2288,7 @@ impl App {
                 if self.selection.is_some() {
                     self.copy_selection_or_visible();
                 } else {
-                    let _ = self.selection_start_pending(me.column, me.row);
+                    self.selection_start_pending(me.column, me.row);
                 }
             }
             MouseEventKind::Drag(MouseButton::Left | MouseButton::Right) => {
@@ -2192,11 +2299,10 @@ impl App {
             }
             _ => return,
         }
-        let _ = now;
         self.dirty = true;
     }
 
-    fn handle_interactive_key(&mut self, key: KeyEvent, now: Instant) {
+    fn handle_interactive_key(&mut self, key: KeyEvent) {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         if key.code == KeyCode::Esc || (ctrl && key.code == KeyCode::Char('q')) {
@@ -2243,8 +2349,9 @@ impl App {
         if let Err(e) = res {
             self.set_msg(format!("send failed: {e}"));
         }
-        let _ = self.tx.send(PollCmd::CaptureNow);
-        let _ = now;
+        if let Err(e) = self.tx.send(PollCmd::CaptureNow) {
+            self.set_msg(format!("poller disconnected: {e}"));
+        }
     }
 
     fn scroll_selected_lines(&mut self, up: bool) {
@@ -2279,25 +2386,30 @@ impl App {
             let mut close = false;
             let mut open: Option<PathBuf> = None;
             let ws_key = self.keymap.workspace();
+            let quit_key = self.keymap.quit();
             {
                 let picker = self.workspace_picker.as_mut().expect("picker checked");
+                let last = picker.entries.len().saturating_sub(1);
                 match key.code {
-                    KeyCode::Esc | KeyCode::Char('q') if !ctrl && !alt => {
-                        close = true;
-                    }
-                    KeyCode::Char(c) if !ctrl && !alt && c == ws_key => {
+                    KeyCode::Esc if !ctrl && !alt => close = true,
+                    KeyCode::Char('c') if ctrl && !alt => close = true,
+                    KeyCode::Char(c) if !ctrl && !alt && (c == quit_key || c == ws_key) => {
                         close = true;
                     }
                     KeyCode::Char('j') | KeyCode::Down if !ctrl && !alt => {
-                        if picker.selected + 1 < picker.entries.len() {
-                            picker.selected += 1;
-                        }
+                        picker.selected = (picker.selected + 1).min(last);
                     }
                     KeyCode::Char('k') | KeyCode::Up if !ctrl && !alt => {
-                        if picker.selected > 0 {
-                            picker.selected -= 1;
-                        }
+                        picker.selected = picker.selected.saturating_sub(1);
                     }
+                    KeyCode::PageDown if !ctrl && !alt => {
+                        picker.selected = (picker.selected + 10).min(last);
+                    }
+                    KeyCode::PageUp if !ctrl && !alt => {
+                        picker.selected = picker.selected.saturating_sub(10);
+                    }
+                    KeyCode::Home if !ctrl && !alt => picker.selected = 0,
+                    KeyCode::End if !ctrl && !alt => picker.selected = last,
                     KeyCode::Enter if !ctrl && !alt => {
                         if let Some(entry) = picker.entries.get(picker.selected) {
                             open = Some(entry.path.clone());
@@ -2403,7 +2515,7 @@ impl App {
             return;
         }
         if self.interactive {
-            self.handle_interactive_key(key, now);
+            self.handle_interactive_key(key);
             return;
         }
         if self.mode == Mode::ConfirmKill {
@@ -2458,6 +2570,9 @@ impl App {
             }
             KeyCode::Esc if !ctrl && !alt && self.selection.is_some() => {
                 self.clear_selection();
+            }
+            KeyCode::Char(' ') if !ctrl && !alt && self.selection_keyboard => {
+                self.collapse_selection_to_head();
             }
             KeyCode::Tab | KeyCode::BackTab if !ctrl && !alt => {
                 self.focus = match self.focus {
@@ -2574,7 +2689,7 @@ impl App {
                     Ok(acts) => {
                         for a in acts {
                             if matches!(a, Action::Start) {
-                                let _ = self.start_service(idx);
+                                self.start_service(idx);
                             }
                         }
                     }
@@ -2603,7 +2718,7 @@ impl App {
                     match a {
                         Action::SendCtrlC => self.send_ctrl_c(idx),
                         Action::Start => {
-                            let _ = self.start_service(idx);
+                            self.start_service(idx);
                         }
                         Action::SlowNotice { .. } => {}
                     }
@@ -2611,39 +2726,84 @@ impl App {
             }
             KeyCode::Char('d') if ctrl && !alt => {
                 let half = (self.viewport() / 2).max(1) as i32;
-                self.scroll_selected(half);
+                if self.selection_keyboard {
+                    self.move_selection_head_by(half);
+                } else {
+                    self.scroll_selected(half);
+                }
             }
             KeyCode::Char('u') if ctrl && !alt => {
                 let half = (self.viewport() / 2).max(1) as i32;
-                self.scroll_selected(-half);
+                if self.selection_keyboard {
+                    self.move_selection_head_by(-half);
+                } else {
+                    self.scroll_selected(-half);
+                }
             }
             KeyCode::Char('f') if ctrl && !alt => {
                 let page = self.viewport().max(1) as i32;
-                self.scroll_selected(page);
+                if self.selection_keyboard {
+                    self.move_selection_head_by(page);
+                } else {
+                    self.scroll_selected(page);
+                }
             }
             KeyCode::Char('b') if ctrl && !alt => {
                 let page = self.viewport().max(1) as i32;
-                self.scroll_selected(-page);
+                if self.selection_keyboard {
+                    self.move_selection_head_by(-page);
+                } else {
+                    self.scroll_selected(-page);
+                }
             }
-            KeyCode::Char('e') if ctrl && !alt => self.scroll_selected(1),
-            KeyCode::Char('y') if ctrl && !alt => self.scroll_selected(-1),
+            KeyCode::Char('e') if ctrl && !alt => {
+                if self.selection_keyboard {
+                    self.move_selection_head_by(1);
+                } else {
+                    self.scroll_selected(1);
+                }
+            }
+            KeyCode::Char('y') if ctrl && !alt => {
+                if self.selection_keyboard {
+                    self.move_selection_head_by(-1);
+                } else {
+                    self.scroll_selected(-1);
+                }
+            }
             KeyCode::PageUp if !ctrl && !alt => {
                 let vp = self.viewport();
-                self.services[self.selected].preview.scroll_up_by(vp, vp);
+                if self.selection_keyboard {
+                    self.move_selection_head_by(-(vp.max(1) as i32));
+                } else {
+                    self.services[self.selected].preview.scroll_up_by(vp, vp);
+                }
             }
             KeyCode::PageDown if !ctrl && !alt => {
                 let vp = self.viewport();
-                self.services[self.selected].preview.scroll_down_by(vp, vp);
+                if self.selection_keyboard {
+                    self.move_selection_head_by(vp.max(1) as i32);
+                } else {
+                    self.services[self.selected].preview.scroll_down_by(vp, vp);
+                }
             }
             KeyCode::Home if !ctrl && !alt => {
-                let vp = self.viewport();
-                self.services[self.selected].preview.scroll_to_top(vp);
+                if self.selection_keyboard {
+                    self.set_selection_head_line(0);
+                } else {
+                    let vp = self.viewport();
+                    self.services[self.selected].preview.scroll_to_top(vp);
+                }
             }
             KeyCode::End if !ctrl && !alt => {
-                let svc = &mut self.services[self.selected];
-                svc.preview.follow = true;
-                svc.preview.scroll_from_bottom = 0;
-                svc.preview.new_lines = 0;
+                if self.selection_keyboard {
+                    let total = self.services[self.selected].preview.lines;
+                    self.set_selection_head_line(total.saturating_sub(1));
+                } else {
+                    let svc = &mut self.services[self.selected];
+                    svc.preview.follow = true;
+                    svc.preview.scroll_from_bottom = 0;
+                    svc.preview.new_lines = 0;
+                }
             }
             _ => {}
         }

@@ -309,20 +309,12 @@ pub(crate) fn parse_env_line(raw_line: &str, line_no: usize) -> Result<Option<(S
     if line.is_empty() || line.starts_with('#') {
         return Ok(None);
     }
-    if let Some(rest) = line.strip_prefix("export ") {
-        line = rest.trim_start();
-    }
+    line = strip_export_prefix(line);
     let Some(eq) = line.find('=') else {
         bail!("line {}: expected KEY=VALUE", line_no);
     };
     let key = line[..eq].trim();
-    let valid_key = key
-        .chars()
-        .next()
-        .map(|c| c.is_ascii_alphabetic() || c == '_')
-        .unwrap_or(false)
-        && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
-    if !valid_key {
+    if !valid_env_key(key) {
         bail!("line {}: invalid variable name {:?}", line_no, key);
     }
     let value = parse_env_value(line[eq + 1..].trim(), line_no)?;
@@ -359,6 +351,13 @@ fn quote_is_unclosed(raw: &str, quote: char) -> bool {
     true
 }
 
+fn strip_export_prefix(line: &str) -> &str {
+    match line.strip_prefix("export") {
+        Some(rest) if rest.chars().next().is_some_and(|c| c.is_whitespace()) => rest.trim_start(),
+        _ => line,
+    }
+}
+
 fn valid_env_key(key: &str) -> bool {
     key.chars()
         .next()
@@ -377,9 +376,7 @@ pub(crate) fn parse_env_blocks(text: &str) -> Result<Vec<EnvBlock>> {
             i += 1;
             continue;
         }
-        if let Some(rest) = line.strip_prefix("export ") {
-            line = rest.trim_start();
-        }
+        line = strip_export_prefix(line);
         let Some(eq) = line.find('=') else {
             bail!("line {}: expected KEY=VALUE", i + 1);
         };

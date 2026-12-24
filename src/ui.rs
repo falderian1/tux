@@ -38,12 +38,13 @@ const MIN_SIDEBAR: u16 = 28;
 const MAX_SIDEBAR: u16 = 42;
 const HELP_KEY_W: usize = 10;
 
-type Hint = (&'static str, &'static str, u8);
+type RawHint = (&'static str, &'static str, u8);
+type Hint = (String, &'static str, u8);
 
-const SIDEBAR_HINTS: &[Hint] = &[
+const SIDEBAR_HINTS: &[RawHint] = &[
     ("1–9", "select", 2),
     ("j/k", "move", 2),
-    ("enter", "type", 0),
+    ("enter", "types into output", 0),
     ("s", "start", 0),
     ("x", "stop", 0),
     ("r", "restart", 0),
@@ -54,31 +55,34 @@ const SIDEBAR_HINTS: &[Hint] = &[
     ("q", "quit", 0),
 ];
 
-const PREVIEW_HINTS: &[Hint] = &[
+const PREVIEW_HINTS: &[RawHint] = &[
     ("1–9", "select", 2),
     ("j/k", "scroll", 0),
     ("/", "search", 1),
+    ("v", "select lines", 1),
+    ("y", "copy", 1),
+    ("o", "open", 2),
+    ("enter", "type", 0),
+    ("tab", "services", 1),
     ("PgUp/PgDn", "page", 1),
     ("C-d/C-u", "half", 2),
     ("C-f/C-b", "page", 2),
     ("Home/End", "top/follow", 2),
     ("wheel", "scroll", 2),
-    ("y", "copy", 2),
-    ("enter", "type", 0),
-    ("tab", "services", 1),
     ("h/l", "panes", 2),
     ("?", "help", 0),
     ("q", "quit", 0),
 ];
 
-const NARROW_SIDEBAR_HINTS: &[Hint] = &[
+const NARROW_SIDEBAR_HINTS: &[RawHint] = &[
     ("j/k", "move", 2),
     ("tab", "output", 1),
+    ("s/x/r", "start/stop/restart", 1),
     ("?", "help", 0),
     ("q", "quit", 0),
 ];
 
-const NARROW_PREVIEW_HINTS: &[Hint] = &[
+const NARROW_PREVIEW_HINTS: &[RawHint] = &[
     ("j/k", "scroll", 2),
     ("tab", "list", 1),
     ("/", "find", 2),
@@ -86,12 +90,19 @@ const NARROW_PREVIEW_HINTS: &[Hint] = &[
     ("q", "quit", 0),
 ];
 
-const INTERACTIVE_HINTS: &[Hint] = &[
+const INTERACTIVE_HINTS: &[RawHint] = &[
     ("keys", "→ pane", 0),
     ("Ctrl+C", "stop", 1),
     ("Alt+1–9", "service", 2),
     ("Esc", "exit typing", 0),
 ];
+
+fn remap_hints(items: &[RawHint], keymap: &Keymap) -> Vec<Hint> {
+    items
+        .iter()
+        .map(|(key, label, prio)| (remap_key_label(key, keymap), *label, *prio))
+        .collect()
+}
 
 struct HelpSection {
     title: &'static str,
@@ -111,7 +122,7 @@ const HELP_GLOBAL: HelpSection = HelpSection {
         ("?", "show this help"),
         ("q", "quit; leave services up"),
         ("X then y", "kill session + services"),
-        ("Ctrl+C", "ignored in tux"),
+        ("Ctrl+C", "ignored in tux; stops pane while typing"),
     ],
 };
 
@@ -143,7 +154,7 @@ const HELP_OUTPUT: HelpSection = HelpSection {
         ("/", "search output"),
         ("n / N", "next / prev match"),
         ("y", "copy selection / visible output"),
-        ("v", "select lines; j/k extend"),
+        ("v", "select lines · Space one · page extends"),
         ("o", "open service URL / port"),
         ("drag", "select logs; right-click copies"),
         ("Enter", "type into the pane"),
@@ -339,6 +350,16 @@ fn service_window(selected: usize, total: usize, height: usize) -> usize {
     selected.saturating_sub(height / 2).min(total - height)
 }
 
+pub fn narrow_overlay_contains(term: (u16, u16), col: u16, row: u16, total: usize) -> bool {
+    let rect = narrow_overlay_rect(term, total);
+    rect.width > 0
+        && rect.height > 0
+        && col >= rect.x
+        && col < rect.x.saturating_add(rect.width)
+        && row >= rect.y
+        && row < rect.y.saturating_add(rect.height)
+}
+
 /// Which service row is under a mouse click, if any.
 pub fn service_at_position(
     term: (u16, u16),
@@ -399,6 +420,41 @@ fn truncate_chars(s: &str, max: usize) -> String {
     let mut out: String = s.chars().take(max - 1).collect();
     out.push('…');
     out
+}
+
+fn tail_chars(s: &str, max: usize) -> String {
+    if max == 0 {
+        return String::new();
+    }
+    let count = s.chars().count();
+    if count <= max {
+        return s.to_string();
+    }
+    if max == 1 {
+        return "…".to_string();
+    }
+    let mut out = String::from("…");
+    out.extend(s.chars().skip(count - (max - 1)));
+    out
+}
+
+fn field_with_cursor(prefix: &str, buffer: &str, width: usize) -> String {
+    let avail = width.saturating_sub(prefix.chars().count());
+    if avail == 0 {
+        return truncate_chars(prefix, width);
+    }
+    format!("{prefix}{}", tail_chars(&format!("{buffer}▌"), avail))
+}
+
+fn centered_popup(area: Rect, w: u16, h: u16) -> Rect {
+    let w = w.min(area.width);
+    let h = h.min(area.height);
+    Rect::new(
+        area.x + (area.width - w) / 2,
+        area.y + (area.height - h) / 2,
+        w,
+        h,
+    )
 }
 
 fn spans_width(spans: &[Span<'_>]) -> usize {
@@ -473,7 +529,7 @@ fn fit_legend(items: &[Hint], width: usize) -> Vec<Span<'static>> {
         }
         first = false;
         spans.push(Span::styled(
-            item.0,
+            item.0.clone(),
             Style::default()
                 .fg(Color::Cyan)
                 .add_modifier(Modifier::BOLD),
@@ -488,14 +544,7 @@ fn fit_legend(items: &[Hint], width: usize) -> Vec<Span<'static>> {
 
 fn status_info(svc: &Service, now: Instant, shell_name: &str) -> StatusInfo {
     if matches!(svc.state, ServiceState::Unknown) {
-        return StatusInfo {
-            glyph: "◌",
-            color: Color::Yellow,
-            word: "unknown",
-            proc: String::new(),
-            slow: false,
-            dim: true,
-        };
+        return unknown_status();
     }
     if let Op::Stopping { since, .. } = svc.op {
         let elapsed = now.saturating_duration_since(since).as_secs();
@@ -547,14 +596,18 @@ fn status_info(svc: &Service, now: Instant, shell_name: &str) -> StatusInfo {
             slow: false,
             dim: false,
         },
-        ServiceState::Unknown => StatusInfo {
-            glyph: "◌",
-            color: Color::Yellow,
-            word: "unknown",
-            proc: String::new(),
-            slow: false,
-            dim: true,
-        },
+        ServiceState::Unknown => unknown_status(),
+    }
+}
+
+fn unknown_status() -> StatusInfo {
+    StatusInfo {
+        glyph: "◌",
+        color: Color::Yellow,
+        word: "unknown",
+        proc: String::new(),
+        slow: false,
+        dim: true,
     }
 }
 
@@ -578,20 +631,13 @@ fn muted_style() -> Style {
 fn summary_counts(app: &App) -> Counts {
     let mut c = Counts::default();
     for svc in &app.services {
-        if matches!(svc.state, ServiceState::Unknown) {
-            c.unknown += 1;
-            continue;
-        }
-        if matches!(svc.op, Op::Stopping { .. }) {
-            c.stopping += 1;
-            continue;
-        }
-        match svc.state {
-            ServiceState::Running(_) => c.running += 1,
-            ServiceState::Idle => c.idle += 1,
-            ServiceState::Crashed(_) => c.crashed += 1,
-            ServiceState::Missing => c.missing += 1,
-            ServiceState::Unknown => {}
+        match (&svc.state, svc.op) {
+            (ServiceState::Unknown, _) => c.unknown += 1,
+            (_, Op::Stopping { .. }) => c.stopping += 1,
+            (ServiceState::Running(_), _) => c.running += 1,
+            (ServiceState::Idle, _) => c.idle += 1,
+            (ServiceState::Crashed(_), _) => c.crashed += 1,
+            (ServiceState::Missing, _) => c.missing += 1,
         }
     }
     c
@@ -601,19 +647,17 @@ fn summary_counts(app: &App) -> Counts {
 
 pub fn render_workspace_picker(frame: &mut Frame, entries: &[WorkspaceEntry], selected: usize) {
     let area = frame.area();
-    if area.width < 20 || area.height < 5 {
+    if area.width == 0 || area.height == 0 {
         return;
     }
     let w = area.width.saturating_sub(4).clamp(20, 96);
-    let h = (entries.len() as u16 + 5)
-        .min(area.height.saturating_sub(2))
-        .max(5);
-    let popup = Rect::new(
-        area.x + (area.width - w) / 2,
-        area.y + (area.height - h) / 2,
-        w,
-        h,
-    );
+    let base_h = if entries.is_empty() {
+        7
+    } else {
+        entries.len() as u16 + 5
+    };
+    let h = base_h.min(area.height.saturating_sub(2)).max(5);
+    let popup = centered_popup(area, w, h);
     let border_style = Style::default()
         .fg(Color::Cyan)
         .add_modifier(Modifier::BOLD);
@@ -624,7 +668,7 @@ pub fn render_workspace_picker(frame: &mut Frame, entries: &[WorkspaceEntry], se
         .title_top(Line::from(Span::styled(" workspaces ", border_style)))
         .title_top(
             Line::from(Span::styled(
-                " Esc quit ",
+                " Esc close ",
                 Style::default().add_modifier(Modifier::DIM),
             ))
             .right_aligned(),
@@ -697,16 +741,15 @@ pub fn render_workspace_picker(frame: &mut Frame, entries: &[WorkspaceEntry], se
             entry.services,
             if entry.services == 1 { "" } else { "s" }
         );
-        let text = truncate_chars(
-            &format!(
-                " {:>2}  {:<14} {:<11} {}",
-                idx + 1,
-                entry.session,
-                count,
-                entry.path.display()
-            ),
-            inner.width as usize,
-        );
+        let prefix = format!(" {:>2}  ", idx + 1);
+        let suffix = format!("  {} · {}", entry.session, count);
+        let budget = inner.width as usize;
+        let path_budget = budget.saturating_sub(prefix.chars().count());
+        let path = truncate_chars(&entry.path.display().to_string(), path_budget);
+        let mut text = format!("{prefix}{path}");
+        if text.chars().count() + suffix.chars().count() <= budget {
+            text.push_str(&suffix);
+        }
         let style = if idx == selected {
             Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD)
         } else {
@@ -769,17 +812,12 @@ pub fn render_with_now(frame: &mut Frame, app: &App, now: Instant) {
 
 fn render_edit_failure(frame: &mut Frame, failure: &EditFailure) {
     let area = frame.area();
-    if area.width < 24 || area.height < 6 {
+    if area.width == 0 || area.height == 0 {
         return;
     }
     let w = area.width.saturating_sub(4).clamp(34, 96);
     let h = area.height.saturating_sub(4).clamp(8, 16);
-    let popup = Rect::new(
-        area.x + (area.width - w) / 2,
-        area.y + (area.height - h) / 2,
-        w,
-        h,
-    );
+    let popup = centered_popup(area, w, h);
     let border_style = Style::default().fg(Color::Red).add_modifier(Modifier::BOLD);
     let block = Block::new()
         .borders(Borders::ALL)
@@ -831,19 +869,14 @@ fn render_edit_failure(frame: &mut Frame, failure: &EditFailure) {
 
 fn render_service_editor(frame: &mut Frame, editor: &ServiceEditor) {
     let area = frame.area();
-    if area.width < 24 || area.height < 6 {
+    if area.width == 0 || area.height == 0 {
         return;
     }
     let w = area.width.saturating_sub(4).clamp(32, 96);
     let h = (editor.fields.len() as u16 + 5)
         .min(area.height.saturating_sub(2))
         .max(6);
-    let popup = Rect::new(
-        area.x + (area.width - w) / 2,
-        area.y + (area.height - h) / 2,
-        w,
-        h,
-    );
+    let popup = centered_popup(area, w, h);
     let border_style = Style::default()
         .fg(Color::Cyan)
         .add_modifier(Modifier::BOLD);
@@ -884,15 +917,12 @@ fn render_service_editor(frame: &mut Frame, editor: &ServiceEditor) {
         {
             let row = Rect::new(inner.x, inner.y + offset as u16, inner.width, 1);
             let is_selected = idx == selected;
-            let value = if is_selected && editor.editing {
-                format!("{}▌", editor.buffer)
+            let prefix = format!(" {:<12} ", field.label);
+            let text = if is_selected && editor.editing {
+                field_with_cursor(&prefix, &editor.buffer, inner.width as usize)
             } else {
-                field.value.clone()
+                truncate_chars(&format!("{prefix}{}", field.value), inner.width as usize)
             };
-            let text = truncate_chars(
-                &format!(" {:<12} {}", field.label, value),
-                inner.width as usize,
-            );
             let style = if is_selected {
                 Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD)
             } else {
@@ -924,17 +954,12 @@ fn render_service_editor(frame: &mut Frame, editor: &ServiceEditor) {
 
 fn render_env_editor(frame: &mut Frame, env: &EnvEditor) {
     let area = frame.area();
-    if area.width < 30 || area.height < 9 {
+    if area.width == 0 || area.height == 0 {
         return;
     }
     let w = area.width.saturating_sub(4).clamp(40, 104);
     let h = area.height.saturating_sub(4).clamp(9, 18);
-    let popup = Rect::new(
-        area.x + (area.width - w) / 2,
-        area.y + (area.height - h) / 2,
-        w,
-        h,
-    );
+    let popup = centered_popup(area, w, h);
     let border_style = Style::default()
         .fg(Color::Cyan)
         .add_modifier(Modifier::BOLD);
@@ -978,7 +1003,7 @@ fn render_env_editor(frame: &mut Frame, env: &EnvEditor) {
     let entries = env.entries();
     if list_h > 0 {
         if env.editing && env.adding {
-            let text = truncate_chars(&format!(" > + {}▌", env.buffer), inner.width as usize);
+            let text = field_with_cursor(" > + ", &env.buffer, inner.width as usize);
             frame.render_widget(
                 Paragraph::new(Line::from(Span::styled(
                     text,
@@ -986,9 +1011,7 @@ fn render_env_editor(frame: &mut Frame, env: &EnvEditor) {
                 ))),
                 Rect::new(inner.x, list_y, inner.width, 1),
             );
-            if list_h == 1 {
-                // no room for entries
-            } else {
+            if list_h > 1 {
                 let remaining = list_h - 1;
                 for (offset, entry) in entries.iter().take(remaining).enumerate() {
                     let text = truncate_chars(
@@ -1019,12 +1042,15 @@ fn render_env_editor(frame: &mut Frame, env: &EnvEditor) {
             for (offset, entry) in entries.iter().enumerate().skip(start).take(list_h) {
                 let is_selected = offset == selected;
                 let text = if is_selected && env.editing {
-                    format!(" > {}▌", env.buffer)
+                    field_with_cursor(" > ", &env.buffer, inner.width as usize)
                 } else {
-                    format!(
-                        " {} {}",
-                        if is_selected { ">" } else { " " },
-                        format_env_line(entry)
+                    truncate_chars(
+                        &format!(
+                            " {} {}",
+                            if is_selected { ">" } else { " " },
+                            format_env_line(entry)
+                        ),
+                        inner.width as usize,
                     )
                 };
                 let style = if is_selected {
@@ -1033,10 +1059,7 @@ fn render_env_editor(frame: &mut Frame, env: &EnvEditor) {
                     Style::default()
                 };
                 frame.render_widget(
-                    Paragraph::new(Line::from(Span::styled(
-                        truncate_chars(&text, inner.width as usize),
-                        style,
-                    ))),
+                    Paragraph::new(Line::from(Span::styled(text, style))),
                     Rect::new(inner.x, list_y + (offset - start) as u16, inner.width, 1),
                 );
             }
@@ -1090,19 +1113,14 @@ fn render_env_editor(frame: &mut Frame, env: &EnvEditor) {
 fn render_palette(frame: &mut Frame, app: &App) {
     let items = app.palette_items();
     let area = frame.area();
-    if area.width < 20 || area.height < 5 {
+    if area.width == 0 || area.height == 0 {
         return;
     }
     let w = area.width.saturating_sub(4).clamp(24, 84);
     let h = (items.len() as u16 + 4)
         .min(area.height.saturating_sub(2))
         .max(5);
-    let popup = Rect::new(
-        area.x + (area.width - w) / 2,
-        area.y + (area.height - h) / 2,
-        w,
-        h,
-    );
+    let popup = centered_popup(area, w, h);
     let border_style = Style::default()
         .fg(Color::Cyan)
         .add_modifier(Modifier::BOLD);
@@ -1190,8 +1208,8 @@ fn apply_theme(frame: &mut Frame, theme: Theme) {
                 continue;
             };
             let mapped = match theme {
-                Theme::Auto => fg,
                 Theme::Mono => Color::Reset,
+                Theme::Auto => unreachable!("Auto returned early"),
                 Theme::Dark => match fg {
                     Color::Cyan => Color::LightCyan,
                     Color::Yellow => Color::LightYellow,
@@ -1288,14 +1306,9 @@ fn render_sidebar(frame: &mut Frame, app: &App, now: Instant, sw: u16, y0: u16, 
     } else {
         Style::default().fg(Color::DarkGray)
     };
-    let border_type = if focused {
-        BorderType::Double
-    } else {
-        BorderType::Plain
-    };
     let block = Block::new()
         .borders(Borders::ALL)
-        .border_type(border_type)
+        .border_type(BorderType::Plain)
         .border_style(border_style);
     let inner = block.inner(outer);
     frame.render_widget(block, outer);
@@ -1320,16 +1333,16 @@ fn render_sidebar(frame: &mut Frame, app: &App, now: Instant, sw: u16, y0: u16, 
             )],
         )
     } else {
-        let focus_label = if focused { "services" } else { "output" };
+        let target_label = if focused { "output" } else { "services" };
         (
             vec![Span::styled(
                 " services",
                 Style::default().add_modifier(Modifier::BOLD),
             )],
             vec![
-                Span::styled("focus ", muted_style()),
+                Span::styled("tab → ", muted_style()),
                 Span::styled(
-                    focus_label,
+                    target_label,
                     Style::default()
                         .fg(Color::Cyan)
                         .add_modifier(Modifier::BOLD),
@@ -1595,14 +1608,9 @@ fn render_stage(frame: &mut Frame, app: &App, now: Instant) {
     } else {
         Style::default().fg(Color::DarkGray)
     };
-    let border_type = if app.interactive || focused {
-        BorderType::Double
-    } else {
-        BorderType::Plain
-    };
     let block = Block::new()
         .borders(Borders::ALL)
-        .border_type(border_type)
+        .border_type(BorderType::Plain)
         .border_style(border_style);
     let inner = block.inner(outer);
     frame.render_widget(block, outer);
@@ -1657,7 +1665,7 @@ fn render_stage(frame: &mut Frame, app: &App, now: Instant) {
     }
 }
 
-fn action_item(key: &'static str, label: &'static str, primary: bool) -> Vec<Span<'static>> {
+fn action_item(key: &str, label: &str, primary: bool) -> Vec<Span<'static>> {
     let key_style = if primary {
         Style::default()
             .fg(Color::Cyan)
@@ -1671,9 +1679,9 @@ fn action_item(key: &'static str, label: &'static str, primary: bool) -> Vec<Spa
         muted_style()
     };
     vec![
-        Span::styled(key, key_style),
+        Span::styled(key.to_string(), key_style),
         Span::raw(" "),
-        Span::styled(label, label_style),
+        Span::styled(label.to_string(), label_style),
     ]
 }
 
@@ -1707,7 +1715,11 @@ fn render_actionline(
                         .add_modifier(Modifier::BOLD | Modifier::REVERSED),
                 ),
                 Span::styled(
-                    format!(" still running after {secs}s · x/r Ctrl+C"),
+                    format!(
+                        " still running after {secs}s · {}/{} Ctrl+C",
+                        app.keymap.stop(),
+                        app.keymap.restart()
+                    ),
                     Style::default()
                         .fg(Color::Yellow)
                         .add_modifier(Modifier::BOLD),
@@ -1752,7 +1764,10 @@ fn render_actionline(
                     .add_modifier(Modifier::BOLD | Modifier::REVERSED),
             ),
             Span::styled(
-                format!(" waiting for dependency {dep} · s starts deps first"),
+                format!(
+                    " waiting for dependency {dep} · {} starts deps first",
+                    app.keymap.start()
+                ),
                 Style::default()
                     .fg(Color::Yellow)
                     .add_modifier(Modifier::BOLD),
@@ -1761,35 +1776,43 @@ fn render_actionline(
         frame.render_widget(Paragraph::new(line), area);
         return;
     }
-    let mut items = vec![
-        ("enter", "type"),
-        ("r", "restart"),
-        ("x", "stop"),
-        ("s", "start"),
-    ];
+    let mut items: Vec<(String, String)> = Vec::new();
+    match svc.state {
+        ServiceState::Unknown => {
+            items.push((app.keymap.help().to_string(), "help".to_string()));
+        }
+        ServiceState::Missing => {
+            items.push((app.keymap.start().to_string(), "start".to_string()));
+        }
+        ServiceState::Running(_) => {
+            items.push(("enter".to_string(), "types into output".to_string()));
+            items.push((app.keymap.restart().to_string(), "restart".to_string()));
+            items.push((app.keymap.stop().to_string(), "stop".to_string()));
+        }
+        ServiceState::Idle | ServiceState::Crashed(_) => {
+            items.push(("enter".to_string(), "types into output".to_string()));
+            items.push((app.keymap.start().to_string(), "start".to_string()));
+        }
+    }
+    if !matches!(svc.state, ServiceState::Missing | ServiceState::Unknown)
+        && (svc.cfg.port.is_some() || svc.cfg.url.is_some())
+    {
+        items.push((app.keymap.open().to_string(), "open".to_string()));
+    }
     let sep_w = 3usize;
-    let item_w = |(k, l): (&str, &str)| k.chars().count() + 1 + l.chars().count();
-    let mut width =
-        items.iter().map(|it| item_w(*it)).sum::<usize>() + sep_w * items.len().saturating_sub(1);
-    let avail = area.width as usize;
+    let item_w = |(k, l): &(String, String)| k.chars().count() + 1 + l.chars().count();
+    let mut width = items.iter().map(item_w).sum::<usize>() + sep_w * items.len().saturating_sub(1);
+    let avail = (area.width as usize).saturating_sub(1);
     while items.len() > 1 && width > avail {
         let removed = items.pop().unwrap();
-        width = width.saturating_sub(sep_w + item_w(removed));
+        width = width.saturating_sub(sep_w + item_w(&removed));
     }
     let mut left: Vec<Span<'static>> = Vec::new();
-    for (i, (k, l)) in items.into_iter().enumerate() {
+    for (i, (k, l)) in items.iter().enumerate() {
         if i > 0 {
             left.push(Span::styled(" · ", muted_style()));
         }
         left.extend(action_item(k, l, i == 0));
-    }
-    let hint = "enter types into output";
-    let hint_w = hint.chars().count() + 3;
-    if width + hint_w <= avail {
-        left.push(Span::raw(" ".repeat(avail.saturating_sub(width + hint_w))));
-        left.push(Span::raw("  "));
-        left.push(Span::styled(hint.to_string(), muted_style()));
-        left.push(Span::raw(" "));
     }
     frame.render_widget(Paragraph::new(Line::from(left)), area);
 }
@@ -1811,7 +1834,7 @@ fn render_selectionline(frame: &mut Frame, app: &App, area: Rect) {
             Style::default().add_modifier(Modifier::BOLD),
         ),
     ];
-    let full = "y / right-click copy · Esc cancel";
+    let full = "Space one line · y copy · Esc cancel";
     let short = "y copy · esc";
     let hint = if spans_width(&left) + full.chars().count() + 2 <= area.width as usize {
         full
@@ -1987,7 +2010,7 @@ fn decorate_log_line(
 }
 
 fn blocking_dependency<'a>(app: &'a App, svc: &'a Service) -> Option<&'a str> {
-    if matches!(svc.state, ServiceState::Running(_)) {
+    if matches!(svc.state, ServiceState::Running(_) | ServiceState::Unknown) {
         return None;
     }
     svc.cfg.depends_on.iter().find_map(|dep| {
@@ -2036,12 +2059,27 @@ fn render_hero(frame: &mut Frame, app: &App, svc: &Service, info: &StatusInfo, a
     let mut right = Vec::new();
     if let Some(port) = svc.cfg.port {
         let ready = svc.port_ready.unwrap_or(false);
-        right.push(Span::styled(
-            format!(":{port} {}", if ready { "ready" } else { "waiting" }),
+        let active =
+            matches!(svc.state, ServiceState::Running(_)) || matches!(svc.op, Op::Stopping { .. });
+        let text = if ready && active {
+            format!(":{port} ready")
+        } else if active {
+            format!(":{port} waiting")
+        } else {
+            format!(":{port}")
+        };
+        let style = if ready && active {
             Style::default()
-                .fg(if ready { Color::Green } else { Color::Yellow })
-                .add_modifier(Modifier::BOLD),
-        ));
+                .fg(Color::Green)
+                .add_modifier(Modifier::BOLD)
+        } else if active {
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            muted_style()
+        };
+        right.push(Span::styled(text, style));
         right.push(Span::raw("  "));
     }
     if let Some(usage) = svc.usage {
@@ -2117,6 +2155,9 @@ fn console_left_title(info: &StatusInfo, interactive: bool, compact: bool) -> Li
 }
 
 fn console_right_title(svc: &Service, out_of_window: bool, level: u8) -> Line<'static> {
+    if matches!(svc.state, ServiceState::Unknown) {
+        return Line::from(Span::styled(" tmux unavailable ", muted_style()));
+    }
     if out_of_window {
         return Line::from(Span::styled(" no window ", muted_style()));
     }
@@ -2183,40 +2224,30 @@ fn console_titles(
         (false, 0),
         (true, 0),
     ];
-    let mut left_title = console_left_title(info, interactive, false);
-    let mut right_title = console_right_title(svc, out_of_window, 3);
-    for (compact, level) in combos {
-        left_title = console_left_title(info, interactive, compact);
-        right_title = console_right_title(svc, out_of_window, level);
-        if left_title.width() + right_title.width() < titles_w {
-            break;
+    for &(compact, level) in &combos[..combos.len() - 1] {
+        let left = console_left_title(info, interactive, compact);
+        let right = console_right_title(svc, out_of_window, level);
+        if left.width() + right.width() < titles_w {
+            return (left, right);
         }
     }
-    (left_title, right_title)
+    (
+        console_left_title(info, interactive, true),
+        console_right_title(svc, out_of_window, 0),
+    )
 }
 
 fn render_console(frame: &mut Frame, app: &App, svc: &Service, info: &StatusInfo, area: Rect) {
     if area.width < 4 || area.height < 3 {
         return;
     }
-    let border_style = if app.interactive {
-        Style::default()
-            .fg(Color::Yellow)
-            .add_modifier(Modifier::BOLD)
-    } else {
-        Style::default().fg(Color::DarkGray)
-    };
-    let border_type = if app.interactive {
-        BorderType::Double
-    } else {
-        BorderType::Plain
-    };
+    let border_style = Style::default().fg(Color::DarkGray);
     let out_of_window = matches!(svc.state, ServiceState::Missing | ServiceState::Unknown);
     let (left_title, right_title) =
         console_titles(svc, info, app.interactive, out_of_window, area.width);
     let block = Block::new()
         .borders(Borders::ALL)
-        .border_type(border_type)
+        .border_type(BorderType::Plain)
         .border_style(border_style)
         .title_top(left_title)
         .title_top(right_title.right_aligned());
@@ -2237,7 +2268,7 @@ fn render_console(frame: &mut Frame, app: &App, svc: &Service, info: &StatusInfo
     };
 
     if out_of_window {
-        render_empty_state(frame, body, svc, info);
+        render_empty_state(frame, body, svc, info, app.keymap.start());
         return;
     }
 
@@ -2310,7 +2341,13 @@ fn render_console(frame: &mut Frame, app: &App, svc: &Service, info: &StatusInfo
     }
 }
 
-fn render_empty_state(frame: &mut Frame, inner: Rect, svc: &Service, info: &StatusInfo) {
+fn render_empty_state(
+    frame: &mut Frame,
+    inner: Rect,
+    svc: &Service,
+    info: &StatusInfo,
+    start_key: char,
+) {
     let pad = u16::from(inner.width > 8);
     let content = Rect::new(
         inner.x.saturating_add(pad),
@@ -2358,7 +2395,7 @@ fn render_empty_state(frame: &mut Frame, inner: Rect, svc: &Service, info: &Stat
         lines.push(Line::from(vec![
             Span::styled("Press ", muted),
             Span::styled(
-                "s",
+                start_key.to_string(),
                 Style::default()
                     .fg(Color::Cyan)
                     .add_modifier(Modifier::BOLD),
@@ -2372,16 +2409,18 @@ fn render_empty_state(frame: &mut Frame, inner: Rect, svc: &Service, info: &Stat
     );
 }
 
-fn footer_hints(app: &App, width: u16) -> &'static [Hint] {
-    if app.interactive {
-        return INTERACTIVE_HINTS;
-    }
-    match (is_narrow(width), app.focus) {
-        (true, Focus::Sidebar) => NARROW_SIDEBAR_HINTS,
-        (true, Focus::Preview) => NARROW_PREVIEW_HINTS,
-        (false, Focus::Sidebar) => SIDEBAR_HINTS,
-        (false, Focus::Preview) => PREVIEW_HINTS,
-    }
+fn footer_hints(app: &App, width: u16) -> Vec<Hint> {
+    let raw = if app.interactive {
+        INTERACTIVE_HINTS
+    } else {
+        match (is_narrow(width), app.focus) {
+            (true, Focus::Sidebar) => NARROW_SIDEBAR_HINTS,
+            (true, Focus::Preview) => NARROW_PREVIEW_HINTS,
+            (false, Focus::Sidebar) => SIDEBAR_HINTS,
+            (false, Focus::Preview) => PREVIEW_HINTS,
+        }
+    };
+    remap_hints(raw, &app.keymap)
 }
 
 fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
@@ -2394,10 +2433,13 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
         area.width,
         FOOTER_H,
     );
+    // Keep roughly 18 columns free for status/hints before truncating the session.
+    let session_max = (footer.width as usize).saturating_sub(21).max(9);
+    let session_name = truncate_chars(&app.session, session_max.saturating_sub(9).max(1));
     let session = vec![
         Span::styled("session ", muted_style()),
         Span::styled(
-            format!("{} ", app.session),
+            format!("{} ", session_name),
             Style::default()
                 .fg(Color::Cyan)
                 .add_modifier(Modifier::BOLD),
@@ -2405,6 +2447,18 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
     ];
     let right_w = spans_width(&session);
     let avail = (footer.width as usize).saturating_sub(right_w + 3);
+    if app.help_open
+        || app.mode == Mode::ConfirmKill
+        || app.palette_open
+        || app.service_editor.is_some()
+        || app.env_editor.is_some()
+        || app.workspace_picker.is_some()
+        || app.edit_failure.is_some()
+    {
+        let line = two_ends(vec![Span::raw(" ")], session, footer.width);
+        frame.render_widget(Paragraph::new(line), footer);
+        return;
+    }
     let mut left: Vec<Span<'static>> = vec![Span::raw(" ")];
     if let Some((msg, _)) = &app.status_msg {
         left.push(Span::styled(
@@ -2415,7 +2469,8 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
         ));
         left.push(Span::raw(" "));
     } else {
-        left.extend(fit_legend(footer_hints(app, footer.width), avail));
+        let hints = footer_hints(app, footer.width);
+        left.extend(fit_legend(&hints, avail));
         left.push(Span::raw(" "));
     }
     let line = two_ends(left, session, footer.width);
@@ -2423,23 +2478,17 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
 }
 
 fn render_confirm_kill(frame: &mut Frame, app: &App, area: Rect) {
-    if area.width < 16 || area.height < 5 {
+    if area.width == 0 || area.height == 0 {
         return;
     }
-    let w = ((u32::from(area.width) * 2) / 3)
-        .max(24)
-        .min(u32::from(area.width.saturating_sub(2)))
-        .min(68) as u16;
-    let h = 9u16.min(area.height.saturating_sub(2)).max(5);
-    if w < 16 || h < 5 {
-        return;
-    }
-    let popup = Rect::new(
-        area.x + (area.width - w) / 2,
-        area.y + (area.height - h) / 2,
-        w,
-        h,
-    );
+    let max_w = u32::from(area.width.saturating_sub(2)).clamp(1, 68);
+    let w = ((u32::from(area.width) * 2) / 3).max(24).min(max_w) as u16;
+    let h = 9u16
+        .min(area.height.saturating_sub(2))
+        .max(5)
+        .min(area.height)
+        .max(1);
+    let popup = centered_popup(area, w, h);
     frame.render_widget(Clear, popup);
     let border_style = Style::default().fg(Color::Red).add_modifier(Modifier::BOLD);
     let block = Block::new()
@@ -2483,7 +2532,7 @@ fn render_confirm_kill(frame: &mut Frame, app: &App, area: Rect) {
         );
         frame.render_widget(Paragraph::new(body).wrap(Wrap { trim: false }), body_area);
     }
-    let actions = Line::from(vec![
+    let full_actions = vec![
         Span::raw(" "),
         Span::styled(
             " Kill everything ",
@@ -2498,7 +2547,27 @@ fn render_confirm_kill(frame: &mut Frame, app: &App, area: Rect) {
             Style::default().add_modifier(Modifier::BOLD),
         ),
         Span::styled(" esc ", muted_style()),
-    ]);
+    ];
+    let actions = if spans_width(&full_actions) <= inner.width as usize {
+        Line::from(full_actions)
+    } else {
+        let compact = vec![
+            Span::styled(
+                "y kill",
+                Style::default()
+                    .fg(Color::Red)
+                    .add_modifier(Modifier::BOLD | Modifier::REVERSED),
+            ),
+            Span::raw("  "),
+            Span::styled("esc keep", Style::default().add_modifier(Modifier::BOLD)),
+        ];
+        let compact = if spans_width(&compact) <= inner.width as usize {
+            compact
+        } else {
+            vec![Span::raw("y kill esc")]
+        };
+        Line::from(compact)
+    };
     let action_y = inner.y + inner.height.saturating_sub(1);
     frame.render_widget(
         Paragraph::new(actions),
@@ -2515,6 +2584,9 @@ fn remap_key_label(key: &str, keymap: &Keymap) -> String {
         "x" => keymap.stop().to_string(),
         "r" => keymap.restart().to_string(),
         "X then y" => format!("{} then y", keymap.kill()),
+        "X" => keymap.kill().to_string(),
+        "Q" => keymap.quit().to_string(),
+        "H" => keymap.help().to_string(),
         "?" => keymap.help().to_string(),
         "/" => keymap.search().to_string(),
         "y" => keymap.copy().to_string(),
@@ -2577,27 +2649,23 @@ fn help_lines(sections: &[&HelpSection], keymap: &Keymap, query: &str) -> Vec<Li
 }
 
 fn render_help(frame: &mut Frame, area: Rect, keymap: &Keymap, query: &str, scroll: usize) {
-    if area.width < 16 || area.height < 6 {
+    if area.width == 0 || area.height == 0 {
         return;
     }
     // Compact centered popup around 50% of the terminal.
-    let w = (area.width / 2)
-        .max(24)
-        .min(area.width.saturating_sub(2))
-        .min(100);
-    let h = (area.height / 2)
+    let max_w = area.width.saturating_sub(2).max(1);
+    let max_h = area.height.saturating_sub(2).max(1);
+    let w = ((u32::from(area.width) * 3 / 5) as u16)
+        .max(32)
+        .min(max_w)
+        .min(110)
+        .min(area.width);
+    let h = ((u32::from(area.height) * 2 / 3) as u16)
         .max(8)
-        .min(area.height.saturating_sub(2))
-        .min(24);
-    if w < 10 || h < 6 {
-        return;
-    }
-    let popup = Rect::new(
-        area.x + (area.width - w) / 2,
-        area.y + (area.height - h) / 2,
-        w,
-        h,
-    );
+        .min(max_h)
+        .min(30)
+        .min(area.height);
+    let popup = centered_popup(area, w, h);
     frame.render_widget(Clear, popup);
 
     let sections: [&HelpSection; 3] = [&HELP_GLOBAL, &HELP_SERVICES, &HELP_OUTPUT];
@@ -2608,9 +2676,14 @@ fn render_help(frame: &mut Frame, area: Rect, keymap: &Keymap, query: &str, scro
     let start = scroll.min(max_start);
     let end = (start + body_h).min(all_lines.len());
     let title_right = if all_lines.len() > body_h && body_h > 0 {
-        format!(" Esc closes  {}-{}/{} ", start + 1, end, all_lines.len())
+        format!(
+            " ↑↓ scroll  {}-{}/{} · Esc close ",
+            start + 1,
+            end,
+            all_lines.len()
+        )
     } else {
-        " Esc closes ".to_string()
+        " Esc close ".to_string()
     };
 
     let title_style = Style::default()
@@ -2748,9 +2821,10 @@ mod tests {
 
     #[test]
     fn legend_drops_low_priority_items_to_fit() {
-        let spans = fit_legend(SIDEBAR_HINTS, 18);
+        let hints = remap_hints(SIDEBAR_HINTS, &Keymap::default());
+        let spans = fit_legend(&hints, 60);
         let line = Line::from(spans);
-        assert!(line.width() <= 18);
+        assert!(line.width() <= 60);
         let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
         assert!(text.contains("enter"));
         assert!(!text.contains("1–9"));
@@ -2758,9 +2832,10 @@ mod tests {
 
     #[test]
     fn legend_keeps_everything_when_wide() {
-        let spans = fit_legend(SIDEBAR_HINTS, 200);
+        let hints = remap_hints(SIDEBAR_HINTS, &Keymap::default());
+        let spans = fit_legend(&hints, 200);
         let line = Line::from(spans);
-        assert_eq!(line.width(), 109);
+        assert_eq!(line.width(), 122);
     }
 
     #[test]
@@ -2882,5 +2957,13 @@ mod tests {
         terminal
             .draw(|f| render_workspace_picker(f, &entries, 0))
             .unwrap();
+    }
+
+    #[test]
+    fn editing_field_keeps_tail_and_cursor_visible() {
+        let out = field_with_cursor(" cmd  ", "abcdefghijklmnop", 10);
+        assert_eq!(out, " cmd  …op▌");
+        assert_eq!(out.chars().count(), 10);
+        assert_eq!(field_with_cursor(" > ", "short", 30), " > short▌");
     }
 }

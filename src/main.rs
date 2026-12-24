@@ -3,7 +3,7 @@ use clap::error::ErrorKind;
 use clap::{Parser, Subcommand};
 use ratatui::backend::CrosstermBackend;
 use ratatui::crossterm::event::{
-    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind,
+    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers,
 };
 use ratatui::crossterm::execute;
 use ratatui::crossterm::terminal::{
@@ -12,12 +12,12 @@ use ratatui::crossterm::terminal::{
 use ratatui::Terminal;
 use std::io::{self, Stdout, Write};
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Sender};
 use std::time::{Duration, Instant};
 use tux::app::App;
-use tux::config::{self, Config};
-use tux::external_editor::{self, EditRequest, ValidationContext};
+use tux::config::{self, Config, Keymap};
+use tux::external_editor::{self, EditFailure, EditRequest, ValidationContext};
 use tux::poller::{self, PollCmd, PollMsg};
 use tux::state::{self, ServiceState};
 use tux::tmux::{self, Tmux};
@@ -171,29 +171,32 @@ fn cmd_up(cfg: &Config, tmux: &Tmux) -> Result<()> {
     for w in &rec.warnings {
         eprintln!("warning: {w}");
     }
+    let panes = tmux.poll_panes(&cfg.session)?;
     let mut started = vec![false; cfg.services.len()];
     let mut failed = vec![false; cfg.services.len()];
     for (i, svc) in cfg.services.iter().enumerate() {
-        if rec.created[i] && svc.autostart {
-            if let Some((_, pane)) = &rec.ids[i] {
-                let cwd = svc.cwd.to_string_lossy();
-                match tmux::start_tracked_service(
-                    tmux,
-                    &cfg.session,
-                    &svc.name,
-                    &cwd,
-                    &svc.cmd,
-                    pane,
-                ) {
-                    Ok(()) => started[i] = true,
-                    Err(e) => {
-                        failed[i] = true;
-                        eprintln!("warning: {}: start failed: {e}", svc.name);
-                    }
+        if !svc.autostart {
+            continue;
+        }
+        let running = rec.ids[i]
+            .as_ref()
+            .and_then(|(w, p)| panes.iter().find(|o| &o.window_id == w && &o.pane_id == p))
+            .map(|o| matches!(state::classify(Some(o)), ServiceState::Running(_)))
+            .unwrap_or(false);
+        if !rec.created[i] && running {
+            continue;
+        }
+        if let Some((_, pane)) = &rec.ids[i] {
+            let cwd = svc.cwd.to_string_lossy();
+            match tmux::start_tracked_service(tmux, &cfg.session, &svc.name, &cwd, &svc.cmd, pane) {
+                Ok(()) => started[i] = true,
+                Err(e) => {
+                    failed[i] = true;
+                    eprintln!("warning: {}: start failed: {e}", svc.name);
                 }
-            } else {
-                failed[i] = true;
             }
+        } else {
+            failed[i] = true;
         }
     }
     for (i, svc) in cfg.services.iter().enumerate() {
@@ -357,13 +360,46 @@ fn cmd_start(cfg: &Config, tmux: &Tmux, name: &str) -> Result<()> {
 
 fn cmd_stop(cfg: &Config, tmux: &Tmux, name: &str) -> Result<()> {
     let svc = find_service(cfg, name)?;
-    let panes = tmux.poll_panes(&cfg.session)?;
-    let pane = panes
+    let rec = tmux::reconcile(tmux, cfg)?;
+    for w in &rec.warnings {
+        eprintln!("warning: {w}");
+    }
+    let idx = cfg
+        .services
         .iter()
-        .find(|p| !p.dead && p.window_name == svc.name)
+        .position(|s| s.name == name)
+        .expect("service name validated");
+    let (window_id, pane_id) = rec.ids[idx]
+        .clone()
         .ok_or_else(|| anyhow::anyhow!("service {name:?} has no window"))?;
-    tmux.send_key(&pane.pane_id, "C-c")?;
-    println!("{}: stop sent", svc.name);
+    let panes = tmux.poll_panes(&cfg.session)?;
+    let obs = panes
+        .iter()
+        .find(|p| p.window_id == window_id && p.pane_id == pane_id)
+        .or_else(|| panes.iter().find(|p| !p.dead && p.window_name == svc.name));
+    let observed = state::classify(obs);
+    let observed = if matches!(observed, ServiceState::Idle | ServiceState::Missing) {
+        let fallback = observed;
+        let path = tmux::exit_status_path(tmux, &cfg.session, &svc.name);
+        tmux::read_exit_status(&path)
+            .map(state::state_from_exit)
+            .unwrap_or(fallback)
+    } else {
+        observed
+    };
+    match observed {
+        ServiceState::Running(_) => {
+            tmux.send_key(&pane_id, "C-c")?;
+            println!("{}: stop sent", svc.name);
+        }
+        ServiceState::Crashed(code) => println!("{}: already stopped (exit {code})", svc.name),
+        ServiceState::Missing => {
+            anyhow::bail!("service {name:?} has no live pane after reconcile")
+        }
+        ServiceState::Idle | ServiceState::Unknown => {
+            println!("{}: already idle", svc.name);
+        }
+    }
     Ok(())
 }
 
@@ -391,10 +427,30 @@ fn base64_encode(data: &[u8]) -> String {
     out
 }
 
+fn local_keymap() -> Keymap {
+    let Ok(cwd) = std::env::current_dir() else {
+        return Keymap::default();
+    };
+    let Ok(path) = config::discover(&cwd) else {
+        return Keymap::default();
+    };
+    config::load(&path)
+        .map(|cfg| cfg.keymap)
+        .unwrap_or_default()
+}
+
+fn keymap_for_entry(entry: Option<&WorkspaceEntry>) -> Keymap {
+    entry
+        .and_then(|e| config::load(&e.path).ok())
+        .map(|cfg| cfg.keymap)
+        .unwrap_or_else(local_keymap)
+}
+
 fn pick_workspace(entries: &[WorkspaceEntry]) -> Result<Option<PathBuf>> {
     install_panic_hook();
     let mut terminal = setup_terminal()?;
     let mut selected = 0usize;
+    let mut keymap = keymap_for_entry(entries.first());
     let mut dirty = true;
     let res = (|| -> Result<Option<PathBuf>> {
         loop {
@@ -406,27 +462,54 @@ fn pick_workspace(entries: &[WorkspaceEntry]) -> Result<Option<PathBuf>> {
                 continue;
             }
             match event::read()? {
-                Event::Key(key) if key.kind == KeyEventKind::Press => match key.code {
-                    KeyCode::Esc | KeyCode::Char('q') => return Ok(None),
-                    KeyCode::Up | KeyCode::Char('k') => {
-                        if selected > 0 {
-                            selected -= 1;
+                Event::Key(key) if key.kind == KeyEventKind::Press => {
+                    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+                    let alt = key.modifiers.contains(KeyModifiers::ALT);
+                    let last = entries.len().saturating_sub(1);
+                    let prev_selected = selected;
+                    match key.code {
+                        KeyCode::Esc => return Ok(None),
+                        KeyCode::Char('c') if ctrl && !alt => return Ok(None),
+                        KeyCode::Char(c)
+                            if !ctrl && !alt && (c == keymap.quit() || c == keymap.workspace()) =>
+                        {
+                            return Ok(None);
+                        }
+                        KeyCode::Up | KeyCode::Char('k') if !ctrl && !alt => {
+                            selected = selected.saturating_sub(1);
                             dirty = true;
                         }
-                    }
-                    KeyCode::Down | KeyCode::Char('j') => {
-                        if selected + 1 < entries.len() {
-                            selected += 1;
+                        KeyCode::Down | KeyCode::Char('j') if !ctrl && !alt => {
+                            selected = (selected + 1).min(last);
                             dirty = true;
                         }
-                    }
-                    KeyCode::Enter => {
-                        if let Some(entry) = entries.get(selected) {
-                            return Ok(Some(entry.path.clone()));
+                        KeyCode::PageUp if !ctrl && !alt => {
+                            selected = selected.saturating_sub(10);
+                            dirty = true;
                         }
+                        KeyCode::PageDown if !ctrl && !alt => {
+                            selected = (selected + 10).min(last);
+                            dirty = true;
+                        }
+                        KeyCode::Home if !ctrl && !alt => {
+                            selected = 0;
+                            dirty = true;
+                        }
+                        KeyCode::End if !ctrl && !alt => {
+                            selected = last;
+                            dirty = true;
+                        }
+                        KeyCode::Enter if !ctrl && !alt => {
+                            if let Some(entry) = entries.get(selected) {
+                                return Ok(Some(entry.path.clone()));
+                            }
+                        }
+                        _ => {}
                     }
-                    _ => {}
-                },
+                    if selected != prev_selected {
+                        keymap = keymap_for_entry(entries.get(selected));
+                    }
+                }
                 Event::Resize(_, _) => dirty = true,
                 _ => {}
             }
@@ -436,27 +519,39 @@ fn pick_workspace(entries: &[WorkspaceEntry]) -> Result<Option<PathBuf>> {
     res
 }
 
-fn open_url(url: &str) {
+fn reap_child(mut child: Child) {
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+}
+
+fn open_url(url: &str) -> Result<()> {
     let program = if cfg!(target_os = "macos") {
         "open"
     } else {
         "xdg-open"
     };
-    let _ = Command::new(program)
+    let child = Command::new(program)
         .arg(url)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn();
+        .spawn()
+        .with_context(|| format!("cannot start {program}"))?;
+    reap_child(child);
+    Ok(())
 }
 
-fn send_notification(title: &str, body: &str) {
-    let _ = Command::new("notify-send")
+fn send_notification(title: &str, body: &str) -> Result<()> {
+    let child = Command::new("notify-send")
         .args(["-a", "tux", title, body])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn();
+        .spawn()
+        .context("cannot start notify-send")?;
+    reap_child(child);
+    Ok(())
 }
 
 fn write_osc52(text: &str) -> Result<()> {
@@ -529,12 +624,6 @@ fn cmd_tui(cfg: &Config, tmux: Tmux) -> Result<Option<PathBuf>> {
             }
         }
     }
-    let initial_msg = if initial_msgs.is_empty() {
-        None
-    } else {
-        Some(initial_msgs.join("; "))
-    };
-
     let (tx_cmd, rx_cmd) = mpsc::channel::<PollCmd>();
     let (tx_msg, rx_msg) = mpsc::channel::<PollMsg>();
     let poller_handle = poller::spawn(
@@ -554,7 +643,7 @@ fn cmd_tui(cfg: &Config, tmux: Tmux) -> Result<Option<PathBuf>> {
         rec.ids,
         tx_cmd,
         rx_msg,
-        initial_msg,
+        initial_msgs,
     );
     let _ = teardown_terminal(&mut terminal);
     poller_handle.join().ok();
@@ -569,9 +658,13 @@ fn run_tui_loop(
     ids: Vec<Option<(String, String)>>,
     tx_cmd: Sender<PollCmd>,
     rx_msg: mpsc::Receiver<PollMsg>,
-    initial_msg: Option<String>,
+    initial_msgs: Vec<String>,
 ) -> Result<Option<PathBuf>> {
-    let mut app = App::new(cfg, ids, tmux, tx_cmd.clone(), initial_msg);
+    let first_msg = initial_msgs.first().cloned();
+    let mut app = App::new(cfg, ids, tmux, tx_cmd.clone(), first_msg);
+    for msg in initial_msgs.into_iter().skip(1) {
+        app.queue_msg(msg);
+    }
     let size = terminal.size()?;
     app.set_terminal_size(size.width, size.height);
     app.request_capture_for_selected();
@@ -601,10 +694,16 @@ fn run_tui_loop(
             write_osc52(&text)?;
         }
         if let Some(url) = app.open_request.take() {
-            open_url(&url);
+            if let Err(e) = open_url(&url) {
+                app.set_msg(format!("open failed: {e}"));
+                app.dirty = true;
+            }
         }
         if let Some((title, body)) = app.notify_request.take() {
-            send_notification(&title, &body);
+            if let Err(e) = send_notification(&title, &body) {
+                app.set_msg(format!("notification failed: {e}"));
+                app.dirty = true;
+            }
         }
         if app.quit {
             let _ = tx_cmd.send(PollCmd::Shutdown);
@@ -663,8 +762,12 @@ fn handle_external_edit(
             app.apply_external_edit(outcome);
         }
         Err(e) => {
-            drop(session);
-            app.set_msg(format!("editor failed: {e}"));
+            let error = e.to_string();
+            app.edit_failure = Some(EditFailure {
+                session,
+                error: error.clone(),
+            });
+            app.set_msg(format!("editor failed: {error} · e retry · d discard"));
             app.dirty = true;
         }
     }
@@ -674,7 +777,7 @@ fn handle_external_edit(
 fn handle_terminal_event(app: &mut App, ev: Event, now: Instant) {
     match ev {
         Event::Key(key) if key.kind == KeyEventKind::Press => app.handle_key(key, now),
-        Event::Mouse(m) => app.handle_mouse(m, now),
+        Event::Mouse(m) => app.handle_mouse(m),
         Event::Resize(w, h) => app.set_terminal_size(w, h),
         _ => {}
     }

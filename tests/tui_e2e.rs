@@ -258,7 +258,7 @@ fn live_tui_smoke_navigation_help_resize_and_quit() {
     env.start();
     env.wait_for(
         "initial frame",
-        |s| s.contains("alpha") && s.contains("beta") && s.contains("focus services"),
+        |s| s.contains("alpha") && s.contains("beta") && s.contains("tab → output"),
         Duration::from_secs(8),
     );
     env.wait_until(
@@ -279,7 +279,7 @@ fn live_tui_smoke_navigation_help_resize_and_quit() {
         |s| s.contains("02/02") && s.contains("beta"),
         Duration::from_secs(5),
     );
-    assert!(screen.contains("focus services"), "{screen}");
+    assert!(screen.contains("tab → output"), "{screen}");
 
     // Cycle: open searchable help, filter, then close without moving selection.
     env.send_keys(&["?"]);
@@ -340,7 +340,7 @@ fn live_tui_start_stop_restart_and_kill_session() {
     env.start();
     env.wait_for(
         "initial frame",
-        |s| s.contains("alpha") && s.contains("focus services"),
+        |s| s.contains("alpha") && s.contains("tab → output"),
         Duration::from_secs(8),
     );
     env.wait_until(
@@ -444,7 +444,7 @@ fn live_tui_interactive_preview_sends_keys_and_keeps_prompt() {
     env.start();
     env.wait_for(
         "initial frame",
-        |s| s.contains("alpha") && s.contains("focus services"),
+        |s| s.contains("alpha") && s.contains("tab → output"),
         Duration::from_secs(8),
     );
     env.wait_until(
@@ -475,7 +475,7 @@ fn live_tui_interactive_preview_sends_keys_and_keeps_prompt() {
     );
     env.wait_for(
         "preview displays hi",
-        |s| s.lines().any(|l| l.contains('║') && l.contains(" hi ")),
+        |s| s.lines().any(|l| l.contains('│') && l.contains(" hi ")),
         Duration::from_secs(5),
     );
 
@@ -523,7 +523,7 @@ fn live_tui_recreates_missing_window_and_session() {
     env.start();
     env.wait_for(
         "initial frame",
-        |s| s.contains("alpha") && s.contains("focus services"),
+        |s| s.contains("alpha") && s.contains("tab → output"),
         Duration::from_secs(8),
     );
     env.wait_until(
@@ -653,7 +653,7 @@ fn live_tui_does_not_adopt_same_named_window_after_window_loss() {
     env.start();
     env.wait_for(
         "initial frame",
-        |s| s.contains("alpha") && s.contains("focus services"),
+        |s| s.contains("alpha") && s.contains("tab → output"),
         Duration::from_secs(8),
     );
     env.wait_until(
@@ -717,7 +717,7 @@ fn live_tui_external_session_recreate_relinks_once() {
     env.start();
     env.wait_for(
         "initial frame",
-        |s| s.contains("alpha") && s.contains("focus services"),
+        |s| s.contains("alpha") && s.contains("tab → output"),
         Duration::from_secs(8),
     );
     env.wait_until(
@@ -818,7 +818,7 @@ fn live_tui_helix_pane_and_scroll_keys() {
     env.start();
     env.wait_for(
         "initial frame",
-        |s| s.contains("alpha") && s.contains("focus services"),
+        |s| s.contains("alpha") && s.contains("tab → output"),
         Duration::from_secs(8),
     );
     env.wait_until(
@@ -830,26 +830,26 @@ fn live_tui_helix_pane_and_scroll_keys() {
     env.send_keys(&["l"]);
     env.wait_for(
         "l focuses output",
-        |s| s.contains("focus output"),
+        |s| s.contains("tab → services"),
         Duration::from_secs(5),
     );
     env.send_keys(&["h"]);
     env.wait_for(
         "h focuses services",
-        |s| s.contains("focus services"),
+        |s| s.contains("tab → output"),
         Duration::from_secs(5),
     );
 
     env.send_keys(&["C-d"]);
     env.wait_for(
         "Ctrl+d keeps UI responsive",
-        |s| s.contains("focus services") && s.contains("session"),
+        |s| s.contains("tab → output") && s.contains("session"),
         Duration::from_secs(5),
     );
     env.send_keys(&["l"]);
     env.wait_for(
         "l focuses output again",
-        |s| s.contains("focus output"),
+        |s| s.contains("tab → services"),
         Duration::from_secs(5),
     );
 
@@ -872,7 +872,7 @@ fn live_tui_interactive_special_keys_reach_pane() {
     env.start();
     env.wait_for(
         "initial frame",
-        |s| s.contains("alpha") && s.contains("focus services"),
+        |s| s.contains("alpha") && s.contains("tab → output"),
         Duration::from_secs(8),
     );
     env.wait_until(
@@ -953,7 +953,7 @@ fn live_tui_recovers_after_service_tmux_server_loss() {
     env.start();
     env.wait_for(
         "initial frame",
-        |s| s.contains("alpha") && s.contains("focus services"),
+        |s| s.contains("alpha") && s.contains("tab → output"),
         Duration::from_secs(8),
     );
     env.wait_until(
@@ -1029,7 +1029,7 @@ fn live_tui_relaunch_does_not_double_start_existing_services() {
     env.start();
     env.wait_for(
         "initial frame",
-        |s| s.contains("alpha") && s.contains("focus services"),
+        |s| s.contains("alpha") && s.contains("tab → output"),
         Duration::from_secs(8),
     );
     env.wait_until(
@@ -1050,7 +1050,7 @@ fn live_tui_relaunch_does_not_double_start_existing_services() {
     env.start();
     env.wait_for(
         "relaunched TUI frame",
-        |s| s.contains("alpha") && s.contains("focus services"),
+        |s| s.contains("alpha") && s.contains("tab → output"),
         Duration::from_secs(8),
     );
     env.wait_for(
@@ -1122,7 +1122,7 @@ fn live_tui_reloads_config_adds_removes_and_rejects_invalid() {
     env.start();
     env.wait_for(
         "initial frame",
-        |s| s.contains("alpha") && s.contains("beta") && s.contains("focus services"),
+        |s| s.contains("alpha") && s.contains("beta") && s.contains("tab → output"),
         Duration::from_secs(8),
     );
     env.wait_until(
@@ -1203,7 +1203,7 @@ fn live_tui_raw_config_editor_saves_and_reloads_without_restart() {
     env.start_with_editor(Some(editor.to_str().unwrap()));
     env.wait_for(
         "initial frame",
-        |s| s.contains("alpha") && s.contains("focus services"),
+        |s| s.contains("alpha") && s.contains("tab → output"),
         Duration::from_secs(8),
     );
     env.wait_until(
@@ -1264,7 +1264,7 @@ fn live_tui_editor_saves_and_restarts_edited_service() {
     env.start();
     env.wait_for(
         "initial frame",
-        |s| s.contains("alpha") && s.contains("focus services"),
+        |s| s.contains("alpha") && s.contains("tab → output"),
         Duration::from_secs(8),
     );
     env.wait_until(
@@ -1308,7 +1308,7 @@ fn live_tui_palette_bulk_actions_and_theme() {
     env.start();
     env.wait_for(
         "initial frame",
-        |s| s.contains("alpha") && s.contains("beta") && s.contains("focus services"),
+        |s| s.contains("alpha") && s.contains("beta") && s.contains("tab → output"),
         Duration::from_secs(8),
     );
     env.wait_until(

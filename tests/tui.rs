@@ -64,15 +64,12 @@ impl Harness {
             Ev::Tick => self.app.tick(self.now),
             Ev::Msg(msg) => self.app.apply(msg, self.now),
             Ev::Mouse(kind, column, row) => {
-                self.app.handle_mouse(
-                    MouseEvent {
-                        kind,
-                        column,
-                        row,
-                        modifiers: KeyModifiers::NONE,
-                    },
-                    self.now,
-                );
+                self.app.handle_mouse(MouseEvent {
+                    kind,
+                    column,
+                    row,
+                    modifiers: KeyModifiers::NONE,
+                });
             }
         }
         self.term
@@ -280,11 +277,11 @@ fn tab_toggles_focus_and_esc_returns_to_sidebar() {
     let (app, rx) = fixture_app();
     let mut h = Harness::new(app, rx, 80, 24);
     assert_eq!(h.app.focus, Focus::Sidebar);
-    h.expect_text("focus services");
+    h.expect_text("tab → output");
 
     h.key(KeyCode::Tab);
     assert_eq!(h.app.focus, Focus::Preview);
-    h.expect_text("focus output");
+    h.expect_text("tab → services");
 
     h.key(KeyCode::Tab);
     assert_eq!(h.app.focus, Focus::Sidebar);
@@ -414,7 +411,7 @@ fn help_opens_searches_and_closes_on_esc() {
     let mut h = Harness::new(app, rx, 80, 24);
     h.key(KeyCode::Char('?'));
     assert!(h.app.help_open);
-    h.expect_text("Search:").expect_text("Esc closes");
+    h.expect_text("Search:").expect_text("Esc close");
     // Popup is compact: UI remains visible around it.
     h.expect_text("? help").expect_text("session demo");
 
@@ -541,7 +538,7 @@ fn active_pane_highlight_switches_between_sidebar_output_and_interactive() {
     // 80x24: sidebar border starts at (0,1); selected row is y=4;
     // output outer border starts at (29,1); padded console starts at (31,7).
     let sidebar_border = h.term.backend().buffer()[(0, 1)].clone();
-    assert_eq!(sidebar_border.symbol(), "╔");
+    assert_eq!(sidebar_border.symbol(), "┌");
     assert_eq!(sidebar_border.style().fg, Some(Color::Cyan));
     assert!(sidebar_border.style().add_modifier.contains(Modifier::BOLD));
     let stage_border = h.term.backend().buffer()[(29, 1)].clone();
@@ -561,7 +558,7 @@ fn active_pane_highlight_switches_between_sidebar_output_and_interactive() {
     assert_eq!(sidebar_border.style().fg, Some(Color::DarkGray));
     assert!(!sidebar_border.style().add_modifier.contains(Modifier::BOLD));
     let stage_border = h.term.backend().buffer()[(29, 1)].clone();
-    assert_eq!(stage_border.symbol(), "╔");
+    assert_eq!(stage_border.symbol(), "┌");
     assert_eq!(stage_border.style().fg, Some(Color::Cyan));
     assert!(stage_border.style().add_modifier.contains(Modifier::BOLD));
     let row = h.term.backend().buffer()[(2, 4)].style();
@@ -576,13 +573,13 @@ fn active_pane_highlight_switches_between_sidebar_output_and_interactive() {
 
     h.key(KeyCode::Enter);
     let stage_border = h.term.backend().buffer()[(29, 1)].clone();
-    assert_eq!(stage_border.symbol(), "╔");
+    assert_eq!(stage_border.symbol(), "┌");
     assert_eq!(stage_border.style().fg, Some(Color::Yellow));
     assert!(stage_border.style().add_modifier.contains(Modifier::BOLD));
     let console_border = h.term.backend().buffer()[(31, 7)].clone();
-    assert_eq!(console_border.symbol(), "╔");
-    assert_eq!(console_border.style().fg, Some(Color::Yellow));
-    assert!(console_border.style().add_modifier.contains(Modifier::BOLD));
+    assert_eq!(console_border.symbol(), "┌");
+    assert_eq!(console_border.style().fg, Some(Color::DarkGray));
+    assert!(!console_border.style().add_modifier.contains(Modifier::BOLD));
 }
 
 #[test]
@@ -656,6 +653,67 @@ fn mouse_clicks_change_focus_and_selection() {
     let before = h.app.services[0].preview.scroll_from_bottom;
     h.mouse(MouseEventKind::ScrollUp, 50, 10);
     assert_eq!(h.app.services[0].preview.scroll_from_bottom, before);
+    h.key(KeyCode::Esc);
+
+    // Mouse events over a modal must not click through to the workspace.
+    h.app.palette_open = true;
+    let selected_before = h.app.selected;
+    let focus_before = h.app.focus;
+    h.mouse(MouseEventKind::Down(MouseButton::Left), 5, 5);
+    assert_eq!(h.app.selected, selected_before);
+    assert_eq!(h.app.focus, focus_before);
+}
+
+#[test]
+fn mouse_hover_swaps_pane_focus_without_changing_selection() {
+    let (app, rx) = fixture_app();
+    let mut h = Harness::new(app, rx, 80, 24);
+    assert_eq!(h.app.focus, Focus::Sidebar);
+    assert_eq!(h.app.selected, 0);
+
+    h.mouse(MouseEventKind::Moved, 50, 10);
+    assert_eq!(h.app.focus, Focus::Preview);
+    assert_eq!(h.app.selected, 0);
+
+    h.mouse(MouseEventKind::Moved, 5, 10);
+    assert_eq!(h.app.focus, Focus::Sidebar);
+    assert_eq!(h.app.selected, 0);
+
+    // Title/footer rows do not steal focus.
+    h.mouse(MouseEventKind::Moved, 50, 10);
+    h.mouse(MouseEventKind::Moved, 5, 0);
+    assert_eq!(h.app.focus, Focus::Preview);
+    h.mouse(MouseEventKind::Moved, 5, 23);
+    assert_eq!(h.app.focus, Focus::Preview);
+
+    // Keyboard selection and interactive typing keep focus stable.
+    h.key(KeyCode::Char('v'));
+    h.mouse(MouseEventKind::Moved, 5, 10);
+    assert_eq!(h.app.focus, Focus::Preview);
+    h.key(KeyCode::Esc);
+    h.key(KeyCode::Enter);
+    assert!(h.app.interactive);
+    h.mouse(MouseEventKind::Moved, 5, 10);
+    assert_eq!(h.app.focus, Focus::Preview);
+    h.key(KeyCode::Esc);
+
+    // Hovering over a modal is ignored too.
+    h.app.palette_open = true;
+    h.mouse(MouseEventKind::Moved, 5, 10);
+    assert_eq!(h.app.focus, Focus::Preview);
+}
+
+#[test]
+fn mouse_hover_respects_narrow_sidebar_overlay() {
+    let (app, rx) = fixture_app();
+    let mut h = Harness::new(app, rx, 60, 20);
+    assert_eq!(h.app.focus, Focus::Sidebar);
+    h.mouse(MouseEventKind::Moved, 5, 6);
+    assert_eq!(h.app.focus, Focus::Sidebar);
+    h.mouse(MouseEventKind::Moved, 50, 10);
+    assert_eq!(h.app.focus, Focus::Preview);
+    h.mouse(MouseEventKind::Moved, 5, 6);
+    assert_eq!(h.app.focus, Focus::Preview);
 }
 
 #[test]
@@ -773,6 +831,12 @@ fn search_logs_highlights_navigates_and_clears() {
     h.key(KeyCode::Char('n'));
     assert_eq!(h.app.search_line, Some(50));
     h.expect_text("error 50");
+
+    // `/` reopens the active search with its query preserved for editing.
+    h.key(KeyCode::Char('/'));
+    assert!(h.app.search_editing);
+    assert_eq!(h.app.search_query, "error");
+    h.expect_text("error");
 
     // Esc clears an active search first; a second Esc leaves output focus.
     h.key(KeyCode::Esc);
@@ -969,11 +1033,67 @@ fn keyboard_visual_selection_extends_and_copies() {
     );
     assert!(h.app.selection.is_none());
 
+    // Space collapses an extended selection to a single line in the middle.
+    h.key(KeyCode::Char('v'));
+    h.key(KeyCode::Char('j'));
+    h.key(KeyCode::Char(' '));
+    h.key(KeyCode::Char('y'));
+    assert_eq!(h.app.copy_request.take().as_deref(), Some("second line"));
+    assert!(h.app.selection.is_none());
+
+    // Collapse on the first target line, then extend for two middle lines.
+    h.key(KeyCode::Char('v'));
+    h.key(KeyCode::Char('j'));
+    h.key(KeyCode::Char(' '));
+    h.key(KeyCode::Char('j'));
+    h.key(KeyCode::Char('y'));
+    assert_eq!(
+        h.app.copy_request.take().as_deref(),
+        Some("second line\nthird line")
+    );
+    assert!(h.app.selection.is_none());
+
     // Esc cancels an active keyboard selection.
     h.key(KeyCode::Char('v'));
     h.key(KeyCode::Esc);
     assert!(h.app.selection.is_none());
     assert_eq!(h.app.focus, Focus::Preview);
+}
+
+#[test]
+fn keyboard_selection_extends_by_half_and_full_pages() {
+    let (app, rx) = fixture_app();
+    let mut h = Harness::new(app, rx, 80, 24);
+    let lines: Vec<ratatui::text::Line> = (0..60)
+        .map(|i| ratatui::text::Line::from(format!("line {i:02}")))
+        .collect();
+    h.app.services[0].preview = Preview {
+        text: ratatui::text::Text::from(lines),
+        lines: 60,
+        scroll_from_bottom: 0,
+        follow: true,
+        new_lines: 0,
+    };
+    h.tick();
+    let vp = h.app.preview_size.1.max(1) as usize;
+
+    h.key(KeyCode::Char('v'));
+    h.key(KeyCode::Home);
+    assert_eq!(h.app.selection.unwrap().head.line, 0);
+    h.key(KeyCode::PageDown);
+    assert_eq!(h.app.selection.unwrap().head.line, vp);
+    h.key(KeyCode::PageUp);
+    assert_eq!(h.app.selection.unwrap().head.line, 0);
+
+    h.ctrl('d');
+    assert_eq!(h.app.selection.unwrap().head.line, vp / 2);
+    h.ctrl('u');
+    assert_eq!(h.app.selection.unwrap().head.line, 0);
+
+    h.ctrl('f');
+    assert_eq!(h.app.selection.unwrap().head.line, vp);
+    h.ctrl('b');
+    assert_eq!(h.app.selection.unwrap().head.line, 0);
 }
 
 #[test]
@@ -1749,7 +1869,8 @@ fn workspace_picker_popup_selects_and_cancels() {
     // Empty registry still opens the popup with guidance; Esc closes it.
     h.app.open_workspace_picker(vec![]);
     h.tick();
-    h.expect_text("no workspaces registered yet");
+    h.expect_text("no workspaces registered yet")
+        .expect_text("run tux in a project");
     h.key(KeyCode::Esc);
     assert!(h.app.workspace_picker.is_none());
 }
@@ -1796,7 +1917,7 @@ fn scenario_navigation_help_modal_and_resize() {
     h.key(KeyCode::Tab);
     assert_eq!(h.app.focus, Focus::Preview);
     h.key(KeyCode::PageUp);
-    h.expect_text("focus output")
+    h.expect_text("tab → services")
         .expect_text("following")
         .expect_no_text("scrolled")
         .snap("preview_scrolled");
@@ -1914,8 +2035,8 @@ fn narrow_layout_uses_full_width_output_and_focus_overlay() {
         .expect_text("j/k scroll")
         .expect_text("q quit");
     let stage = h.term.backend().buffer();
-    assert_eq!(stage[(0, 1)].symbol(), "╔");
-    assert_eq!(stage[(59, 1)].symbol(), "╗");
+    assert_eq!(stage[(0, 1)].symbol(), "┌");
+    assert_eq!(stage[(59, 1)].symbol(), "┐");
 
     h.key(KeyCode::Tab);
     assert_eq!(h.app.focus, Focus::Sidebar);
@@ -2251,9 +2372,20 @@ fn actionline_tracks_focus_and_typing_prompt() {
     let mut h = Harness::new(app, rx, 120, 30);
     h.expect_text("enter type")
         .expect_text("restart")
+        .expect_text("stop")
         .expect_text("enter types into output");
+    // idle service offers start, not stop
+    h.key(KeyCode::Char('2'));
+    h.expect_text("enter types into output · s start")
+        .expect_no_text("r restart · x stop");
+    // missing service only offers recreating the window
+    h.key(KeyCode::Char('3'));
+    h.expect_text("s start")
+        .expect_no_text("r restart · x stop");
+    h.key(KeyCode::Char('1'));
     h.key(KeyCode::Tab);
     h.expect_text("enter type")
+        .expect_text("r restart · x stop")
         .expect_text("enter types into output");
     h.key(KeyCode::Enter);
     assert!(h.app.interactive);
