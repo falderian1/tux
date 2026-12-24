@@ -1,5 +1,5 @@
+use crate::backend::{Backend, CursorPos, PaneObs, PaneUsage};
 use crate::state::{plain_text_to_text, strip_ansi, trim_trailing_blanks};
-use crate::tmux::{CursorPos, PaneObs, PaneUsage, Tmux};
 use ratatui::text::Text;
 use std::collections::HashMap;
 use std::net::{SocketAddr, TcpStream};
@@ -39,7 +39,7 @@ const CAPTURE_INTERVAL: Duration = Duration::from_millis(200);
 const USAGE_INTERVAL: Duration = Duration::from_secs(1);
 
 pub fn spawn(
-    tmux: Tmux,
+    backend: Backend,
     session: String,
     preview_lines: usize,
     rx_cmd: Receiver<PollCmd>,
@@ -96,7 +96,7 @@ pub fn spawn(
                         session_lost_sent = false;
                         if size.0 > 0 && size.1 > 0 {
                             if let Some((w, _)) = &selected {
-                                if let Err(e) = tmux.resize_window(w, size.0, size.1) {
+                                if let Err(e) = backend.resize_window(w, size.0, size.1) {
                                     let _ = tx_msg.send(PollMsg::Warning(e.to_string()));
                                 }
                             }
@@ -108,7 +108,7 @@ pub fn spawn(
                         next_capture = Instant::now();
                         if cols > 0 && rows > 0 {
                             if let Some((w, _)) = &selected {
-                                if let Err(e) = tmux.resize_window(w, cols, rows) {
+                                if let Err(e) = backend.resize_window(w, cols, rows) {
                                     let _ = tx_msg.send(PollMsg::Warning(e.to_string()));
                                 }
                             }
@@ -154,12 +154,12 @@ pub fn spawn(
             let now = Instant::now();
             if now >= next_panes {
                 next_panes = now + PANES_INTERVAL;
-                match tmux.poll_panes(&session) {
+                match backend.poll_panes(&session) {
                     Ok(panes) => {
                         session_lost_sent = false;
                         if now >= next_usage {
                             next_usage = now + USAGE_INTERVAL;
-                            if let Some(usage) = tmux.pane_usage(&panes) {
+                            if let Some(usage) = backend.pane_usage(&panes) {
                                 let _ = tx_msg.send(PollMsg::Usage(usage));
                             }
                         }
@@ -184,7 +184,7 @@ pub fn spawn(
                     Err(e) => {
                         // Session killed externally: distinguish confirmed
                         // session loss from a missing single window.
-                        match tmux.has_session(&session) {
+                        match backend.has_session(&session) {
                             Ok(false) => {
                                 if !session_lost_sent {
                                     session_lost_sent = true;
@@ -203,7 +203,7 @@ pub fn spawn(
             if now >= next_capture {
                 next_capture = now + CAPTURE_INTERVAL;
                 if let Some((_, pane_id)) = selected.clone() {
-                    match tmux.capture_pane(&pane_id, preview_lines) {
+                    match backend.capture_pane(&pane_id, preview_lines) {
                         Ok(captured) => {
                             last_capture_error = None;
                             session_lost_sent = false;
@@ -242,7 +242,7 @@ pub fn spawn(
                                 });
                             }
                         }
-                        Err(e) => match tmux.has_session(&session) {
+                        Err(e) => match backend.has_session(&session) {
                             Ok(false) => {
                                 if !session_lost_sent {
                                     session_lost_sent = true;

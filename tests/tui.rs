@@ -10,11 +10,11 @@ use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 use tux::app::{App, Focus, Mode, Preview};
+use tux::backend::{Backend, PaneObs};
 use tux::config::{Config, ServiceCfg};
 use tux::external_editor::{self, EditOutcome, EditRequest, EditTarget, ValidationContext};
 use tux::poller::{PollCmd, PollMsg};
 use tux::state::{max_scroll, Op, ServiceState};
-use tux::tmux::{PaneObs, Tmux};
 use tux::ui;
 use tux::workspaces::WorkspaceEntry;
 
@@ -190,7 +190,7 @@ fn fixture_app() -> (App, Receiver<PollCmd>) {
             Some(("@1".into(), "%1".into())),
             None,
         ],
-        Tmux::new(cfg.socket.clone()),
+        Backend::new(cfg.socket.clone()),
         tx,
         None,
     );
@@ -600,7 +600,7 @@ fn enter_starts_interactive_output_only_when_ids_exist() {
 }
 
 #[test]
-fn invalid_service_actions_report_without_touching_tmux() {
+fn invalid_service_actions_report_without_touching_backend() {
     let (app, rx) = fixture_app();
     let mut h = Harness::new(app, rx, 80, 24);
     // alpha is running, beta is idle, gamma is missing.
@@ -727,7 +727,7 @@ fn panes_capture_and_error_messages_apply_one_cycle_at_a_time() {
             Some(("@1".into(), "%1".into())),
             None,
         ],
-        Tmux::new(cfg.socket.clone()),
+        Backend::new(cfg.socket.clone()),
         tx,
         None,
     );
@@ -756,14 +756,14 @@ fn panes_capture_and_error_messages_apply_one_cycle_at_a_time() {
     assert_eq!(h.app.services[0].preview.lines, 2);
     h.expect_text("READY on :19000");
 
-    h.msg(PollMsg::Error("tmux exploded".into()));
+    h.msg(PollMsg::Error("session exploded".into()));
     assert!(h
         .app
         .services
         .iter()
         .all(|s| s.state == ServiceState::Unknown));
-    h.expect_text("tmux exploded");
-    h.expect_text("Can't reach tmux.");
+    h.expect_text("session exploded");
+    h.expect_text("Can't reach session.");
     h.snap("poll_error");
 }
 
@@ -1245,7 +1245,7 @@ fn theme_remaps_named_colors_and_mono_clears_them() {
 fn hero_shows_service_usage_telemetry() {
     let (app, rx) = fixture_app();
     let mut h = Harness::new(app, rx, 120, 30);
-    h.app.services[0].usage = Some(tux::tmux::PaneUsage {
+    h.app.services[0].usage = Some(tux::backend::PaneUsage {
         cpu_pct: 12.4,
         rss_kb: 86_016,
     });
@@ -1428,7 +1428,7 @@ fn service_editor_edits_cmd_and_saves_config_file() {
     let app = App::new(
         &cfg,
         vec![Some(("@0".into(), "%0".into()))],
-        Tmux::new(Some("tux-edit-no-server".into())),
+        Backend::new(Some("tux-edit-no-server".into())),
         tx,
         None,
     );
@@ -1473,7 +1473,7 @@ fn service_editor_adds_new_service_with_ctrl_n() {
     let app = App::new(
         &cfg,
         vec![Some(("@0".into(), "%0".into()))],
-        Tmux::new(Some("tux-edit-no-server".into())),
+        Backend::new(Some("tux-edit-no-server".into())),
         tx,
         None,
     );
@@ -1533,7 +1533,7 @@ fn service_env_editor_edits_dotenv_and_saves() {
     let app = App::new(
         &cfg,
         vec![Some(("@0".into(), "%0".into()))],
-        Tmux::new(Some("tux-edit-no-server".into())),
+        Backend::new(Some("tux-edit-no-server".into())),
         tx,
         None,
     );
@@ -1594,7 +1594,7 @@ fn service_env_editor_toggles_inline_and_saves_tux_json() {
     let app = App::new(
         &cfg,
         vec![Some(("@0".into(), "%0".into()))],
-        Tmux::new(Some("tux-edit-no-server".into())),
+        Backend::new(Some("tux-edit-no-server".into())),
         tx,
         None,
     );
@@ -1639,7 +1639,7 @@ fn external_config_edit_requests_and_failure_overlay() {
     let app = App::new(
         &cfg,
         vec![Some(("@0".into(), "%0".into()))],
-        Tmux::new(Some(format!("tux-ext-tui-{}", std::process::id()))),
+        Backend::new(Some(format!("tux-ext-tui-{}", std::process::id()))),
         tx,
         None,
     );
@@ -1711,7 +1711,7 @@ fn external_edit_saved_refreshes_service_and_env_editors() {
     let app = App::new(
         &cfg,
         vec![Some(("@0".into(), "%0".into()))],
-        Tmux::new(Some(socket.clone())),
+        Backend::new(Some(socket.clone())),
         tx,
         None,
     );
@@ -1776,9 +1776,7 @@ fn external_edit_saved_refreshes_service_and_env_editors() {
         .map(|f| f.value.as_str())
         .unwrap();
     assert_eq!(cmd, "echo raw");
-    let _ = std::process::Command::new("tmux")
-        .args(["-L", &socket, "kill-server"])
-        .output();
+    let _ = Backend::new(Some(socket.clone())).shutdown();
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1806,7 +1804,7 @@ fn palette_requests_external_config_and_env_edits() {
     let app = App::new(
         &cfg,
         vec![Some(("@0".into(), "%0".into()))],
-        Tmux::new(Some(format!("tux-ext-pal-{}", std::process::id()))),
+        Backend::new(Some(format!("tux-ext-pal-{}", std::process::id()))),
         tx,
         None,
     );
@@ -1964,7 +1962,7 @@ fn scenario_polling_updates_preview_and_status() {
             Some(("@1".into(), "%1".into())),
             None,
         ],
-        Tmux::new(cfg.socket.clone()),
+        Backend::new(cfg.socket.clone()),
         tx,
         None,
     );
@@ -1983,8 +1981,8 @@ fn scenario_polling_updates_preview_and_status() {
     h.expect_text("READY listening on :19000")
         .snap("running_output");
 
-    h.msg(PollMsg::Error("tmux exploded".into()));
-    h.expect_text("tmux exploded").snap("error");
+    h.msg(PollMsg::Error("session exploded".into()));
+    h.expect_text("session exploded").snap("error");
 }
 
 #[test]
@@ -2427,7 +2425,7 @@ fn capture_error_renders_footer_without_state_change_and_recovers() {
         ServiceState::Running("node".into())
     );
     assert_eq!(h.app.services[0].ids, Some(("@0".into(), "%0".into())));
-    h.expect_no_text("Can't reach tmux.");
+    h.expect_no_text("Can't reach session.");
 
     h.msg(capture("%0", &["old", "recovered"]));
     h.expect_text("recovered");
@@ -2447,11 +2445,11 @@ fn poll_error_during_stopping_shows_unknown_not_stopping() {
     };
     let mut h = Harness::new(app, rx, 80, 24);
     h.expect_text("stopping");
-    h.msg(PollMsg::Error("tmux gone".into()));
+    h.msg(PollMsg::Error("session gone".into()));
     assert_eq!(h.app.services[0].state, ServiceState::Unknown);
     h.expect_no_text("stopping");
     h.expect_text("unknown");
-    h.expect_text("Can't reach tmux.");
+    h.expect_text("Can't reach session.");
 }
 
 #[test]

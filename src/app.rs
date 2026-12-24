@@ -1,3 +1,4 @@
+use crate::backend::{self, Backend, PaneObs, PaneUsage};
 use crate::config::{Config, Keymap, Theme};
 use crate::editor::{self, EnvEditor, ServiceEditor};
 use crate::external_editor::{
@@ -9,7 +10,6 @@ use crate::state::{
     advance, appended_lines, clamp_scroll, max_scroll, restart_key, scroll_down, scroll_home,
     scroll_up, start_key, stop_key, visible_range, Action, Op, ServiceState,
 };
-use crate::tmux::{self, PaneObs, PaneUsage, Tmux};
 use crate::workspaces::{self, WorkspaceEntry};
 use ratatui::crossterm::event::{
     KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
@@ -194,7 +194,7 @@ fn base_palette_actions() -> Vec<PaletteItem> {
         ),
         palette_item(
             "kill session + services",
-            "close all tmux windows (asks to confirm)",
+            "close all service windows (asks to confirm)",
             PaletteAction::KillAll,
         ),
         palette_item(
@@ -313,7 +313,7 @@ pub struct App {
     pub preview_size: (u16, u16),
     pub dirty: bool,
     pub quit: bool,
-    pub tmux: Tmux,
+    pub backend: Backend,
     pub session: String,
     pub detach_key: String,
     pub shell_name: String,
@@ -341,7 +341,7 @@ impl App {
     pub fn new(
         cfg: &Config,
         ids: Vec<Option<(String, String)>>,
-        tmux: Tmux,
+        backend: Backend,
         tx: Sender<PollCmd>,
         initial_msg: Option<String>,
     ) -> Self {
@@ -408,7 +408,7 @@ impl App {
             preview_size: (0, 0),
             dirty: true,
             quit: false,
-            tmux,
+            backend,
             session: cfg.session.clone(),
             detach_key: cfg.detach_key.clone(),
             shell_name,
@@ -1259,7 +1259,7 @@ impl App {
         let Some((_, pane)) = &self.services[idx].ids else {
             return ServiceState::Missing;
         };
-        let Ok(panes) = self.tmux.poll_panes(&self.session) else {
+        let Ok(panes) = self.backend.poll_panes(&self.session) else {
             return ServiceState::Unknown;
         };
         let obs = panes.iter().find(|p| &p.pane_id == pane);
@@ -1741,10 +1741,10 @@ impl App {
         if let Some(profile) = self.active_profile.as_deref() {
             cfg.apply_profile(profile)?;
         }
-        if cfg.session != self.session || cfg.socket != self.tmux.socket {
+        if cfg.session != self.session || cfg.socket != self.backend.socket {
             anyhow::bail!("session/socket cannot change while running");
         }
-        let rec = tmux::reconcile(&self.tmux, &cfg)?;
+        let rec = backend::reconcile(&self.backend, &cfg)?;
         let old_services = std::mem::take(&mut self.services);
         let selected_name = old_services.get(self.selected).map(|s| s.cfg.name.clone());
         let old_selected = self.selected;
@@ -1761,12 +1761,12 @@ impl App {
         for name in removed {
             if let Some(old) = old_by_name.remove(&name) {
                 if let Some((window_id, _)) = old.ids {
-                    if let Err(e) = self.tmux.kill_window(&window_id) {
+                    if let Err(e) = self.backend.kill_window(&window_id) {
                         self.set_msg(format!("{name}: kill window failed: {e}"));
                     }
                 }
             }
-            tmux::clear_exit_status(&self.tmux, &self.session, &name);
+            backend::clear_exit_status(&self.backend, &self.session, &name);
         }
         let mut new_services = Vec::with_capacity(cfg.services.len());
         for (i, scfg) in cfg.services.iter().enumerate() {
@@ -1778,7 +1778,7 @@ impl App {
                     svc.state = ServiceState::Unknown;
                     svc.op = Op::None;
                     svc.last_command.clear();
-                    tmux::clear_exit_status(&self.tmux, &self.session, &scfg.name);
+                    backend::clear_exit_status(&self.backend, &self.session, &scfg.name);
                 } else if svc.ids != ids {
                     svc.state = ServiceState::Unknown;
                     svc.op = Op::None;
@@ -1844,7 +1844,7 @@ impl App {
             .iter()
             .map(|s| s.ids.as_ref().map(|(w, _)| w.clone()))
             .collect();
-        self.tmux.bind_window_keys(&windows, &self.detach_key);
+        self.backend.bind_window_keys(&windows, &self.detach_key);
     }
 
     pub fn tick(&mut self, now: Instant) {
@@ -1900,8 +1900,8 @@ impl App {
                     let old_state = self.services[i].state.clone();
                     let old_op = self.services[i].op;
                     let base_observed = crate::state::classify(found);
-                    let status_path = tmux::exit_status_path(
-                        &self.tmux,
+                    let status_path = backend::exit_status_path(
+                        &self.backend,
                         &self.session,
                         &self.services[i].cfg.name,
                     );
@@ -1912,7 +1912,7 @@ impl App {
                                 clear_status_file(&status_path, self);
                                 ServiceState::Idle
                             }
-                            Op::None => tmux::read_exit_status(&status_path)
+                            Op::None => backend::read_exit_status(&status_path)
                                 .map(crate::state::state_from_exit)
                                 .unwrap_or(ServiceState::Idle),
                         }
@@ -1975,7 +1975,10 @@ impl App {
                     self.relink_on_next_panes = false;
                 }
                 if allow_relink && ids_changed {
-                    if let Err(e) = self.tmux.configure_session(&self.session, &self.detach_key) {
+                    if let Err(e) = self
+                        .backend
+                        .configure_session(&self.session, &self.detach_key)
+                    {
                         self.set_msg(format!("{e}"));
                     }
                 }
@@ -1985,14 +1988,14 @@ impl App {
             }
             PollMsg::SessionLost => {
                 let had_ids = self.services.iter().any(|s| s.ids.is_some());
-                let tmux = self.tmux.clone();
+                let backend = self.backend.clone();
                 let session = self.session.clone();
                 for s in &mut self.services {
                     s.state = ServiceState::Missing;
                     s.op = Op::None;
                     s.ids = None;
                     s.usage = None;
-                    tmux::clear_exit_status(&tmux, &session, &s.cfg.name);
+                    backend::clear_exit_status(&backend, &session, &s.cfg.name);
                 }
                 self.relink_on_next_panes = true;
                 if had_ids {
@@ -2099,10 +2102,10 @@ impl App {
             return Ok(ids);
         }
         let svc = self.services[idx].cfg.clone();
-        let ids = tmux::ensure_window(&self.tmux, &self.session, &svc, &self.detach_key)?;
+        let ids = backend::ensure_window(&self.backend, &self.session, &svc, &self.detach_key)?;
         if let Some(log_dir) = &self.log_dir {
-            let path = tmux::service_log_path(log_dir, &self.session, &svc.name);
-            if let Err(e) = self.tmux.ensure_log_pipe(&ids.1, &path) {
+            let path = backend::service_log_path(log_dir, &self.session, &svc.name);
+            if let Err(e) = self.backend.ensure_log_pipe(&ids.1, &path) {
                 self.set_msg(format!("{}: log pipe failed: {e}", svc.name));
             }
         }
@@ -2149,8 +2152,8 @@ impl App {
             let (_, pane_id) = self.ensure_ids(idx)?;
             let svc = &self.services[idx];
             let cwd = svc.cfg.cwd.to_string_lossy().into_owned();
-            tmux::start_tracked_service(
-                &self.tmux,
+            backend::start_tracked_service(
+                &self.backend,
                 &self.session,
                 &svc.cfg.name,
                 &cwd,
@@ -2175,7 +2178,7 @@ impl App {
 
     fn send_ctrl_c(&mut self, idx: usize) {
         if let Some((_, pane)) = self.services[idx].ids.clone() {
-            let r = self.tmux.send_key(&pane, "C-c");
+            let r = self.backend.send_key(&pane, "C-c");
             self.report(r);
         }
     }
@@ -2327,23 +2330,23 @@ impl App {
             return;
         };
         let res = match key.code {
-            KeyCode::Enter => self.tmux.send_key(&pane, "Enter"),
-            KeyCode::Backspace => self.tmux.send_key(&pane, "BSpace"),
-            KeyCode::Tab => self.tmux.send_key(&pane, "Tab"),
-            KeyCode::Up => self.tmux.send_key(&pane, "Up"),
-            KeyCode::Down => self.tmux.send_key(&pane, "Down"),
-            KeyCode::Left => self.tmux.send_key(&pane, "Left"),
-            KeyCode::Right => self.tmux.send_key(&pane, "Right"),
-            KeyCode::Home => self.tmux.send_key(&pane, "Home"),
-            KeyCode::End => self.tmux.send_key(&pane, "End"),
-            KeyCode::PageUp => self.tmux.send_key(&pane, "PageUp"),
-            KeyCode::PageDown => self.tmux.send_key(&pane, "PageDown"),
-            KeyCode::Delete => self.tmux.send_key(&pane, "DC"),
+            KeyCode::Enter => self.backend.send_key(&pane, "Enter"),
+            KeyCode::Backspace => self.backend.send_key(&pane, "BSpace"),
+            KeyCode::Tab => self.backend.send_key(&pane, "Tab"),
+            KeyCode::Up => self.backend.send_key(&pane, "Up"),
+            KeyCode::Down => self.backend.send_key(&pane, "Down"),
+            KeyCode::Left => self.backend.send_key(&pane, "Left"),
+            KeyCode::Right => self.backend.send_key(&pane, "Right"),
+            KeyCode::Home => self.backend.send_key(&pane, "Home"),
+            KeyCode::End => self.backend.send_key(&pane, "End"),
+            KeyCode::PageUp => self.backend.send_key(&pane, "PageUp"),
+            KeyCode::PageDown => self.backend.send_key(&pane, "PageDown"),
+            KeyCode::Delete => self.backend.send_key(&pane, "DC"),
             KeyCode::Char(c) if ctrl => {
                 let k = format!("C-{}", c.to_ascii_lowercase());
-                self.tmux.send_key(&pane, &k)
+                self.backend.send_key(&pane, &k)
             }
-            KeyCode::Char(c) => self.tmux.send_literal(&pane, &c.to_string()),
+            KeyCode::Char(c) => self.backend.send_literal(&pane, &c.to_string()),
             _ => Ok(()),
         };
         if let Err(e) = res {
@@ -2521,7 +2524,7 @@ impl App {
         if self.mode == Mode::ConfirmKill {
             if !ctrl && !alt && (key.code == KeyCode::Char('y') || key.code == KeyCode::Char('Y')) {
                 self.mode = Mode::Normal;
-                let r = self.tmux.kill_session(&self.session);
+                let r = self.backend.kill_session(&self.session);
                 match r {
                     Ok(()) => {
                         self.quit = true;
@@ -2677,7 +2680,7 @@ impl App {
                     self.focus = Focus::Preview;
                     self.interactive = true;
                     let name = self.services[self.selected].cfg.name.clone();
-                    tmux::clear_exit_status(&self.tmux, &self.session, &name);
+                    backend::clear_exit_status(&self.backend, &self.session, &name);
                     self.set_msg("interactive preview: keys go to pane, Esc/Ctrl+q exits");
                 } else {
                     self.set_msg("service is missing: press s to recreate it");
@@ -2813,8 +2816,8 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backend::PaneObs;
     use crate::config::{Config, ServiceCfg};
-    use crate::tmux::PaneObs;
     use std::sync::mpsc;
 
     fn test_cfg() -> Config {
@@ -2862,7 +2865,7 @@ mod tests {
 
     fn app_with_cfg() -> (App, mpsc::Receiver<PollCmd>) {
         let (tx, rx) = mpsc::channel();
-        let app = App::new(&test_cfg(), vec![None, None], Tmux::new(None), tx, None);
+        let app = App::new(&test_cfg(), vec![None, None], Backend::new(None), tx, None);
         (app, rx)
     }
 
@@ -2871,7 +2874,7 @@ mod tests {
         let mut cfg = test_cfg();
         cfg.services[1].depends_on = vec!["alpha".into()];
         let (tx, _rx) = mpsc::channel();
-        let mut app = App::new(&cfg, vec![None, None], Tmux::new(None), tx, None);
+        let mut app = App::new(&cfg, vec![None, None], Backend::new(None), tx, None);
         assert_eq!(app.topo_order(&[1]), vec![0, 1]);
         assert_eq!(app.topo_order(&[1, 0]), vec![0, 1]);
 
@@ -2889,8 +2892,8 @@ mod tests {
         let mut cfg = test_cfg();
         cfg.session = "s-crash".into();
         cfg.socket = Some("tux-app-crash-test".into());
-        let tmux = Tmux::new(cfg.socket.clone());
-        let status = tmux::exit_status_path(&tmux, &cfg.session, "alpha");
+        let backend = Backend::new(cfg.socket.clone());
+        let status = backend::exit_status_path(&backend, &cfg.session, "alpha");
         std::fs::write(&status, "7\n").unwrap();
 
         let (tx, _rx) = mpsc::channel();
@@ -2900,7 +2903,7 @@ mod tests {
                 Some(("@0".into(), "%0".into())),
                 Some(("@1".into(), "%1".into())),
             ],
-            tmux.clone(),
+            backend.clone(),
             tx,
             None,
         );
@@ -2958,7 +2961,7 @@ mod tests {
                 Some(("@0".into(), "%0".into())),
                 Some(("@1".into(), "%1".into())),
             ],
-            Tmux::new(None),
+            Backend::new(None),
             tx,
             None,
         );
@@ -3000,7 +3003,7 @@ mod tests {
                 Some(("@0".into(), "%0".into())),
                 Some(("@1".into(), "%1".into())),
             ],
-            Tmux::new(None),
+            Backend::new(None),
             tx,
             None,
         );
@@ -3034,7 +3037,7 @@ mod tests {
                 Some(("@0".into(), "%0".into())),
                 Some(("@1".into(), "%1".into())),
             ],
-            Tmux::new(None),
+            Backend::new(None),
             tx,
             None,
         );
@@ -3064,7 +3067,7 @@ mod tests {
         let mut app = App::new(
             &test_cfg(),
             vec![Some(("@0".into(), "%0".into()))],
-            Tmux::new(None),
+            Backend::new(None),
             tx,
             None,
         );
@@ -3084,7 +3087,7 @@ mod tests {
         let mut app = App::new(
             &test_cfg(),
             vec![Some(("@0".into(), "%0".into()))],
-            Tmux::new(None),
+            Backend::new(None),
             tx,
             None,
         );
@@ -3110,7 +3113,7 @@ mod tests {
         let mut app = App::new(
             &test_cfg(),
             vec![Some(("@0".into(), "%0".into()))],
-            Tmux::new(None),
+            Backend::new(None),
             tx,
             None,
         );
@@ -3133,7 +3136,7 @@ mod tests {
         let mut app = App::new(
             &test_cfg(),
             vec![Some(("@0".into(), "%0".into()))],
-            Tmux::new(None),
+            Backend::new(None),
             tx,
             None,
         );

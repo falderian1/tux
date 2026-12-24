@@ -213,7 +213,7 @@ pub fn sidebar_width(total_width: u16) -> u16 {
         .min(total_width.saturating_sub(10))
 }
 
-/// Size of the visible tmux pane area inside the output block.
+/// Size of the visible backend pane area inside the output block.
 pub fn preview_inner_size(width: u16, height: u16) -> (u16, u16) {
     let sw = sidebar_width(width);
     let sep = u16::from(!is_narrow(width) && width > sw);
@@ -2156,7 +2156,7 @@ fn console_left_title(info: &StatusInfo, interactive: bool, compact: bool) -> Li
 
 fn console_right_title(svc: &Service, out_of_window: bool, level: u8) -> Line<'static> {
     if matches!(svc.state, ServiceState::Unknown) {
-        return Line::from(Span::styled(" tmux unavailable ", muted_style()));
+        return Line::from(Span::styled(" session unavailable ", muted_style()));
     }
     if out_of_window {
         return Line::from(Span::styled(" no window ", muted_style()));
@@ -2369,7 +2369,7 @@ fn render_empty_state(
     lines.push(Line::from(""));
     let unknown = matches!(svc.state, ServiceState::Unknown);
     let title = if unknown {
-        "Can't reach tmux."
+        "Can't reach session."
     } else {
         "Window is gone."
     };
@@ -2380,15 +2380,12 @@ fn render_empty_state(
     lines.push(Line::from(""));
     if unknown {
         lines.push(Line::from(Span::styled(
-            "The poller will keep trying. Status returns as soon as tmux answers again.",
+            "The poller will keep trying. Status returns as soon as the session answers again.",
             muted,
         )));
     } else {
         lines.push(Line::from(Span::styled(
-            format!(
-                "{} was closed in tmux, or the session was killed.",
-                svc.cfg.name
-            ),
+            format!("{} was closed, or the session was killed.", svc.cfg.name),
             muted,
         )));
         lines.push(Line::from(""));
@@ -2517,7 +2514,7 @@ fn render_confirm_kill(frame: &mut Frame, app: &App, area: Rect) {
         let n = app.services.len();
         let body = Line::from(Span::styled(
             format!(
-                "This closes session {} and all {} tmux window{}. Their processes will not keep running.",
+                "This closes session {} and all {} service window{}. Their processes will not keep running.",
                 app.session,
                 n,
                 if n == 1 { "" } else { "s" }
@@ -2861,8 +2858,8 @@ mod tests {
     #[test]
     fn render_smoke_all_states_and_help() {
         use crate::app::{App, Preview};
+        use crate::backend::Backend;
         use crate::config::{Config, ServiceCfg};
-        use crate::tmux::Tmux;
         use ratatui::backend::TestBackend;
         use ratatui::Terminal;
         use std::path::PathBuf;
@@ -2897,7 +2894,7 @@ mod tests {
             services: vec![mk("core"), mk("messages-db"), mk("max-bot")],
         };
         let (tx, _rx) = mpsc::channel();
-        let mut app = App::new(&cfg, vec![None, None, None], Tmux::new(None), tx, None);
+        let mut app = App::new(&cfg, vec![None, None, None], Backend::new(None), tx, None);
         app.set_terminal_size(100, 30);
         app.services[0].state = ServiceState::Running("node".into());
         app.services[0].preview = Preview {

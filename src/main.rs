@@ -16,18 +16,18 @@ use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Sender};
 use std::time::{Duration, Instant};
 use tux::app::App;
+use tux::backend::{self, Backend};
 use tux::config::{self, Config, Keymap};
 use tux::external_editor::{self, EditFailure, EditRequest, ValidationContext};
 use tux::poller::{self, PollCmd, PollMsg};
 use tux::state::{self, ServiceState};
-use tux::tmux::{self, Tmux};
 use tux::ui;
 use tux::workspaces::{self, WorkspaceEntry};
 
 type Term = Terminal<CrosstermBackend<Stdout>>;
 
 #[derive(Parser, Debug)]
-#[command(name = "tux", version, about = "tmux service manager TUI")]
+#[command(name = "tux", version, about = "service manager TUI")]
 struct Cli {
     /// Path to tux.json (default: search cwd and parents)
     #[arg(short = 'c', long = "config", global = true)]
@@ -54,7 +54,7 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
-    /// Attach to a service in tmux
+    /// Follow a service log
     Attach { name: String },
     /// Send the start command to a service
     Start { name: String },
@@ -63,6 +63,14 @@ enum Cmd {
 }
 
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("__supervise") {
+        let socket = std::env::args().nth(2).filter(|s| !s.is_empty());
+        if let Err(e) = tux::backend::run_supervisor(socket) {
+            eprintln!("{e:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if let Err(e) = run() {
         eprintln!("{e:#}");
         std::process::exit(1);
@@ -135,22 +143,22 @@ fn run() -> Result<()> {
         cfg.apply_profile(profile)?;
     }
     workspaces::register(&cfg_path);
-    let tmux = Tmux::new(cfg.socket.clone());
+    let backend = Backend::new(cfg.socket.clone());
 
     match cli.cmd {
-        Some(Cmd::Up) => cmd_up(&cfg, &tmux),
-        Some(Cmd::Down) => cmd_down(&cfg, &tmux),
-        Some(Cmd::Status { json }) => cmd_status(&cfg, &tmux, json),
-        Some(Cmd::Attach { name }) => cmd_attach(&cfg, &tmux, &name),
-        Some(Cmd::Start { name }) => cmd_start(&cfg, &tmux, &name),
-        Some(Cmd::Stop { name }) => cmd_stop(&cfg, &tmux, &name),
-        None => run_workspace_tui(cfg, tmux),
+        Some(Cmd::Up) => cmd_up(&cfg, &backend),
+        Some(Cmd::Down) => cmd_down(&cfg, &backend),
+        Some(Cmd::Status { json }) => cmd_status(&cfg, &backend, json),
+        Some(Cmd::Attach { name }) => cmd_attach(&cfg, &backend, &name),
+        Some(Cmd::Start { name }) => cmd_start(&cfg, &backend, &name),
+        Some(Cmd::Stop { name }) => cmd_stop(&cfg, &backend, &name),
+        None => run_workspace_tui(cfg, backend),
     }
 }
 
-fn run_workspace_tui(mut cfg: Config, mut tmux: Tmux) -> Result<()> {
+fn run_workspace_tui(mut cfg: Config, mut backend: Backend) -> Result<()> {
     loop {
-        let Some(next_path) = cmd_tui(&cfg, tmux)? else {
+        let Some(next_path) = cmd_tui(&cfg, backend)? else {
             return Ok(());
         };
         let mut next_cfg = config::load(&next_path)?;
@@ -158,20 +166,20 @@ fn run_workspace_tui(mut cfg: Config, mut tmux: Tmux) -> Result<()> {
             next_cfg.apply_profile(profile)?;
         }
         workspaces::register(&next_path);
-        tmux = Tmux::new(next_cfg.socket.clone());
+        backend = Backend::new(next_cfg.socket.clone());
         cfg = next_cfg;
     }
 }
 
-fn cmd_up(cfg: &Config, tmux: &Tmux) -> Result<()> {
-    if let Some(w) = tmux.version_warning()? {
+fn cmd_up(cfg: &Config, backend: &Backend) -> Result<()> {
+    if let Some(w) = backend.version_warning()? {
         eprintln!("{w}");
     }
-    let rec = tmux::reconcile(tmux, cfg)?;
+    let rec = backend::reconcile(backend, cfg)?;
     for w in &rec.warnings {
         eprintln!("warning: {w}");
     }
-    let panes = tmux.poll_panes(&cfg.session)?;
+    let panes = backend.poll_panes(&cfg.session)?;
     let mut started = vec![false; cfg.services.len()];
     let mut failed = vec![false; cfg.services.len()];
     for (i, svc) in cfg.services.iter().enumerate() {
@@ -188,7 +196,14 @@ fn cmd_up(cfg: &Config, tmux: &Tmux) -> Result<()> {
         }
         if let Some((_, pane)) = &rec.ids[i] {
             let cwd = svc.cwd.to_string_lossy();
-            match tmux::start_tracked_service(tmux, &cfg.session, &svc.name, &cwd, &svc.cmd, pane) {
+            match backend::start_tracked_service(
+                backend,
+                &cfg.session,
+                &svc.name,
+                &cwd,
+                &svc.cmd,
+                pane,
+            ) {
                 Ok(()) => started[i] = true,
                 Err(e) => {
                     failed[i] = true;
@@ -217,8 +232,8 @@ fn cmd_up(cfg: &Config, tmux: &Tmux) -> Result<()> {
     Ok(())
 }
 
-fn cmd_down(cfg: &Config, tmux: &Tmux) -> Result<()> {
-    tmux.kill_session(&cfg.session)
+fn cmd_down(cfg: &Config, backend: &Backend) -> Result<()> {
+    backend.kill_session(&cfg.session)
 }
 
 fn find_service<'a>(cfg: &'a Config, name: &str) -> Result<&'a tux::config::ServiceCfg> {
@@ -256,9 +271,9 @@ fn json_str(s: &str) -> String {
     out
 }
 
-fn cmd_status(cfg: &Config, tmux: &Tmux, json: bool) -> Result<()> {
-    let panes = if tmux.has_session(&cfg.session)? {
-        Some(tmux.poll_panes(&cfg.session)?)
+fn cmd_status(cfg: &Config, backend: &Backend, json: bool) -> Result<()> {
+    let panes = if backend.has_session(&cfg.session)? {
+        Some(backend.poll_panes(&cfg.session)?)
     } else {
         None
     };
@@ -273,8 +288,8 @@ fn cmd_status(cfg: &Config, tmux: &Tmux, json: bool) -> Result<()> {
             (Some(_), None) => ServiceState::Missing,
         };
         if matches!(state, ServiceState::Idle) {
-            let path = tmux::exit_status_path(tmux, &cfg.session, &svc.name);
-            if let Some(code) = tmux::read_exit_status(&path) {
+            let path = backend::exit_status_path(backend, &cfg.session, &svc.name);
+            if let Some(code) = backend::read_exit_status(&path) {
                 state = state::state_from_exit(code);
             }
         }
@@ -302,7 +317,7 @@ fn cmd_status(cfg: &Config, tmux: &Tmux, json: bool) -> Result<()> {
                 out.push_str(&format!(",\"pane\":{}", json_str(&o.pane_id)));
             }
             if let Some(log_dir) = &cfg.log_dir {
-                let path = tmux::service_log_path(log_dir, &cfg.session, &svc.name);
+                let path = backend::service_log_path(log_dir, &cfg.session, &svc.name);
                 out.push_str(&format!(",\"log\":{}", json_str(&path.to_string_lossy())));
             }
             out.push('}');
@@ -322,9 +337,9 @@ fn cmd_status(cfg: &Config, tmux: &Tmux, json: bool) -> Result<()> {
     Ok(())
 }
 
-fn cmd_attach(cfg: &Config, tmux: &Tmux, name: &str) -> Result<()> {
+fn cmd_attach(cfg: &Config, backend: &Backend, name: &str) -> Result<()> {
     find_service(cfg, name)?;
-    let rec = tmux::reconcile(tmux, cfg)?;
+    let rec = backend::reconcile(backend, cfg)?;
     for w in &rec.warnings {
         eprintln!("warning: {w}");
     }
@@ -336,14 +351,14 @@ fn cmd_attach(cfg: &Config, tmux: &Tmux, name: &str) -> Result<()> {
     let (window_id, _) = rec.ids[idx]
         .clone()
         .ok_or_else(|| anyhow::anyhow!("service {name:?} has no window"))?;
-    tmux.select_window(&window_id)?;
-    tmux.resize_window_auto(&window_id)?;
-    tmux.attach(&cfg.session)
+    backend.select_window(&window_id)?;
+    backend.resize_window_auto(&window_id)?;
+    backend.attach(&cfg.session)
 }
 
-fn cmd_start(cfg: &Config, tmux: &Tmux, name: &str) -> Result<()> {
+fn cmd_start(cfg: &Config, backend: &Backend, name: &str) -> Result<()> {
     let svc = find_service(cfg, name)?;
-    let rec = tmux::reconcile(tmux, cfg)?;
+    let rec = backend::reconcile(backend, cfg)?;
     let idx = cfg
         .services
         .iter()
@@ -353,14 +368,14 @@ fn cmd_start(cfg: &Config, tmux: &Tmux, name: &str) -> Result<()> {
         .clone()
         .ok_or_else(|| anyhow::anyhow!("service {name:?} has no window"))?;
     let cwd = svc.cwd.to_string_lossy();
-    tmux::start_tracked_service(tmux, &cfg.session, &svc.name, &cwd, &svc.cmd, &pane)?;
+    backend::start_tracked_service(backend, &cfg.session, &svc.name, &cwd, &svc.cmd, &pane)?;
     println!("{}: start sent", svc.name);
     Ok(())
 }
 
-fn cmd_stop(cfg: &Config, tmux: &Tmux, name: &str) -> Result<()> {
+fn cmd_stop(cfg: &Config, backend: &Backend, name: &str) -> Result<()> {
     let svc = find_service(cfg, name)?;
-    let rec = tmux::reconcile(tmux, cfg)?;
+    let rec = backend::reconcile(backend, cfg)?;
     for w in &rec.warnings {
         eprintln!("warning: {w}");
     }
@@ -372,7 +387,7 @@ fn cmd_stop(cfg: &Config, tmux: &Tmux, name: &str) -> Result<()> {
     let (window_id, pane_id) = rec.ids[idx]
         .clone()
         .ok_or_else(|| anyhow::anyhow!("service {name:?} has no window"))?;
-    let panes = tmux.poll_panes(&cfg.session)?;
+    let panes = backend.poll_panes(&cfg.session)?;
     let obs = panes
         .iter()
         .find(|p| p.window_id == window_id && p.pane_id == pane_id)
@@ -380,8 +395,8 @@ fn cmd_stop(cfg: &Config, tmux: &Tmux, name: &str) -> Result<()> {
     let observed = state::classify(obs);
     let observed = if matches!(observed, ServiceState::Idle | ServiceState::Missing) {
         let fallback = observed;
-        let path = tmux::exit_status_path(tmux, &cfg.session, &svc.name);
-        tmux::read_exit_status(&path)
+        let path = backend::exit_status_path(backend, &cfg.session, &svc.name);
+        backend::read_exit_status(&path)
             .map(state::state_from_exit)
             .unwrap_or(fallback)
     } else {
@@ -389,7 +404,7 @@ fn cmd_stop(cfg: &Config, tmux: &Tmux, name: &str) -> Result<()> {
     };
     match observed {
         ServiceState::Running(_) => {
-            tmux.send_key(&pane_id, "C-c")?;
+            backend.send_key(&pane_id, "C-c")?;
             println!("{}: stop sent", svc.name);
         }
         ServiceState::Crashed(code) => println!("{}: already stopped (exit {code})", svc.name),
@@ -600,19 +615,19 @@ fn install_panic_hook() {
     }));
 }
 
-fn cmd_tui(cfg: &Config, tmux: Tmux) -> Result<Option<PathBuf>> {
+fn cmd_tui(cfg: &Config, backend: Backend) -> Result<Option<PathBuf>> {
     let mut initial_msgs: Vec<String> = Vec::new();
-    if let Some(w) = tmux.version_warning()? {
+    if let Some(w) = backend.version_warning()? {
         initial_msgs.push(w);
     }
-    let rec = tmux::reconcile(&tmux, cfg)?;
+    let rec = backend::reconcile(&backend, cfg)?;
     initial_msgs.extend(rec.warnings.iter().cloned());
     for (i, svc) in cfg.services.iter().enumerate() {
         if rec.created[i] && svc.autostart {
             if let Some((_, pane)) = &rec.ids[i] {
                 let cwd = svc.cwd.to_string_lossy();
-                if let Err(e) = tmux::start_tracked_service(
-                    &tmux,
+                if let Err(e) = backend::start_tracked_service(
+                    &backend,
                     &cfg.session,
                     &svc.name,
                     &cwd,
@@ -627,7 +642,7 @@ fn cmd_tui(cfg: &Config, tmux: Tmux) -> Result<Option<PathBuf>> {
     let (tx_cmd, rx_cmd) = mpsc::channel::<PollCmd>();
     let (tx_msg, rx_msg) = mpsc::channel::<PollMsg>();
     let poller_handle = poller::spawn(
-        tmux.clone(),
+        backend.clone(),
         cfg.session.clone(),
         cfg.preview_lines,
         rx_cmd,
@@ -639,7 +654,7 @@ fn cmd_tui(cfg: &Config, tmux: Tmux) -> Result<Option<PathBuf>> {
     let res = run_tui_loop(
         &mut terminal,
         cfg,
-        tmux.clone(),
+        backend.clone(),
         rec.ids,
         tx_cmd,
         rx_msg,
@@ -654,14 +669,14 @@ fn cmd_tui(cfg: &Config, tmux: Tmux) -> Result<Option<PathBuf>> {
 fn run_tui_loop(
     terminal: &mut Term,
     cfg: &Config,
-    tmux: Tmux,
+    backend: Backend,
     ids: Vec<Option<(String, String)>>,
     tx_cmd: Sender<PollCmd>,
     rx_msg: mpsc::Receiver<PollMsg>,
     initial_msgs: Vec<String>,
 ) -> Result<Option<PathBuf>> {
     let first_msg = initial_msgs.first().cloned();
-    let mut app = App::new(cfg, ids, tmux, tx_cmd.clone(), first_msg);
+    let mut app = App::new(cfg, ids, backend, tx_cmd.clone(), first_msg);
     for msg in initial_msgs.into_iter().skip(1) {
         app.queue_msg(msg);
     }
@@ -756,7 +771,7 @@ fn handle_external_edit(
             let ctx = ValidationContext {
                 active_profile: app.active_profile.clone(),
                 session: Some(app.session.clone()),
-                socket: app.tmux.socket.clone(),
+                socket: app.backend.socket.clone(),
             };
             let outcome = external_editor::finish(session, &ctx);
             app.apply_external_edit(outcome);
@@ -827,7 +842,7 @@ mod tests {
         App::new(
             &cfg,
             vec![None, None],
-            Tmux::new(cfg.socket.clone()),
+            Backend::new(cfg.socket.clone()),
             tx,
             None,
         )

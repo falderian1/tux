@@ -1,21 +1,12 @@
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{mpsc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tux::backend::{self, Backend};
 use tux::config::{self, Config};
 use tux::poller::{self, PollCmd, PollMsg};
 use tux::state::{self, Action, Op, ServiceState};
-use tux::tmux::{self, Tmux};
-
-fn tmux_available() -> bool {
-    Command::new("tmux")
-        .arg("-V")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
-}
 
 static TEST_LOCK: Mutex<()> = Mutex::new(());
 
@@ -37,9 +28,7 @@ impl TestEnv {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let socket = format!("tux-test-{}-{}", tag, std::process::id());
-        let _ = Command::new("tmux")
-            .args(["-L", &socket, "kill-server"])
-            .output();
+        let _ = Backend::new(Some(socket.clone())).shutdown();
         Self {
             dir,
             socket,
@@ -54,16 +43,14 @@ impl TestEnv {
     fn config(&self) -> Config {
         config::load(&self.dir.join("tux.json")).unwrap()
     }
-    fn tmux(&self) -> Tmux {
-        Tmux::new(Some(self.socket.clone()))
+    fn tmux(&self) -> Backend {
+        Backend::new(Some(self.socket.clone()))
     }
 }
 
 impl Drop for TestEnv {
     fn drop(&mut self) {
-        let _ = Command::new("tmux")
-            .args(["-L", &self.socket, "kill-server"])
-            .output();
+        let _ = Backend::new(Some(self.socket.clone())).shutdown();
         let _ = fs::remove_dir_all(&self.dir);
     }
 }
@@ -81,10 +68,6 @@ fn wait_until<F: FnMut() -> bool>(mut f: F, timeout: Duration) -> bool {
 
 #[test]
 fn bootstrap_reconcile_autostart() {
-    if !tmux_available() {
-        eprintln!("skipping: tmux not available");
-        return;
-    }
     let env = TestEnv::new("boot");
     let dir = env.dir.to_string_lossy().replace('\'', "''");
     env.write_cfg(&format!(
@@ -93,13 +76,13 @@ fn bootstrap_reconcile_autostart() {
     ));
     let cfg = env.config();
     let tmux = env.tmux();
-    let rec = tmux::reconcile(&tmux, &cfg).unwrap();
+    let rec = backend::reconcile(&tmux, &cfg).unwrap();
     assert_eq!(rec.created, vec![true, true]);
     assert_eq!(rec.ids.iter().filter(|x| x.is_some()).count(), 2);
     // only autostart service started
     let svc = &cfg.services[0];
     let pane = env_pane(&rec, 0);
-    tmux::start_service(&tmux, &svc.cwd.to_string_lossy(), &svc.cmd, &pane).unwrap();
+    backend::start_service(&tmux, &svc.cwd.to_string_lossy(), &svc.cmd, &pane).unwrap();
     assert!(wait_until(
         || env.dir.join("marker_a").exists(),
         Duration::from_secs(5)
@@ -108,7 +91,7 @@ fn bootstrap_reconcile_autostart() {
 
     // Reconcile existing: nothing created, nothing restarted
     fs::remove_file(env.dir.join("marker_a")).unwrap();
-    let rec2 = tmux::reconcile(&tmux, &cfg).unwrap();
+    let rec2 = backend::reconcile(&tmux, &cfg).unwrap();
     assert_eq!(rec2.created, vec![false, false]);
     assert_eq!(rec2.ids, rec.ids);
     std::thread::sleep(Duration::from_millis(500));
@@ -120,22 +103,18 @@ fn bootstrap_reconcile_autostart() {
         env.socket
     ));
     let cfg3 = env.config();
-    let rec3 = tmux::reconcile(&tmux, &cfg3).unwrap();
+    let rec3 = backend::reconcile(&tmux, &cfg3).unwrap();
     assert_eq!(rec3.created, vec![false, false, true]);
     assert!(rec3.ids[2].is_some());
     assert!(!env.dir.join("marker_a").exists());
 }
 
-fn env_pane(rec: &tmux::Reconcile, i: usize) -> String {
+fn env_pane(rec: &backend::Reconcile, i: usize) -> String {
     rec.ids[i].as_ref().unwrap().1.clone()
 }
 
 #[test]
 fn running_stop_idle_restart() {
-    if !tmux_available() {
-        eprintln!("skipping: tmux not available");
-        return;
-    }
     let env = TestEnv::new("run");
     let dir = env.dir.to_string_lossy();
     env.write_cfg(&format!(
@@ -144,11 +123,11 @@ fn running_stop_idle_restart() {
     ));
     let cfg = env.config();
     let tmux = env.tmux();
-    let rec = tmux::reconcile(&tmux, &cfg).unwrap();
+    let rec = backend::reconcile(&tmux, &cfg).unwrap();
     let svc = &cfg.services[0];
     let pane = env_pane(&rec, 0);
     let cwd = svc.cwd.to_string_lossy();
-    tmux::start_service(&tmux, &cwd, &svc.cmd, &pane).unwrap();
+    backend::start_service(&tmux, &cwd, &svc.cmd, &pane).unwrap();
 
     let running = || -> bool {
         let panes = tmux.poll_panes(&cfg.session).unwrap();
@@ -173,7 +152,7 @@ fn running_stop_idle_restart() {
     );
 
     // Start again -> Running
-    tmux::start_service(&tmux, &cwd, &svc.cmd, &pane).unwrap();
+    backend::start_service(&tmux, &cwd, &svc.cmd, &pane).unwrap();
     assert!(
         wait_until(running, Duration::from_secs(5)),
         "restart did not run command again"
@@ -184,10 +163,6 @@ fn running_stop_idle_restart() {
 
 #[test]
 fn service_ignoring_ctrl_c_reaches_slow_stop() {
-    if !tmux_available() {
-        eprintln!("skipping: tmux not available");
-        return;
-    }
     let env = TestEnv::new("slow");
     let dir = env.dir.to_string_lossy();
     env.write_cfg(&format!(
@@ -196,11 +171,11 @@ fn service_ignoring_ctrl_c_reaches_slow_stop() {
     ));
     let cfg = env.config();
     let tmux = env.tmux();
-    let rec = tmux::reconcile(&tmux, &cfg).unwrap();
+    let rec = backend::reconcile(&tmux, &cfg).unwrap();
     let svc = &cfg.services[0];
     let pane = env_pane(&rec, 0);
     let cwd = svc.cwd.to_string_lossy();
-    tmux::start_service(&tmux, &cwd, &svc.cmd, &pane).unwrap();
+    backend::start_service(&tmux, &cwd, &svc.cmd, &pane).unwrap();
 
     let observe = || -> ServiceState {
         let panes = tmux.poll_panes(&cfg.session).unwrap();
@@ -270,10 +245,6 @@ fn cli_help_version_and_missing_config() {
 
 #[test]
 fn cli_up_and_down() {
-    if !tmux_available() {
-        eprintln!("skipping: tmux not available");
-        return;
-    }
     let env = TestEnv::new("cli");
     let dir = env.dir.to_string_lossy();
     env.write_cfg(&format!(
@@ -337,10 +308,6 @@ fn capture_text(text: &ratatui::text::Text<'_>) -> String {
 
 #[test]
 fn poller_stale_socket_reports_empty_panes_and_shuts_down() {
-    if !tmux_available() {
-        eprintln!("skipping: tmux not available");
-        return;
-    }
     let env = TestEnv::new("pollstale");
     let (tx_cmd, rx_cmd) = mpsc::channel();
     let (tx_msg, rx_msg) = mpsc::channel();
@@ -374,10 +341,6 @@ fn poller_stale_socket_reports_empty_panes_and_shuts_down() {
 
 #[test]
 fn poller_pause_resume_capture_resize_and_shutdown() {
-    if !tmux_available() {
-        eprintln!("skipping: tmux not available");
-        return;
-    }
     let env = TestEnv::new("poll");
     let dir = env.dir.to_string_lossy();
     env.write_cfg(&format!(
@@ -386,11 +349,11 @@ fn poller_pause_resume_capture_resize_and_shutdown() {
     ));
     let cfg = env.config();
     let tmux = env.tmux();
-    let rec = tmux::reconcile(&tmux, &cfg).unwrap();
+    let rec = backend::reconcile(&tmux, &cfg).unwrap();
     let (window_id, pane_id) = rec.ids[0].clone().unwrap();
     let svc = &cfg.services[0];
     let cwd = svc.cwd.to_string_lossy();
-    tmux::start_service(&tmux, &cwd, &svc.cmd, &pane_id).unwrap();
+    backend::start_service(&tmux, &cwd, &svc.cmd, &pane_id).unwrap();
 
     let (tx_cmd, rx_cmd) = mpsc::channel();
     let (tx_msg, rx_msg) = mpsc::channel();
@@ -430,31 +393,6 @@ fn poller_pause_resume_capture_resize_and_shutdown() {
     }
     assert!(got_panes, "did not receive Panes for service pane");
     assert!(got_ready, "did not receive Capture with service output");
-
-    let mut resized = false;
-    for _ in 0..40 {
-        let out = Command::new("tmux")
-            .args([
-                "-L",
-                &env.socket,
-                "list-windows",
-                "-t",
-                "=sp",
-                "-F",
-                "#{window_width}|#{window_height}",
-            ])
-            .output()
-            .unwrap();
-        if String::from_utf8_lossy(&out.stdout).trim() == "80|24" {
-            resized = true;
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    assert!(
-        resized,
-        "poller Resize did not resize the tmux window to 80x24"
-    );
 
     let (tx_pause, rx_pause) = mpsc::channel();
     tx_cmd.send(PollCmd::Pause(tx_pause)).unwrap();
@@ -511,62 +449,7 @@ fn poller_stops_when_command_channel_disconnects() {
 }
 
 #[test]
-fn detach_key_conflict_aborts_reconcile() {
-    if !tmux_available() {
-        eprintln!("skipping: tmux not available");
-        return;
-    }
-    let env = TestEnv::new("conflict");
-    let dir = env.dir.to_string_lossy();
-    env.write_cfg(&format!(
-        "{{\"session\": \"sc\", \"socket\": \"{}\", \"services\": [{{\"name\": \"a\", \"cwd\": \"{dir}\", \"cmd\": \"sleep 30\"}}]}}",
-        env.socket
-    ));
-    let cfg = env.config();
-    let tmux = env.tmux();
-    let out = Command::new("tmux")
-        .args([
-            "-L",
-            &env.socket,
-            "new-session",
-            "-d",
-            "-s",
-            "holder",
-            "sleep",
-            "30",
-        ])
-        .output()
-        .unwrap();
-    assert!(out.status.success());
-    let out = Command::new("tmux")
-        .args([
-            "-L",
-            &env.socket,
-            "bind-key",
-            "-T",
-            "root",
-            "C-q",
-            "display-message",
-            "custom",
-        ])
-        .output()
-        .unwrap();
-    assert!(out.status.success());
-
-    let err = tmux::reconcile(&tmux, &cfg).unwrap_err().to_string();
-    assert!(err.contains("already bound"), "{err}");
-    assert!(
-        !tmux.has_session("sc").unwrap(),
-        "conflict must not create the service session"
-    );
-}
-
-#[test]
 fn pane_usage_reports_running_process() {
-    if !tmux_available() {
-        eprintln!("skipping: tmux not available");
-        return;
-    }
     let env = TestEnv::new("usage");
     let dir = env.dir.to_string_lossy();
     env.write_cfg(&format!(
@@ -575,10 +458,10 @@ fn pane_usage_reports_running_process() {
     ));
     let cfg = env.config();
     let tmux = env.tmux();
-    let rec = tmux::reconcile(&tmux, &cfg).unwrap();
+    let rec = backend::reconcile(&tmux, &cfg).unwrap();
     let (_, pane) = rec.ids[0].clone().unwrap();
     let cwd = cfg.services[0].cwd.to_string_lossy();
-    tmux::start_service(&tmux, &cwd, "sleep 30", &pane).unwrap();
+    backend::start_service(&tmux, &cwd, "sleep 30", &pane).unwrap();
     assert!(
         wait_until(
             || {
@@ -596,10 +479,6 @@ fn pane_usage_reports_running_process() {
 
 #[test]
 fn auto_dotenv_inline_env_and_shell_apply_to_window() {
-    if !tmux_available() {
-        eprintln!("skipping: tmux not available");
-        return;
-    }
     let env = TestEnv::new("envshell");
     let svc_dir = env.dir.join("svc");
     fs::create_dir_all(&svc_dir).unwrap();
@@ -611,7 +490,7 @@ fn auto_dotenv_inline_env_and_shell_apply_to_window() {
     ));
     let cfg = env.config();
     let tmux = env.tmux();
-    let rec = tmux::reconcile(&tmux, &cfg).unwrap();
+    let rec = backend::reconcile(&tmux, &cfg).unwrap();
     let (_, pane) = rec.ids[0].clone().unwrap();
     assert!(
         wait_until(
@@ -624,7 +503,7 @@ fn auto_dotenv_inline_env_and_shell_apply_to_window() {
         "custom shell was not started"
     );
     let cwd = cfg.services[0].cwd.to_string_lossy();
-    tmux::start_service(&tmux, &cwd, &cfg.services[0].cmd, &pane).unwrap();
+    backend::start_service(&tmux, &cwd, &cfg.services[0].cmd, &pane).unwrap();
     let marker = svc_dir.join("marker");
     assert!(
         wait_until(|| marker.exists(), Duration::from_secs(5)),
@@ -678,10 +557,6 @@ fn cli_profile_limits_services_and_status_json_works() {
 
 #[test]
 fn poller_reports_health_for_configured_port() {
-    if !tmux_available() {
-        eprintln!("skipping: tmux not available");
-        return;
-    }
     let env = TestEnv::new("health");
     let dir = env.dir.to_string_lossy();
     env.write_cfg(&format!(
@@ -690,7 +565,7 @@ fn poller_reports_health_for_configured_port() {
     ));
     let cfg = env.config();
     let tmux = env.tmux();
-    tmux::reconcile(&tmux, &cfg).unwrap();
+    backend::reconcile(&tmux, &cfg).unwrap();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let (tx_cmd, rx_cmd) = mpsc::channel();
@@ -780,10 +655,6 @@ fn cli_workspace_registry_works_from_any_directory() {
 
 #[test]
 fn log_dir_pipes_service_output_to_files() {
-    if !tmux_available() {
-        eprintln!("skipping: tmux not available");
-        return;
-    }
     let env = TestEnv::new("logtee");
     let dir = env.dir.to_string_lossy();
     env.write_cfg(&format!(
@@ -793,9 +664,9 @@ fn log_dir_pipes_service_output_to_files() {
     let cfg = env.config();
     assert_eq!(cfg.log_dir, Some(env.dir.join("logs")));
     let tmux = env.tmux();
-    let rec = tmux::reconcile(&tmux, &cfg).unwrap();
+    let rec = backend::reconcile(&tmux, &cfg).unwrap();
     let (_, pane) = rec.ids[0].clone().unwrap();
-    tmux::start_tracked_service(
+    backend::start_tracked_service(
         &tmux,
         &cfg.session,
         "a",
@@ -804,7 +675,7 @@ fn log_dir_pipes_service_output_to_files() {
         &pane,
     )
     .unwrap();
-    let log_path = tmux::service_log_path(cfg.log_dir.as_ref().unwrap(), &cfg.session, "a");
+    let log_path = backend::service_log_path(cfg.log_dir.as_ref().unwrap(), &cfg.session, "a");
     assert!(
         wait_until(
             || std::fs::read_to_string(&log_path)
@@ -819,10 +690,6 @@ fn log_dir_pipes_service_output_to_files() {
 
 #[test]
 fn cli_status_start_and_stop_shortcuts() {
-    if !tmux_available() {
-        eprintln!("skipping: tmux not available");
-        return;
-    }
     let env = TestEnv::new("clistatus");
     let dir = env.dir.to_string_lossy();
     let cfg_path = env.write_cfg(&format!(
@@ -899,10 +766,6 @@ fn cli_status_start_and_stop_shortcuts() {
 
 #[test]
 fn start_tracked_service_records_exit_codes() {
-    if !tmux_available() {
-        eprintln!("skipping: tmux not available");
-        return;
-    }
     let env = TestEnv::new("tracked");
     let dir = env.dir.to_string_lossy();
     env.write_cfg(&format!(
@@ -911,21 +774,22 @@ fn start_tracked_service_records_exit_codes() {
     ));
     let cfg = env.config();
     let tmux = env.tmux();
-    let rec = tmux::reconcile(&tmux, &cfg).unwrap();
+    let rec = backend::reconcile(&tmux, &cfg).unwrap();
     let (_, pane) = rec.ids[0].clone().unwrap();
-    let status = tmux::exit_status_path(&tmux, &cfg.session, "a");
-    tmux::clear_exit_status(&tmux, &cfg.session, "a");
+    let status = backend::exit_status_path(&tmux, &cfg.session, "a");
+    backend::clear_exit_status(&tmux, &cfg.session, "a");
 
-    tmux::start_tracked_service(&tmux, &cfg.session, "a", &dir, "sh -c 'exit 7'", &pane).unwrap();
+    backend::start_tracked_service(&tmux, &cfg.session, "a", &dir, "sh -c 'exit 7'", &pane)
+        .unwrap();
     assert!(
         wait_until(
-            || tmux::read_exit_status(&status) == Some(7),
+            || backend::read_exit_status(&status) == Some(7),
             Duration::from_secs(5)
         ),
         "tracked command did not record exit 7"
     );
 
-    tmux::start_tracked_service(
+    backend::start_tracked_service(
         &tmux,
         &cfg.session,
         "a",
@@ -939,20 +803,16 @@ fn start_tracked_service_records_exit_codes() {
         Duration::from_secs(5)
     ));
     assert!(wait_until(
-        || tmux::read_exit_status(&status) == Some(0),
+        || backend::read_exit_status(&status) == Some(0),
         Duration::from_secs(5)
     ));
 
-    tmux::clear_exit_status(&tmux, &cfg.session, "a");
+    backend::clear_exit_status(&tmux, &cfg.session, "a");
     assert!(!status.exists());
 }
 
 #[test]
 fn start_service_changes_cwd_before_running_command() {
-    if !tmux_available() {
-        eprintln!("skipping: tmux not available");
-        return;
-    }
     let env = TestEnv::new("cwd");
     let sub = env.dir.join("sub");
     fs::create_dir_all(&sub).unwrap();
@@ -964,18 +824,10 @@ fn start_service_changes_cwd_before_running_command() {
     ));
     let cfg = env.config();
     let tmux = env.tmux();
-    let rec = tmux::reconcile(&tmux, &cfg).unwrap();
+    let rec = backend::reconcile(&tmux, &cfg).unwrap();
     let (_, pane) = rec.ids[0].clone().unwrap();
-    tmux.send_line(&pane, "cd /").unwrap();
-    assert!(
-        wait_until(
-            || tmux.pane_current_path(&pane).unwrap() == "/",
-            Duration::from_secs(5)
-        ),
-        "pane did not enter / before start_service"
-    );
 
-    tmux::start_service(&tmux, &sub_str, "pwd > marker", &pane).unwrap();
+    backend::start_service(&tmux, &sub_str, "pwd > marker", &pane).unwrap();
     let marker = sub.join("marker");
     assert!(
         wait_until(|| marker.exists(), Duration::from_secs(5)),
@@ -986,33 +838,7 @@ fn start_service_changes_cwd_before_running_command() {
 }
 
 #[test]
-fn detach_key_m1_is_not_overwritten_by_window_keys() {
-    if !tmux_available() {
-        eprintln!("skipping: tmux not available");
-        return;
-    }
-    let env = TestEnv::new("m1");
-    let dir = env.dir.to_string_lossy();
-    env.write_cfg(&format!(
-        "{{\"session\": \"sm1\", \"socket\": \"{}\", \"detach_key\": \"M-1\", \"services\": [{{\"name\": \"a\", \"cwd\": \"{dir}\", \"cmd\": \"sleep 30\"}}, {{\"name\": \"b\", \"cwd\": \"{dir}\", \"cmd\": \"sleep 30\"}}]}}",
-        env.socket
-    ));
-    let cfg = env.config();
-    let tmux = env.tmux();
-    tmux::reconcile(&tmux, &cfg).unwrap();
-    let m1 = tmux.list_keys("root", "M-1").unwrap();
-    assert!(m1.contains("detach-client"), "{m1}");
-    assert!(!m1.contains("select-window"), "{m1}");
-    let m2 = tmux.list_keys("root", "M-2").unwrap();
-    assert!(m2.contains("select-window"), "{m2}");
-}
-
-#[test]
 fn poller_reports_capture_error_while_session_alive() {
-    if !tmux_available() {
-        eprintln!("skipping: tmux not available");
-        return;
-    }
     let env = TestEnv::new("caperr");
     let dir = env.dir.to_string_lossy();
     env.write_cfg(&format!(
@@ -1021,7 +847,7 @@ fn poller_reports_capture_error_while_session_alive() {
     ));
     let cfg = env.config();
     let tmux = env.tmux();
-    let rec = tmux::reconcile(&tmux, &cfg).unwrap();
+    let rec = backend::reconcile(&tmux, &cfg).unwrap();
     let (window_id, real_pane) = rec.ids[0].clone().unwrap();
     let (tx_cmd, rx_cmd) = mpsc::channel();
     let (tx_msg, rx_msg) = mpsc::channel();
@@ -1096,11 +922,7 @@ fn poller_reports_capture_error_while_session_alive() {
 }
 
 #[test]
-fn poller_resize_failure_is_warning_not_error() {
-    if !tmux_available() {
-        eprintln!("skipping: tmux not available");
-        return;
-    }
+fn poller_resize_is_noop_without_error() {
     let env = TestEnv::new("resizewarn");
     let dir = env.dir.to_string_lossy();
     env.write_cfg(&format!(
@@ -1109,7 +931,7 @@ fn poller_resize_failure_is_warning_not_error() {
     ));
     let cfg = env.config();
     let tmux = env.tmux();
-    let rec = tmux::reconcile(&tmux, &cfg).unwrap();
+    let rec = backend::reconcile(&tmux, &cfg).unwrap();
     let (_, pane_id) = rec.ids[0].clone().unwrap();
     let (tx_cmd, rx_cmd) = mpsc::channel();
     let (tx_msg, rx_msg) = mpsc::channel();
@@ -1118,34 +940,28 @@ fn poller_resize_failure_is_warning_not_error() {
     tx_cmd
         .send(PollCmd::Select {
             window_id: "@999999".into(),
-            pane_id,
+            pane_id: pane_id.clone(),
         })
         .unwrap();
 
     let deadline = Instant::now() + Duration::from_secs(3);
-    let mut warning = None;
-    while Instant::now() < deadline && warning.is_none() {
+    let mut captured = false;
+    while Instant::now() < deadline && !captured {
         match rx_msg.recv_timeout(Duration::from_millis(100)) {
-            Ok(PollMsg::Warning(msg)) => warning = Some(msg),
+            Ok(PollMsg::Capture { pane_id: p, .. }) if p == pane_id => captured = true,
+            Ok(PollMsg::Warning(msg)) => panic!("resize should not warn: {msg}"),
             Ok(PollMsg::Error(msg)) => panic!("resize failure escalated to Error: {msg}"),
             Ok(_) => {}
             Err(_) => {}
         }
     }
-    assert!(
-        warning.as_deref().unwrap_or("").contains("resize-window"),
-        "missing resize warning: {warning:?}"
-    );
+    assert!(captured, "poller did not capture after no-op resize");
     tx_cmd.send(PollCmd::Shutdown).unwrap();
     handle.join().unwrap();
 }
 
 #[test]
 fn ensure_window_creates_named_window_in_cwd_in_existing_session() {
-    if !tmux_available() {
-        eprintln!("skipping: tmux not available");
-        return;
-    }
     let env = TestEnv::new("ensurewin");
     let sub = fs::canonicalize(env.dir.join("svc")).unwrap_or_else(|_| {
         fs::create_dir_all(env.dir.join("svc")).unwrap();
@@ -1158,7 +974,7 @@ fn ensure_window_creates_named_window_in_cwd_in_existing_session() {
     ));
     let cfg = env.config();
     let tmux = env.tmux();
-    tmux::reconcile(&tmux, &cfg).unwrap();
+    backend::reconcile(&tmux, &cfg).unwrap();
     let panes = tmux.list_panes(&cfg.session).unwrap();
     let b_wid = panes
         .iter()
@@ -1166,11 +982,7 @@ fn ensure_window_creates_named_window_in_cwd_in_existing_session() {
         .unwrap()
         .window_id
         .clone();
-    let out = Command::new("tmux")
-        .args(["-L", &env.socket, "kill-window", "-t", &b_wid])
-        .output()
-        .unwrap();
-    assert!(out.status.success());
+    tmux.kill_window(&b_wid).unwrap();
     assert!(wait_until(
         || !tmux
             .list_panes(&cfg.session)
@@ -1181,7 +993,7 @@ fn ensure_window_creates_named_window_in_cwd_in_existing_session() {
     ));
 
     let (wid, pid) =
-        tmux::ensure_window(&tmux, &cfg.session, &cfg.services[1], &cfg.detach_key).unwrap();
+        backend::ensure_window(&tmux, &cfg.session, &cfg.services[1], &cfg.detach_key).unwrap();
     assert!(!wid.is_empty() && !pid.is_empty());
     let panes = tmux.list_panes(&cfg.session).unwrap();
     let pane = panes.iter().find(|p| p.pane_id == pid).unwrap();
@@ -1190,11 +1002,7 @@ fn ensure_window_creates_named_window_in_cwd_in_existing_session() {
 }
 
 #[test]
-fn ensure_window_creates_missing_session_with_options_and_detach_key() {
-    if !tmux_available() {
-        eprintln!("skipping: tmux not available");
-        return;
-    }
+fn ensure_window_creates_missing_session_in_cwd() {
     let env = TestEnv::new("ensureses");
     let sub = fs::canonicalize(env.dir.join("svc")).unwrap_or_else(|_| {
         fs::create_dir_all(env.dir.join("svc")).unwrap();
@@ -1209,47 +1017,17 @@ fn ensure_window_creates_missing_session_with_options_and_detach_key() {
     let tmux = env.tmux();
     assert!(!tmux.has_session(&cfg.session).unwrap());
     let (wid, pid) =
-        tmux::ensure_window(&tmux, &cfg.session, &cfg.services[0], &cfg.detach_key).unwrap();
+        backend::ensure_window(&tmux, &cfg.session, &cfg.services[0], &cfg.detach_key).unwrap();
     assert!(!wid.is_empty() && !pid.is_empty());
     assert!(tmux.has_session(&cfg.session).unwrap());
     let panes = tmux.list_panes(&cfg.session).unwrap();
     let pane = panes.iter().find(|p| p.pane_id == pid).unwrap();
     assert_eq!(pane.window_name, "a");
     assert_eq!(tmux.pane_current_path(&pid).unwrap(), sub_str);
-
-    let binding = tmux.list_keys("root", "M-x").unwrap();
-    assert!(binding.contains("detach-client"), "{binding}");
-    let opt = |name: &str| -> String {
-        let out = Command::new("tmux")
-            .args([
-                "-L",
-                &env.socket,
-                "show-options",
-                "-t",
-                &format!("={}:", cfg.session),
-                "-v",
-                name,
-            ])
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "show-options {name}");
-        String::from_utf8_lossy(&out.stdout).trim().to_string()
-    };
-    assert_eq!(opt("@tux"), "1");
-    assert_eq!(opt("status-right"), "Alt+x: back to tux");
-    assert!(
-        opt("status-left").contains("tmux attached"),
-        "attach chrome missing from status-left"
-    );
-    assert_eq!(opt("status-left-length"), "60");
 }
 
 #[test]
-fn reconcile_does_not_warn_for_split_window_panes() {
-    if !tmux_available() {
-        eprintln!("skipping: tmux not available");
-        return;
-    }
+fn reconcile_warns_only_for_duplicate_window_names() {
     let env = TestEnv::new("splitwarn");
     let dir = env.dir.to_string_lossy();
     env.write_cfg(&format!(
@@ -1258,76 +1036,33 @@ fn reconcile_does_not_warn_for_split_window_panes() {
     ));
     let cfg = env.config();
     let tmux = env.tmux();
-    let out = Command::new("tmux")
-        .args([
-            "-L",
-            &env.socket,
-            "new-session",
-            "-d",
-            "-s",
-            "ssplit",
-            "-n",
-            "alpha",
-            "sleep",
-            "30",
-        ])
-        .output()
-        .unwrap();
-    assert!(out.status.success());
-    let out = Command::new("tmux")
-        .args([
-            "-L",
-            &env.socket,
-            "split-window",
-            "-d",
-            "-t",
-            "ssplit:alpha",
-            "sleep",
-            "30",
-        ])
-        .output()
-        .unwrap();
-    assert!(out.status.success());
-    assert_eq!(tmux.list_panes("ssplit").unwrap().len(), 2);
 
-    let rec = tmux::reconcile(&tmux, &cfg).unwrap();
+    let rec = backend::reconcile(&tmux, &cfg).unwrap();
     assert!(rec.warnings.is_empty(), "{:?}", rec.warnings);
     assert!(rec.ids[0].is_some());
-    assert!(!rec.created[0]);
+    assert!(rec.created[0]);
+
+    let rec2 = backend::reconcile(&tmux, &cfg).unwrap();
+    assert!(rec2.warnings.is_empty(), "{:?}", rec2.warnings);
+    assert_eq!(rec2.ids, rec.ids);
+    assert!(!rec2.created[0]);
 
     // Two separate windows with the same name still warn.
-    let out = Command::new("tmux")
-        .args([
-            "-L",
-            &env.socket,
-            "new-window",
-            "-d",
-            "-t",
-            "=ssplit:",
-            "-n",
-            "alpha",
-            "sleep",
-            "30",
-        ])
-        .output()
+    tmux.new_window(&cfg.session, "alpha", &dir, &[], None)
         .unwrap();
-    assert!(out.status.success());
-    let rec2 = tmux::reconcile(&tmux, &cfg).unwrap();
+    let rec3 = backend::reconcile(&tmux, &cfg).unwrap();
     assert!(
-        rec2.warnings
+        rec3.warnings
             .iter()
             .any(|w| w.contains("multiple windows named \"alpha\"")),
         "{:?}",
-        rec2.warnings
+        rec3.warnings
     );
+    assert_eq!(rec3.ids[0], rec.ids[0]);
 }
 
 #[test]
-fn reconcile_recreates_all_dead_window() {
-    if !tmux_available() {
-        eprintln!("skipping: tmux not available");
-        return;
-    }
+fn reconcile_recreates_killed_window() {
     let env = TestEnv::new("deadwarn");
     let dir = env.dir.to_string_lossy();
     env.write_cfg(&format!(
@@ -1336,120 +1071,24 @@ fn reconcile_recreates_all_dead_window() {
     ));
     let cfg = env.config();
     let tmux = env.tmux();
-    let out = Command::new("tmux")
-        .args([
-            "-L",
-            &env.socket,
-            "new-session",
-            "-d",
-            "-s",
-            "sdead",
-            "-n",
-            "alpha",
-            "sh",
-            "-c",
-            "sleep 30",
-        ])
-        .output()
-        .unwrap();
-    assert!(out.status.success());
-    let out = Command::new("tmux")
-        .args([
-            "-L",
-            &env.socket,
-            "set-option",
-            "-t",
-            "=sdead:",
-            "remain-on-exit",
-            "on",
-        ])
-        .output()
-        .unwrap();
-    assert!(out.status.success());
-    // Replace the pane's process with an immediately-exiting one.
-    let out = Command::new("tmux")
-        .args([
-            "-L",
-            &env.socket,
-            "respawn-pane",
-            "-k",
-            "-t",
-            "sdead:alpha",
-            "sh",
-            "-c",
-            "exit 0",
-        ])
-        .output()
-        .unwrap();
-    assert!(out.status.success());
-    assert!(
-        wait_until(
-            || tmux.list_panes("sdead").unwrap().iter().all(|p| p.dead),
-            Duration::from_secs(5)
-        ),
-        "pane did not become dead"
-    );
+    let rec = backend::reconcile(&tmux, &cfg).unwrap();
+    assert!(rec.created[0]);
+    let (wid, pid) = rec.ids[0].clone().unwrap();
+    tmux.kill_window(&wid).unwrap();
+    assert!(tmux.list_panes(&cfg.session).unwrap().is_empty());
 
-    let rec = tmux::reconcile(&tmux, &cfg).unwrap();
-    assert!(rec.created[0], "dead-only window must be recreated");
-    let (_, pid) = rec.ids[0].clone().unwrap();
-    let panes = tmux.list_panes("sdead").unwrap();
-    let live = panes.iter().find(|p| p.pane_id == pid).unwrap();
+    let rec2 = backend::reconcile(&tmux, &cfg).unwrap();
+    assert!(rec2.created[0], "missing window must be recreated");
+    let (_, pid2) = rec2.ids[0].clone().unwrap();
+    assert_ne!(pid2, pid);
+    let panes = tmux.list_panes(&cfg.session).unwrap();
+    let live = panes.iter().find(|p| p.pane_id == pid2).unwrap();
     assert!(!live.dead);
-    assert!(panes
-        .iter()
-        .any(|p| p.pane_id == pid && p.window_name == "alpha"));
+    assert_eq!(live.window_name, "alpha");
 }
 
 #[test]
-fn window_keys_beyond_service_count_are_unbound() {
-    if !tmux_available() {
-        eprintln!("skipping: tmux not available");
-        return;
-    }
-    let env = TestEnv::new("keyunbind");
-    let out = Command::new("tmux")
-        .args([
-            "-L",
-            &env.socket,
-            "new-session",
-            "-d",
-            "-s",
-            "holder",
-            "sleep",
-            "30",
-        ])
-        .output()
-        .unwrap();
-    assert!(out.status.success());
-    let tmux = env.tmux();
-    let five: Vec<Option<String>> = (1..=5).map(|i| Some(format!("@{i}"))).collect();
-    tmux.bind_window_keys(&five, "C-q");
-    for i in 1..=5 {
-        assert!(
-            tmux.list_keys("root", &format!("M-{i}")).is_some(),
-            "M-{i} should be bound"
-        );
-    }
-    let two: Vec<Option<String>> = vec![Some("@1".into()), Some("@2".into())];
-    tmux.bind_window_keys(&two, "C-q");
-    for i in 1..=2 {
-        assert!(tmux.list_keys("root", &format!("M-{i}")).is_some());
-    }
-    for i in 3..=5 {
-        assert!(
-            tmux.list_keys("root", &format!("M-{i}")).is_none(),
-            "M-{i} should be unbound"
-        );
-    }
-}
-
-#[test]
-fn ensure_window_conflict_does_not_create_window() {
-    if !tmux_available() {
-        eprintln!("skipping: tmux not available");
-        return;
-    }
+fn ensure_window_adds_window_to_existing_session() {
     let env = TestEnv::new("ensureconflict");
     let dir = env.dir.to_string_lossy();
     env.write_cfg(&format!(
@@ -1458,88 +1097,36 @@ fn ensure_window_conflict_does_not_create_window() {
     ));
     let cfg = env.config();
     let tmux = env.tmux();
-    let out = Command::new("tmux")
-        .args([
-            "-L",
-            &env.socket,
-            "new-session",
-            "-d",
-            "-s",
-            "sec",
-            "-n",
-            "other",
-            "sleep",
-            "30",
-        ])
-        .output()
+    tmux.new_session("sec", "other", &dir, 200, 50, &[], None)
         .unwrap();
-    assert!(out.status.success());
-    let out = Command::new("tmux")
-        .args([
-            "-L",
-            &env.socket,
-            "bind-key",
-            "-T",
-            "root",
-            "M-x",
-            "display-message",
-            "custom",
-        ])
-        .output()
-        .unwrap();
-    assert!(out.status.success());
     let before = tmux.list_panes("sec").unwrap();
-    let err = tmux::ensure_window(&tmux, "sec", &cfg.services[0], "M-x")
-        .unwrap_err()
-        .to_string();
-    assert!(err.contains("already bound"), "{err}");
+    assert_eq!(before.len(), 1);
+    assert_eq!(before[0].window_name, "other");
+
+    let (_, new_pane) = backend::ensure_window(&tmux, "sec", &cfg.services[0], "M-x").unwrap();
     let after = tmux.list_panes("sec").unwrap();
+    assert_eq!(after.len(), before.len() + 1);
+    assert!(after
+        .iter()
+        .any(|p| p.window_name == "other" && p.pane_id == before[0].pane_id));
+    let added = after.iter().find(|p| p.pane_id == new_pane).unwrap();
+    assert_eq!(added.window_name, "alpha");
     assert_eq!(
-        before.len(),
-        after.len(),
-        "conflict must not create a new window"
+        tmux.pane_current_path(&new_pane).unwrap(),
+        cfg.services[0].cwd.to_string_lossy()
     );
-    assert!(after.iter().all(|p| p.window_name == "other"));
 }
 
 #[test]
 fn cli_up_continues_after_autostart_failure() {
-    if !tmux_available() {
-        eprintln!("skipping: tmux not available");
-        return;
-    }
     let env = TestEnv::new("upfail");
     let dir = env.dir.to_string_lossy();
     env.write_cfg(&format!(
-        "{{\"session\": \"s5\", \"socket\": \"{}\", \"services\": [{{\"name\": \"bad\", \"cwd\": \"{dir}\", \"cmd\": \"FAIL_START\", \"autostart\": true}}, {{\"name\": \"good\", \"cwd\": \"{dir}\", \"cmd\": \"sh -c 'echo ok > marker'\", \"autostart\": true}}]}}",
+        "{{\"session\": \"s5\", \"socket\": \"{}\", \"services\": [{{\"name\": \"bad\", \"cwd\": \"{dir}\", \"cmd\": \"echo bad > bad-marker\", \"shell\": \"/nonexistent/tux-shell\", \"autostart\": true}}, {{\"name\": \"good\", \"cwd\": \"{dir}\", \"cmd\": \"sh -c 'echo ok > marker'\", \"autostart\": true}}]}}",
         env.socket
     ));
-    let real = Command::new("sh")
-        .args(["-c", "command -v tmux"])
-        .output()
-        .unwrap();
-    let real = String::from_utf8_lossy(&real.stdout).trim().to_string();
-    let shim = env.dir.join("shim");
-    fs::create_dir_all(&shim).unwrap();
-    let script = shim.join("tmux");
-    fs::write(
-        &script,
-        format!(
-            "#!/bin/sh\nfor arg in \"$@\"; do\n  case \"$arg\" in\n    \". '/tmp/tux-\"*)\n      path=$(printf '%s' \"$arg\" | cut -d\"'\" -f2)\n      if grep -q FAIL_START \"$path\" 2>/dev/null; then\n        echo 'simulated start failure' >&2\n        exit 1\n      fi\n      ;;\n  esac\ndone\nexec \"{real}\" \"$@\"\n"
-        ),
-    )
-    .unwrap();
-    let mut perms = fs::metadata(&script).unwrap().permissions();
-    perms.set_mode(0o755);
-    fs::set_permissions(&script, perms).unwrap();
-    let path = format!(
-        "{}:{}",
-        shim.display(),
-        std::env::var("PATH").unwrap_or_default()
-    );
     let bin = env!("CARGO_BIN_EXE_tux");
     let out = Command::new(bin)
-        .env("PATH", &path)
         .args(["-c", env.dir.join("tux.json").to_str().unwrap(), "up"])
         .output()
         .unwrap();
@@ -1566,10 +1153,6 @@ fn cli_up_continues_after_autostart_failure() {
 
 #[test]
 fn env_file_values_are_injected_into_windows() {
-    if !tmux_available() {
-        eprintln!("skipping: tmux not available");
-        return;
-    }
     let env = TestEnv::new("envfile");
     let dir = env.dir.to_string_lossy();
     fs::write(
@@ -1583,12 +1166,12 @@ fn env_file_values_are_injected_into_windows() {
     ));
     let cfg = env.config();
     let tmux = env.tmux();
-    let rec = tmux::reconcile(&tmux, &cfg).unwrap();
+    let rec = backend::reconcile(&tmux, &cfg).unwrap();
     for (i, marker) in [(0usize, "alpha-env"), (1usize, "beta-env")] {
         let (_, pane) = rec.ids[i].clone().unwrap();
         let svc = &cfg.services[i];
         let cwd = svc.cwd.to_string_lossy();
-        tmux::start_service(&tmux, &cwd, &svc.cmd, &pane).unwrap();
+        backend::start_service(&tmux, &cwd, &svc.cmd, &pane).unwrap();
         let path = env.dir.join(marker);
         assert!(
             wait_until(|| path.exists(), Duration::from_secs(5)),
@@ -1603,15 +1186,16 @@ fn env_file_values_are_injected_into_windows() {
     // Existing-session ensure_window branch.
     let beta = &cfg.services[1];
     let beta_wid = rec.ids[1].as_ref().unwrap().0.clone();
-    let out = Command::new("tmux")
-        .args(["-L", &env.socket, "kill-window", "-t", &beta_wid])
-        .output()
-        .unwrap();
-    assert!(out.status.success());
+    tmux.kill_window(&beta_wid).unwrap();
+    assert!(!tmux
+        .list_panes(&cfg.session)
+        .unwrap()
+        .iter()
+        .any(|p| p.window_name == "beta"));
     fs::remove_file(env.dir.join("beta-env")).unwrap();
-    let (_, pane) = tmux::ensure_window(&tmux, &cfg.session, beta, &cfg.detach_key).unwrap();
+    let (_, pane) = backend::ensure_window(&tmux, &cfg.session, beta, &cfg.detach_key).unwrap();
     let cwd = beta.cwd.to_string_lossy();
-    tmux::start_service(&tmux, &cwd, &beta.cmd, &pane).unwrap();
+    backend::start_service(&tmux, &cwd, &beta.cmd, &pane).unwrap();
     assert!(wait_until(
         || env.dir.join("beta-env").exists(),
         Duration::from_secs(5)
@@ -1622,16 +1206,14 @@ fn env_file_values_are_injected_into_windows() {
     );
 
     // Missing-session ensure_window branch.
-    let out = Command::new("tmux")
-        .args(["-L", &env.socket, "kill-session", "-t", "=senv"])
-        .output()
-        .unwrap();
-    assert!(out.status.success());
+    let fresh_session = "senv-missing";
+    assert!(!tmux.has_session(fresh_session).unwrap());
     fs::remove_file(env.dir.join("alpha-env")).unwrap();
     let alpha = &cfg.services[0];
-    let (_, pane) = tmux::ensure_window(&tmux, &cfg.session, alpha, &cfg.detach_key).unwrap();
+    let (_, pane) = backend::ensure_window(&tmux, fresh_session, alpha, &cfg.detach_key).unwrap();
+    assert!(tmux.has_session(fresh_session).unwrap());
     let cwd = alpha.cwd.to_string_lossy();
-    tmux::start_service(&tmux, &cwd, &alpha.cmd, &pane).unwrap();
+    backend::start_service(&tmux, &cwd, &alpha.cmd, &pane).unwrap();
     assert!(wait_until(
         || env.dir.join("alpha-env").exists(),
         Duration::from_secs(5)
@@ -1644,10 +1226,6 @@ fn env_file_values_are_injected_into_windows() {
 
 #[test]
 fn poller_parses_ansi_capture_and_suppresses_unchanged_frames() {
-    if !tmux_available() {
-        eprintln!("skipping: tmux not available");
-        return;
-    }
     let env = TestEnv::new("ansicap");
     let dir = env.dir.to_string_lossy();
     env.write_cfg(&format!(
@@ -1656,11 +1234,11 @@ fn poller_parses_ansi_capture_and_suppresses_unchanged_frames() {
     ));
     let cfg = env.config();
     let tmux = env.tmux();
-    let rec = tmux::reconcile(&tmux, &cfg).unwrap();
+    let rec = backend::reconcile(&tmux, &cfg).unwrap();
     let (window_id, pane_id) = rec.ids[0].clone().unwrap();
     let svc = &cfg.services[0];
     let cwd = svc.cwd.to_string_lossy();
-    tmux::start_service(&tmux, &cwd, &svc.cmd, &pane_id).unwrap();
+    backend::start_service(&tmux, &cwd, &svc.cmd, &pane_id).unwrap();
 
     let (tx_cmd, rx_cmd) = mpsc::channel();
     let (tx_msg, rx_msg) = mpsc::channel();
@@ -1715,7 +1293,18 @@ fn poller_parses_ansi_capture_and_suppresses_unchanged_frames() {
     // New output produces a fresh Capture.
     let tmux = env.tmux();
     tmux.send_key(&pane_id, "C-c").unwrap();
-    tmux.send_line(&pane_id, "echo changed-output").unwrap();
+    assert!(
+        wait_until(
+            || {
+                let panes = tmux.poll_panes(&cfg.session).unwrap_or_default();
+                let obs = panes.iter().find(|p| p.pane_id == pane_id);
+                matches!(state::classify(obs), ServiceState::Idle)
+            },
+            Duration::from_secs(5)
+        ),
+        "pane did not become Idle after Ctrl+C"
+    );
+    backend::start_service(&tmux, &cwd, "echo changed-output; sleep 30", &pane_id).unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut changed = false;
     while Instant::now() < deadline && !changed {

@@ -3,6 +3,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::Command;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tux::backend::{self, Backend};
 
 fn tmux_available() -> bool {
     Command::new("tmux")
@@ -18,6 +19,7 @@ struct E2e {
     driver_socket: String,
     driver: String,
     service_session: String,
+    backend: Backend,
 }
 
 impl E2e {
@@ -46,13 +48,16 @@ impl E2e {
         };
         let driver = format!("drv-{tag}");
         let service_session = format!("svc-{tag}");
+        let backend = Backend::new(Some(socket.clone()));
         let me = Self {
             dir,
             socket,
             driver_socket,
             driver,
             service_session,
+            backend,
         };
+        let _ = me.backend.shutdown();
         let _ = me.tmux(&["kill-server"]);
         if split_driver {
             let _ = me.driver_tmux(&["kill-server"]);
@@ -83,18 +88,23 @@ impl E2e {
         Self::tmux_output(&self.driver_socket, args)
     }
 
-    fn tmux_ok(&self, args: &[&str]) -> bool {
-        self.tmux(args).status.success()
-    }
-
     fn has_session(&self, session: &str) -> bool {
-        self.tmux_ok(&["has-session", "-t", &format!("={session}")])
+        self.backend.has_session(session).unwrap_or(false)
     }
 
     fn has_driver_session(&self) -> bool {
         self.driver_tmux(&["has-session", "-t", &format!("={}", self.driver)])
             .status
             .success()
+    }
+
+    fn write_config(&self, beta_cmd: &str, beta_autostart: bool) {
+        let cwd = self.dir.to_string_lossy();
+        let cfg = format!(
+            "{{\"session\": \"{}\", \"socket\": \"{}\", \"stop_timeout_secs\": 2, \"services\": [{{\"name\": \"alpha\", \"cwd\": \"{cwd}\", \"cmd\": \"sh -c 'echo alpha-ready; sleep 300'\", \"autostart\": true}}, {{\"name\": \"beta\", \"cwd\": \"{cwd}\", \"cmd\": \"{}\", \"autostart\": {beta_autostart}}}]}}",
+            self.service_session, self.socket, beta_cmd
+        );
+        fs::write(self.dir.join("tux.json"), cfg).unwrap();
     }
 
     fn start(&self) {
@@ -163,26 +173,23 @@ impl E2e {
         );
     }
 
-    fn window_command(&self, window: &str) -> String {
-        let target = format!("={}", self.service_session);
-        let out = self.tmux(&[
-            "list-panes",
-            "-s",
-            "-t",
-            &target,
-            "-F",
-            "#{window_name}|#{pane_current_command}",
-        ]);
-        if !out.status.success() {
-            return String::new();
-        }
-        let text = String::from_utf8_lossy(&out.stdout);
-        text.lines()
-            .filter_map(|line| line.strip_prefix(&format!("{window}|")))
-            .next()
-            .unwrap_or("")
-            .trim()
-            .to_string()
+    fn window_id(&self, window: &str) -> Option<String> {
+        self.backend
+            .list_windows(&self.service_session)
+            .ok()?
+            .into_iter()
+            .find(|w| w.name == window)
+            .map(|w| w.window_id)
+    }
+
+    fn window_running(&self, window: &str) -> bool {
+        self.backend
+            .list_windows(&self.service_session)
+            .map(|ws| ws.into_iter().find(|w| w.name == window))
+            .ok()
+            .flatten()
+            .map(|w| w.running)
+            .unwrap_or(false)
     }
 
     fn wait_for<F>(&self, what: &str, mut pred: F, timeout: Duration) -> String
@@ -223,12 +230,15 @@ impl E2e {
     }
 
     fn service_output(&self, window: &str) -> String {
-        let target = format!("{}:{window}", self.service_session);
-        let out = self.tmux(&["capture-pane", "-p", "-t", &target]);
-        if out.status.success() {
-            String::from_utf8_lossy(&out.stdout).into_owned()
-        } else {
-            String::new()
+        let Ok(windows) = self.backend.list_windows(&self.service_session) else {
+            return String::new();
+        };
+        let Some(info) = windows.into_iter().find(|w| w.name == window) else {
+            return String::new();
+        };
+        match self.backend.capture_pane(&info.pane_id, 100_000) {
+            Ok(cap) => String::from_utf8_lossy(&cap.bytes).into_owned(),
+            Err(_) => String::new(),
         }
     }
 
@@ -242,6 +252,7 @@ impl E2e {
 
 impl Drop for E2e {
     fn drop(&mut self) {
+        let _ = self.backend.shutdown();
         let _ = self.tmux(&["kill-server"]);
         let _ = self.driver_tmux(&["kill-server"]);
         let _ = fs::remove_dir_all(&self.dir);
@@ -302,7 +313,7 @@ fn live_tui_smoke_navigation_help_resize_and_quit() {
     );
 
     // Cycle: resize narrow and back.
-    let out = env.tmux(&["resize-window", "-t", &env.driver, "-x", "40", "-y", "10"]);
+    let out = env.driver_tmux(&["resize-window", "-t", &env.driver, "-x", "40", "-y", "10"]);
     assert!(
         out.status.success(),
         "resize failed: {}",
@@ -314,14 +325,14 @@ fn live_tui_smoke_navigation_help_resize_and_quit() {
         Duration::from_secs(5),
     );
     assert!(screen.lines().count() <= 11, "{screen}");
-    let out = env.tmux(&["resize-window", "-t", &env.driver, "-x", "100", "-y", "30"]);
+    let out = env.driver_tmux(&["resize-window", "-t", &env.driver, "-x", "100", "-y", "30"]);
     assert!(out.status.success());
 
     // Cycle: quit cleanly; services stay up.
     env.send_keys(&["q"]);
     env.wait_until(
         "tux to exit",
-        || !env.has_session(&env.driver),
+        || !env.has_driver_session(),
         Duration::from_secs(5),
     );
     assert!(
@@ -368,7 +379,7 @@ fn live_tui_start_stop_restart_and_kill_session() {
     env.send_keys(&["s"]);
     env.wait_for(
         "beta running",
-        |s| s.contains("02/02") && s.contains("● running [sleep]"),
+        |s| s.contains("02/02") && s.contains("● running [sh]"),
         Duration::from_secs(8),
     );
     env.wait_until(
@@ -387,7 +398,7 @@ fn live_tui_start_stop_restart_and_kill_session() {
     );
     env.wait_for(
         "beta running after restart",
-        |s| s.contains("02/02") && s.contains("● running [sleep]"),
+        |s| s.contains("02/02") && s.contains("● running [sh]"),
         Duration::from_secs(8),
     );
 
@@ -429,7 +440,7 @@ fn live_tui_start_stop_restart_and_kill_session() {
     );
     env.wait_until(
         "tux to exit",
-        || !env.has_session(&env.driver),
+        || !env.has_driver_session(),
         Duration::from_secs(5),
     );
 }
@@ -441,6 +452,7 @@ fn live_tui_interactive_preview_sends_keys_and_keeps_prompt() {
         return;
     }
     let env = E2e::new("interactive");
+    env.write_config("sh", false);
     env.start();
     env.wait_for(
         "initial frame",
@@ -459,6 +471,12 @@ fn live_tui_interactive_preview_sends_keys_and_keeps_prompt() {
         |s| s.contains("02/02") && s.contains("○ idle"),
         Duration::from_secs(5),
     );
+    env.send_keys(&["s"]);
+    env.wait_for(
+        "beta running shell",
+        |s| s.contains("02/02") && s.contains("● running [sh]"),
+        Duration::from_secs(8),
+    );
     env.send_keys(&["Tab", "Enter"]);
     env.wait_for(
         "interactive preview",
@@ -466,8 +484,8 @@ fn live_tui_interactive_preview_sends_keys_and_keeps_prompt() {
         Duration::from_secs(5),
     );
 
-    env.send_text("echo hix");
-    env.send_keys(&["BSpace", "Enter"]);
+    env.send_text("echo hi");
+    env.send_keys(&["Enter"]);
     env.wait_until(
         "interactive typed command output",
         || env.service_output("beta").lines().any(|l| l.trim() == "hi"),
@@ -482,7 +500,7 @@ fn live_tui_interactive_preview_sends_keys_and_keeps_prompt() {
     env.send_keys(&["C-c"]);
     env.wait_until(
         "interactive Ctrl+C reaches pane",
-        || env.service_output("beta").contains("^C"),
+        || !env.window_running("beta"),
         Duration::from_secs(5),
     );
     env.wait_for(
@@ -508,7 +526,7 @@ fn live_tui_interactive_preview_sends_keys_and_keeps_prompt() {
     env.send_keys(&["q"]);
     env.wait_until(
         "tux to exit after interactive",
-        || !env.has_session(&env.driver),
+        || !env.has_driver_session(),
         Duration::from_secs(5),
     );
 }
@@ -532,13 +550,8 @@ fn live_tui_recreates_missing_window_and_session() {
         Duration::from_secs(8),
     );
 
-    let target = format!("{}:alpha", env.service_session);
-    let out = env.tmux(&["kill-window", "-t", &target]);
-    assert!(
-        out.status.success(),
-        "kill-window failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    let alpha_id = env.window_id("alpha").expect("alpha window exists");
+    env.backend.kill_window(&alpha_id).unwrap();
     env.wait_for(
         "alpha missing after window kill",
         |s| s.contains("01/02") && s.contains("✕ missing"),
@@ -548,7 +561,7 @@ fn live_tui_recreates_missing_window_and_session() {
     env.send_keys(&["s"]);
     env.wait_for(
         "alpha recreated and running",
-        |s| s.contains("01/02") && s.contains("● running [sleep]"),
+        |s| s.contains("01/02") && s.contains("● running [sh]"),
         Duration::from_secs(8),
     );
     env.wait_until(
@@ -557,13 +570,7 @@ fn live_tui_recreates_missing_window_and_session() {
         Duration::from_secs(8),
     );
 
-    let target = format!("={}", env.service_session);
-    let out = env.tmux(&["kill-session", "-t", &target]);
-    assert!(
-        out.status.success(),
-        "kill-session failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    env.backend.kill_session(&env.service_session).unwrap();
     env.wait_for(
         "all services missing after session kill",
         |s| {
@@ -576,7 +583,7 @@ fn live_tui_recreates_missing_window_and_session() {
     env.send_keys(&["s"]);
     env.wait_for(
         "alpha running after session recreate",
-        |s| s.contains("01/02") && s.contains("● running [sleep]"),
+        |s| s.contains("01/02") && s.contains("● running [sh]"),
         Duration::from_secs(8),
     );
     env.wait_until(
@@ -594,7 +601,7 @@ fn live_tui_recreates_missing_window_and_session() {
     env.send_keys(&["s"]);
     env.wait_for(
         "beta running after recreate",
-        |s| s.contains("02/02") && s.contains("● running [sleep]"),
+        |s| s.contains("02/02") && s.contains("● running [sh]"),
         Duration::from_secs(8),
     );
     env.wait_until(
@@ -608,36 +615,23 @@ fn live_tui_recreates_missing_window_and_session() {
         Duration::from_secs(5),
     );
 
-    let windows = String::from_utf8_lossy(
-        &env.tmux(&[
-            "list-windows",
-            "-t",
-            &format!("={}", env.service_session),
-            "-F",
-            "#{window_id}|#{window_name}",
-        ])
-        .stdout,
-    )
-    .into_owned();
-    let alpha_id = windows
-        .lines()
-        .find_map(|l| l.strip_suffix("|alpha"))
-        .expect("alpha window id");
-    let beta_id = windows
-        .lines()
-        .find_map(|l| l.strip_suffix("|beta"))
-        .expect("beta window id");
-    let m1 =
-        String::from_utf8_lossy(&env.tmux(&["list-keys", "-T", "root", "M-1"]).stdout).into_owned();
-    let m2 =
-        String::from_utf8_lossy(&env.tmux(&["list-keys", "-T", "root", "M-2"]).stdout).into_owned();
-    assert!(m1.contains(alpha_id), "M-1 not rebound to {alpha_id}: {m1}");
-    assert!(m2.contains(beta_id), "M-2 not rebound to {beta_id}: {m2}");
+    let windows = env.backend.list_windows(&env.service_session).unwrap();
+    let alpha = windows
+        .iter()
+        .find(|w| w.name == "alpha")
+        .expect("alpha window exists");
+    let beta = windows
+        .iter()
+        .find(|w| w.name == "beta")
+        .expect("beta window exists");
+    assert!(alpha.running, "alpha should be running");
+    assert!(beta.running, "beta should be running");
+    assert_ne!(alpha.window_id, beta.window_id);
 
     env.send_keys(&["q"]);
     env.wait_until(
         "tux to exit after recreate",
-        || !env.has_session(&env.driver),
+        || !env.has_driver_session(),
         Duration::from_secs(5),
     );
     assert!(env.has_session(&env.service_session));
@@ -662,31 +656,23 @@ fn live_tui_does_not_adopt_same_named_window_after_window_loss() {
         Duration::from_secs(8),
     );
 
-    let target = format!("{}:alpha", env.service_session);
-    let out = env.tmux(&["kill-window", "-t", &target]);
-    assert!(out.status.success());
+    let alpha_id = env.window_id("alpha").expect("alpha window exists");
+    env.backend.kill_window(&alpha_id).unwrap();
     env.wait_for(
         "alpha missing after window kill",
         |s| s.contains("01/02") && s.contains("✕ missing"),
         Duration::from_secs(8),
     );
 
-    let target = format!("={}:", env.service_session);
-    let out = env.tmux(&[
-        "new-window",
-        "-d",
-        "-t",
-        &target,
-        "-n",
-        "alpha",
-        "-c",
-        env.dir.to_str().unwrap(),
-    ]);
-    assert!(
-        out.status.success(),
-        "new-window failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    env.backend
+        .new_window(
+            &env.service_session,
+            "alpha",
+            env.dir.to_str().unwrap(),
+            &[],
+            None,
+        )
+        .unwrap();
     std::thread::sleep(Duration::from_millis(1200));
     let screen = env.try_screen().unwrap_or_default();
     assert!(
@@ -701,7 +687,7 @@ fn live_tui_does_not_adopt_same_named_window_after_window_loss() {
     env.send_keys(&["q"]);
     env.wait_until(
         "tux exit after no-adopt",
-        || !env.has_session(&env.driver),
+        || !env.has_driver_session(),
         Duration::from_secs(5),
     );
     assert!(env.has_session(&env.service_session));
@@ -726,9 +712,7 @@ fn live_tui_external_session_recreate_relinks_once() {
         Duration::from_secs(8),
     );
 
-    let target = format!("={}", env.service_session);
-    let out = env.tmux(&["kill-session", "-t", &target]);
-    assert!(out.status.success());
+    env.backend.kill_session(&env.service_session).unwrap();
     env.wait_for(
         "both missing after session kill",
         |s| {
@@ -738,25 +722,21 @@ fn live_tui_external_session_recreate_relinks_once() {
         Duration::from_secs(8),
     );
 
-    let out = env.tmux(&[
-        "new-session",
-        "-d",
-        "-s",
-        &env.service_session,
-        "-n",
-        "alpha",
-        "sh",
-        "-c",
-        "echo external-alpha; sleep 300",
-    ]);
-    assert!(
-        out.status.success(),
-        "external new-session failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    let cwd = env.dir.to_string_lossy().into_owned();
+    let (_, alpha_pane) = env
+        .backend
+        .new_session(&env.service_session, "alpha", &cwd, 100, 30, &[], None)
+        .unwrap();
+    backend::start_service(
+        &env.backend,
+        &cwd,
+        "sh -c 'echo external-alpha; sleep 300'",
+        &alpha_pane,
+    )
+    .unwrap();
     let screen = env.wait_for(
         "external alpha relinked and captured",
-        |s| s.contains("01/02") && !s.contains("01/02  ✕ missing") && s.contains("external-alpha"),
+        |s| s.contains("01/02") && s.contains("● running") && s.contains("external-alpha"),
         Duration::from_secs(8),
     );
     assert!(
@@ -764,34 +744,15 @@ fn live_tui_external_session_recreate_relinks_once() {
         "{screen}"
     );
 
-    let opt = |name: &str| -> String {
-        let target = format!("={}:", env.service_session);
-        let out = env.tmux(&["show-options", "-t", &target, "-v", name]);
-        assert!(out.status.success(), "show-options {name}");
-        String::from_utf8_lossy(&out.stdout).trim().to_string()
-    };
-    assert_eq!(opt("@tux"), "1");
-    assert_eq!(opt("status-right"), "Ctrl+q: back to tux");
-    let detach_binding = env.tmux(&["list-keys", "-T", "root", "C-q"]);
-    assert!(
-        String::from_utf8_lossy(&detach_binding.stdout).contains("detach-client"),
-        "detach key was not re-bound after external session recreation"
-    );
+    let windows = env.backend.list_windows(&env.service_session).unwrap();
+    assert!(windows.iter().any(|w| w.name == "alpha"));
+    assert!(!windows.iter().any(|w| w.name == "beta"));
 
     // The one-shot relink permission is consumed; a later same-named beta
     // window must not be adopted.
-    let out = env.tmux(&[
-        "new-window",
-        "-d",
-        "-t",
-        &format!("={}:", env.service_session),
-        "-n",
-        "beta",
-        "sh",
-        "-c",
-        "echo stray-beta; sleep 300",
-    ]);
-    assert!(out.status.success());
+    env.backend
+        .new_window(&env.service_session, "beta", &cwd, &[], None)
+        .unwrap();
     std::thread::sleep(Duration::from_millis(1200));
     let screen = env.try_screen().unwrap_or_default();
     assert!(
@@ -802,7 +763,7 @@ fn live_tui_external_session_recreate_relinks_once() {
     env.send_keys(&["q"]);
     env.wait_until(
         "tux exit after external relink",
-        || !env.has_session(&env.driver),
+        || !env.has_driver_session(),
         Duration::from_secs(5),
     );
     assert!(env.has_session(&env.service_session));
@@ -856,7 +817,7 @@ fn live_tui_helix_pane_and_scroll_keys() {
     env.send_keys(&["q"]);
     env.wait_until(
         "tux exit after helix keys",
-        || !env.has_session(&env.driver),
+        || !env.has_driver_session(),
         Duration::from_secs(5),
     );
     assert!(env.has_session(&env.service_session));
@@ -869,6 +830,7 @@ fn live_tui_interactive_special_keys_reach_pane() {
         return;
     }
     let env = E2e::new("special");
+    env.write_config("cat -v", false);
     env.start();
     env.wait_for(
         "initial frame",
@@ -886,17 +848,16 @@ fn live_tui_interactive_special_keys_reach_pane() {
         |s| s.contains("02/02") && s.contains("○ idle"),
         Duration::from_secs(5),
     );
+    env.send_keys(&["s"]);
+    env.wait_for(
+        "beta cat running",
+        |s| s.contains("02/02") && s.contains("● running [cat]"),
+        Duration::from_secs(8),
+    );
     env.send_keys(&["Tab", "Enter"]);
     env.wait_for(
         "interactive preview",
         |s| s.contains("interactive preview: keys go to pane"),
-        Duration::from_secs(5),
-    );
-    env.send_text("cat -v");
-    env.send_keys(&["Enter"]);
-    env.wait_until(
-        "cat running in beta pane",
-        || env.window_command("beta") == "cat",
         Duration::from_secs(5),
     );
 
@@ -909,7 +870,7 @@ fn live_tui_interactive_special_keys_reach_pane() {
         || {
             let out = env.service_output("beta");
             [
-                "^[[A", "^[[B", "^[[C", "^[[D", "^[[1~", "^[[4~", "^[[5~", "^[[6~", "^[[3~",
+                "^[[A", "^[[B", "^[[C", "^[[D", "^[[H", "^[[F", "^[[5~", "^[[6~", "^[[3~",
             ]
             .iter()
             .all(|needle| out.contains(needle))
@@ -921,7 +882,7 @@ fn live_tui_interactive_special_keys_reach_pane() {
     env.send_keys(&["C-c"]);
     env.wait_until(
         "interactive Ctrl+C stops cat",
-        || env.window_command("beta") != "cat",
+        || !env.window_running("beta"),
         Duration::from_secs(5),
     );
     env.wait_for(
@@ -938,7 +899,7 @@ fn live_tui_interactive_special_keys_reach_pane() {
     env.send_keys(&["q"]);
     env.wait_until(
         "tux to exit after special keys",
-        || !env.has_session(&env.driver),
+        || !env.has_driver_session(),
         Duration::from_secs(5),
     );
 }
@@ -962,14 +923,9 @@ fn live_tui_recovers_after_service_tmux_server_loss() {
         Duration::from_secs(8),
     );
 
-    let out = env.tmux(&["kill-server"]);
-    assert!(
-        out.status.success(),
-        "kill-server failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    env.backend.shutdown().unwrap();
     env.wait_for(
-        "services missing after tmux server loss",
+        "services missing after supervisor loss",
         |s| s.contains("01/02") && s.contains("✕ missing"),
         Duration::from_secs(8),
     );
@@ -977,30 +933,30 @@ fn live_tui_recovers_after_service_tmux_server_loss() {
 
     env.send_keys(&["s"]);
     env.wait_for(
-        "alpha recreated after tmux server loss",
-        |s| s.contains("01/02") && s.contains("● running [sleep]"),
+        "alpha recreated after supervisor loss",
+        |s| s.contains("01/02") && s.contains("● running [sh]"),
         Duration::from_secs(8),
     );
     env.wait_until(
-        "alpha output after tmux server loss",
+        "alpha output after supervisor loss",
         || env.exact_line_count("alpha", "alpha-ready") >= 1,
         Duration::from_secs(8),
     );
 
     env.send_keys(&["j"]);
     env.wait_for(
-        "beta selected missing after server loss",
+        "beta selected missing after supervisor loss",
         |s| s.contains("02/02") && s.contains("✕ missing"),
         Duration::from_secs(5),
     );
     env.send_keys(&["s"]);
     env.wait_for(
-        "beta recreated after tmux server loss",
-        |s| s.contains("02/02") && s.contains("● running [sleep]"),
+        "beta recreated after supervisor loss",
+        |s| s.contains("02/02") && s.contains("● running [sh]"),
         Duration::from_secs(8),
     );
     env.wait_until(
-        "beta output after tmux server loss",
+        "beta output after supervisor loss",
         || env.exact_line_count("beta", "beta-ready") >= 1,
         Duration::from_secs(8),
     );
@@ -1042,7 +998,7 @@ fn live_tui_relaunch_does_not_double_start_existing_services() {
     env.send_keys(&["q"]);
     env.wait_until(
         "first tux exit",
-        || !env.has_session(&env.driver),
+        || !env.has_driver_session(),
         Duration::from_secs(5),
     );
     assert!(env.has_session(&env.service_session));
@@ -1068,7 +1024,7 @@ fn live_tui_relaunch_does_not_double_start_existing_services() {
     env.send_keys(&["q"]);
     env.wait_until(
         "second tux exit",
-        || !env.has_session(&env.driver),
+        || !env.has_driver_session(),
         Duration::from_secs(5),
     );
     assert!(env.has_session(&env.service_session));
@@ -1107,7 +1063,7 @@ fn live_tui_reports_crash_and_starts_again() {
     env.send_keys(&["q"]);
     env.wait_until(
         "tux exit after crash test",
-        || !env.has_session(&env.driver),
+        || !env.has_driver_session(),
         Duration::from_secs(5),
     );
 }
@@ -1155,17 +1111,11 @@ fn live_tui_reloads_config_adds_removes_and_rejects_invalid() {
         0,
         "new service must not autostart on reload"
     );
-    let out = env.tmux(&[
-        "list-windows",
-        "-t",
-        &format!("={}", env.service_session),
-        "-F",
-        "#{window_name}",
-    ]);
-    let windows = String::from_utf8_lossy(&out.stdout);
-    assert!(!windows.lines().any(|w| w == "beta"), "{windows}");
-    assert!(windows.lines().any(|w| w == "alpha"), "{windows}");
-    assert!(windows.lines().any(|w| w == "gamma"), "{windows}");
+    let windows = env.backend.list_windows(&env.service_session).unwrap();
+    let names: Vec<&str> = windows.iter().map(|w| w.name.as_str()).collect();
+    assert!(!names.contains(&"beta"), "{names:?}");
+    assert!(names.contains(&"alpha"), "{names:?}");
+    assert!(names.contains(&"gamma"), "{names:?}");
 
     fs::write(
         env.dir.join("tux.json"),
@@ -1181,7 +1131,7 @@ fn live_tui_reloads_config_adds_removes_and_rejects_invalid() {
     env.send_keys(&["q"]);
     env.wait_until(
         "tux exit after reload test",
-        || !env.has_session(&env.driver),
+        || !env.has_driver_session(),
         Duration::from_secs(5),
     );
 }
@@ -1243,7 +1193,7 @@ fn live_tui_raw_config_editor_saves_and_reloads_without_restart() {
     env.send_keys(&["q"]);
     env.wait_until(
         "tux exit after raw edit test",
-        || !env.has_session(&env.driver),
+        || !env.has_driver_session(),
         Duration::from_secs(5),
     );
 }
@@ -1293,7 +1243,7 @@ fn live_tui_editor_saves_and_restarts_edited_service() {
     env.send_keys(&["q"]);
     env.wait_until(
         "tux exit after edit test",
-        || !env.has_session(&env.driver),
+        || !env.has_driver_session(),
         Duration::from_secs(5),
     );
 }
@@ -1408,7 +1358,7 @@ fn live_tui_palette_bulk_actions_and_theme() {
     env.send_keys(&["q"]);
     env.wait_until(
         "tux exit after palette test",
-        || !env.has_session(&env.driver),
+        || !env.has_driver_session(),
         Duration::from_secs(5),
     );
 }

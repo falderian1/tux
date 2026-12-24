@@ -1,4 +1,4 @@
-use crate::tmux::PaneObs;
+use crate::backend::PaneObs;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span, Text};
 use std::time::{Duration, Instant};
@@ -158,7 +158,7 @@ pub fn stop_key(state: &ServiceState, op: Op, now: Instant) -> Result<(Op, Vec<A
         ServiceState::Idle | ServiceState::Missing | ServiceState::Crashed(_) => {
             Err("not running".into())
         }
-        ServiceState::Unknown => Err("tmux unreachable".into()),
+        ServiceState::Unknown => Err("session unreachable".into()),
     }
 }
 
@@ -169,7 +169,7 @@ pub fn start_key(state: &ServiceState) -> Result<Vec<Action>, String> {
         ServiceState::Idle | ServiceState::Missing | ServiceState::Crashed(_) => {
             Ok(vec![Action::Start])
         }
-        ServiceState::Unknown => Err("tmux unreachable".into()),
+        ServiceState::Unknown => Err("session unreachable".into()),
     }
 }
 
