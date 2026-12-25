@@ -2711,6 +2711,13 @@ impl App {
         self.selected = selected_name
             .and_then(|name| self.services.iter().position(|s| s.cfg.name == name))
             .unwrap_or_else(|| old_selected.min(self.services.len().saturating_sub(1)));
+        if let Some(idx) = self.overview.as_mut() {
+            *idx = (*idx).min(self.services.len().saturating_sub(1));
+        }
+        self.split = self.split && self.services.len() >= 2;
+        if self.term_size != (0, 0) {
+            self.apply_preview_layout();
+        }
         self.clamp_previews();
         self.request_capture_for_selected();
         self.refresh_window_keys();

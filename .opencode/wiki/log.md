@@ -7,6 +7,8 @@
   selection, focus, search, scroll and theme; old snapshots deserialize with defaults.
 - Updated palette copy for 14 themes and filter/layout snapshot wording; refreshed
   palette snapshots; added README with CLI, config schema, keybindings and architecture.
+- Config reload now disables split when fewer than two services remain, clamps any
+  open overview index and recalculates preview geometry; added a regression test.
 
 ## [2026-12-24] update | custom palette tasks
 - Added `tasks` to `tux.json` (`[{"name","cmd","cwd"?}]`) with validation and

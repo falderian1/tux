@@ -4130,6 +4130,50 @@ fn snapshot_reload_theme_override_and_reorder_failure_paths() {
 }
 
 #[test]
+fn reload_disables_split_and_resizes_when_services_drop_below_two() {
+    let (dir, cfg_path) = temp_road_config("reload-split");
+    let cfg = tux::config::load(&cfg_path).unwrap();
+    let (tx, rx) = mpsc::channel();
+    let app = App::new(
+        &cfg,
+        vec![
+            Some(("@0".into(), "%0".into())),
+            Some(("@1".into(), "%1".into())),
+        ],
+        Backend::recording(),
+        tx,
+        None,
+    );
+    let mut h = Harness::new(app, rx, 100, 30);
+    h.key(KeyCode::Char('2'));
+    h.key(KeyCode::Char('\\'));
+    assert!(h.app.split);
+    assert_eq!(
+        h.app.preview_size,
+        tux::ui::preview_inner_size_layout(100, 30, false, true)
+    );
+    let one = r#"{"session":"road","theme":"auto","services":[{"name":"gamma","cwd":"/tmp","cmd":"sleep 30"}]}"#;
+    std::fs::write(&cfg_path, one).unwrap();
+    h.key(KeyCode::Char('R'));
+    assert!(h
+        .app
+        .status_msg
+        .as_ref()
+        .unwrap()
+        .0
+        .contains("config reloaded: 1 services"));
+    assert_eq!(h.app.services.len(), 1);
+    assert_eq!(h.app.selected, 0);
+    assert!(!h.app.split);
+    assert_eq!(
+        h.app.preview_size,
+        tux::ui::preview_inner_size_layout(100, 30, false, false)
+    );
+    h.check_invariants();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn mouse_headers_popups_split_zoom_and_wheel() {
     let (app, rx) = fixture_app();
     let mut h = Harness::new(app, rx, 120, 30);
