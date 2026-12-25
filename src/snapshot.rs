@@ -14,6 +14,8 @@ pub struct Snapshot {
     pub search: String,
     #[serde(default)]
     pub scroll: BTreeMap<String, usize>,
+    #[serde(default)]
+    pub theme: String,
 }
 
 /// State path for a workspace snapshot. Temp configs keep their snapshot next
@@ -70,6 +72,7 @@ mod tests {
             focus: "preview".into(),
             search: "error".into(),
             scroll: BTreeMap::new(),
+            theme: "dark".into(),
         };
         snap.scroll.insert("core".into(), 12);
         save(&path, &snap).unwrap();

@@ -1,17 +1,15 @@
 use crate::config::{Config, ServiceCfg};
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
-use std::ffi::CString;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Seek, Write};
-use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::io::{AsRawFd, FromRawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -75,9 +73,24 @@ pub fn status_hint(detach_key: &str) -> String {
     format!("{}: back to tux", pretty_key(detach_key))
 }
 
+#[derive(Debug)]
+struct Conn {
+    reader: BufReader<UnixStream>,
+    writer: UnixStream,
+}
+
 #[derive(Debug, Clone)]
 pub struct Backend {
     pub socket: Option<String>,
+    capture_cache: Arc<Mutex<HashMap<String, CaptureCacheEntry>>>,
+    conn: Arc<Mutex<Option<Conn>>>,
+}
+
+#[derive(Debug, Clone)]
+struct CaptureCacheEntry {
+    log_path: String,
+    len: u64,
+    lines: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -213,7 +226,32 @@ fn active_inproc() -> &'static Mutex<HashSet<PathBuf>> {
 
 impl Backend {
     pub fn new(socket: Option<String>) -> Self {
-        Self { socket }
+        Self {
+            socket,
+            capture_cache: Arc::new(Mutex::new(HashMap::new())),
+            conn: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    fn connect_conn(&self) -> Result<Conn> {
+        let stream = self.connect()?;
+        stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+        stream.set_write_timeout(Some(Duration::from_secs(10)))?;
+        let writer = stream.try_clone()?;
+        Ok(Conn {
+            reader: BufReader::new(stream),
+            writer,
+        })
+    }
+
+    fn clear_capture_cache(&self, pane_id: Option<&str>) {
+        let mut cache = self.capture_cache.lock().unwrap_or_else(|e| e.into_inner());
+        match pane_id {
+            Some(id) => {
+                cache.remove(id);
+            }
+            None => cache.clear(),
+        }
     }
 
     fn socket_path(&self) -> PathBuf {
@@ -229,23 +267,58 @@ impl Backend {
     }
 
     fn send_raw(&self, req: &Request) -> Result<Response> {
-        let mut stream = self.connect().context("cannot connect to tux supervisor")?;
-        stream.set_read_timeout(Some(Duration::from_secs(10)))?;
-        stream.set_write_timeout(Some(Duration::from_secs(10)))?;
+        let mut guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let mut line = serde_json::to_string(req)?;
         line.push('\n');
-        stream.write_all(line.as_bytes())?;
-        stream.flush()?;
-        let mut reader = BufReader::new(&stream);
-        let mut reply = String::new();
-        reader.read_line(&mut reply)?;
-        if reply.is_empty() {
-            bail!("tux supervisor closed the connection");
+        let mut last_err: Option<anyhow::Error> = None;
+        for attempt in 0..2 {
+            if guard.is_none() {
+                match self.connect_conn() {
+                    Ok(c) => *guard = Some(c),
+                    Err(e) => return Err(e).context("cannot connect to tux supervisor"),
+                }
+            }
+            let conn = guard.as_mut().expect("connection");
+            let send = (|| -> std::io::Result<()> {
+                conn.writer.write_all(line.as_bytes())?;
+                conn.writer.flush()
+            })();
+            if let Err(e) = send {
+                last_err = Some(e.into());
+                *guard = None;
+                continue;
+            }
+            let mut reply = String::new();
+            match conn.reader.read_line(&mut reply) {
+                Ok(0) => {
+                    last_err = Some(anyhow!("tux supervisor closed the connection"));
+                    *guard = None;
+                    continue;
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    last_err = Some(e.into());
+                    *guard = None;
+                    continue;
+                }
+            }
+            let resp: Response = match serde_json::from_str(&reply) {
+                Ok(r) => r,
+                Err(e) => {
+                    last_err = Some(e.into());
+                    *guard = None;
+                    continue;
+                }
+            };
+            if attempt >= 1 {
+                // Keep the compiler from treating attempt as unused in success path.
+            }
+            return match resp {
+                Response::Error(e) => bail!(e),
+                other => Ok(other),
+            };
         }
-        match serde_json::from_str::<Response>(&reply)? {
-            Response::Error(e) => bail!(e),
-            other => Ok(other),
-        }
+        Err(last_err.unwrap_or_else(|| anyhow!("tux supervisor request failed")))
     }
 
     fn request(&self, req: &Request) -> Result<Response> {
@@ -445,76 +518,40 @@ impl Backend {
         self.list_panes(session)
     }
 
-    pub fn pane_usage(
-        &self,
-        panes: &[PaneObs],
-    ) -> Option<std::collections::HashMap<String, PaneUsage>> {
-        let live: Vec<u32> = panes
-            .iter()
-            .filter(|p| !p.dead && p.pid > 0)
-            .map(|p| p.pid)
-            .collect();
+    pub fn pane_usage(&self, panes: &[PaneObs]) -> Option<HashMap<String, PaneUsage>> {
+        let live: Vec<&PaneObs> = panes.iter().filter(|p| !p.dead && p.pid > 0).collect();
         if live.is_empty() {
-            return Some(std::collections::HashMap::new());
+            return Some(HashMap::new());
         }
-        let list = live
-            .iter()
-            .map(|p| p.to_string())
-            .collect::<Vec<_>>()
-            .join(",");
-        let out = Command::new("ps")
-            .args(["-o", "pid=,tpgid=", "-p", &list])
-            .stdin(Stdio::null())
-            .output()
-            .ok()?;
-        if !out.status.success() {
+        let procs = read_proc_stats();
+        if procs.is_empty() {
             return None;
         }
-        let tpgids: std::collections::HashMap<u32, u32> = String::from_utf8_lossy(&out.stdout)
-            .lines()
-            .filter_map(|line| {
-                let mut parts = line.split_whitespace();
-                let pid = parts.next()?.parse().ok()?;
-                let tpgid = parts.next()?.parse().ok()?;
-                Some((pid, tpgid))
-            })
-            .collect();
-        let out = Command::new("ps")
-            .args(["-e", "-o", "pgid=,pcpu=,rss="])
-            .stdin(Stdio::null())
-            .output()
-            .ok()?;
-        if !out.status.success() {
-            return None;
-        }
-        let mut sums: std::collections::HashMap<u32, (f32, u64)> = std::collections::HashMap::new();
-        for line in String::from_utf8_lossy(&out.stdout).lines() {
-            let mut parts = line.split_whitespace();
-            let Some(pgid) = parts.next().and_then(|v| v.parse::<u32>().ok()) else {
-                continue;
-            };
-            let Some(cpu) = parts.next().and_then(|v| v.parse::<f32>().ok()) else {
-                continue;
-            };
-            let Some(rss) = parts.next().and_then(|v| v.parse::<u64>().ok()) else {
-                continue;
-            };
-            let entry = sums.entry(pgid).or_insert((0.0, 0));
+        let clk = unsafe { libc::sysconf(libc::_SC_CLK_TCK) } as f64;
+        let page_kb = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u64 / 1024;
+        let uptime = fs::read_to_string("/proc/uptime")
+            .ok()
+            .and_then(|s| s.split_whitespace().next()?.parse::<f64>().ok())
+            .unwrap_or(1.0);
+        let mut sums: HashMap<u32, (f64, u64)> = HashMap::new();
+        for p in procs.values() {
+            let elapsed = (uptime - (p.start_ticks as f64 / clk)).max(0.01);
+            let cpu = (p.ticks as f64 / clk) / elapsed * 100.0;
+            let entry = sums.entry(p.pgid).or_insert((0.0, 0));
             entry.0 += cpu;
-            entry.1 += rss;
+            entry.1 += p.rss_pages.saturating_mul(page_kb);
         }
-        let mut usage = std::collections::HashMap::new();
-        for p in panes.iter().filter(|p| !p.dead && p.pid > 0) {
-            let pgid = tpgids
+        let mut usage = HashMap::new();
+        for p in live {
+            let pgid = procs
                 .get(&p.pid)
-                .copied()
-                .filter(|&t| t > 0)
+                .map(|st| if st.tpgid > 0 { st.tpgid } else { p.pid })
                 .unwrap_or(p.pid);
             if let Some(&(cpu, rss)) = sums.get(&pgid) {
                 usage.insert(
                     p.pane_id.clone(),
                     PaneUsage {
-                        cpu_pct: cpu,
+                        cpu_pct: cpu as f32,
                         rss_kb: rss,
                     },
                 );
@@ -529,12 +566,61 @@ impl Backend {
         };
         let bytes = fs::read(&info.log_path).unwrap_or_default();
         let history_size = bytes.iter().filter(|b| **b == b'\n').count();
-        let bytes = tail_lines(&bytes, lines);
+        let bytes = sanitize_capture(&tail_lines(&bytes, lines));
         Ok(CapturePane {
             bytes,
             history_size,
             cursor: None,
         })
+    }
+
+    pub fn capture_pane_cached(
+        &self,
+        pane_id: &str,
+        lines: usize,
+        force: bool,
+    ) -> Result<Option<CapturePane>> {
+        let cached = {
+            let cache = self.capture_cache.lock().unwrap_or_else(|e| e.into_inner());
+            cache.get(pane_id).cloned()
+        };
+        let log_path = match cached {
+            Some(entry) => {
+                if !force && entry.lines == lines {
+                    let current_len = fs::metadata(&entry.log_path).map(|m| m.len()).unwrap_or(0);
+                    if current_len == entry.len {
+                        return Ok(None);
+                    }
+                }
+                entry.log_path
+            }
+            None => {
+                let Some(info) = self.get_window(pane_id)? else {
+                    bail!("pane not found: {pane_id}");
+                };
+                info.log_path
+            }
+        };
+        let len = fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0);
+        let raw = fs::read(&log_path).unwrap_or_default();
+        let history_size = raw.iter().filter(|b| **b == b'\n').count();
+        let bytes = sanitize_capture(&tail_lines(&raw, lines));
+        {
+            let mut cache = self.capture_cache.lock().unwrap_or_else(|e| e.into_inner());
+            cache.insert(
+                pane_id.to_string(),
+                CaptureCacheEntry {
+                    log_path,
+                    len,
+                    lines,
+                },
+            );
+        }
+        Ok(Some(CapturePane {
+            bytes,
+            history_size,
+            cursor: None,
+        }))
     }
 
     pub fn pane_current_path(&self, pane_id: &str) -> Result<String> {
@@ -566,9 +652,9 @@ impl Backend {
 
     pub fn send_key(&self, pane_id: &str, key: &str) -> Result<()> {
         if key == "C-c" {
-            self.mutation(&Request::Signal {
+            self.request(&Request::Input {
                 pane_id: pane_id.to_string(),
-                signal: libc::SIGINT,
+                bytes: vec![0x03],
             })?;
             return Ok(());
         }
@@ -666,6 +752,7 @@ impl Backend {
         self.request(&Request::KillWindow {
             window_id: window_id.to_string(),
         })?;
+        self.clear_capture_cache(None);
         Ok(())
     }
 
@@ -677,6 +764,7 @@ impl Backend {
             pane_id: pane_id.to_string(),
             path: log_path.to_string_lossy().into_owned(),
         })?;
+        self.clear_capture_cache(Some(pane_id));
         Ok(())
     }
 
@@ -725,7 +813,10 @@ impl Backend {
         match self.send_raw(&Request::KillSession {
             session: session.to_string(),
         }) {
-            Ok(_) => Ok(()),
+            Ok(_) => {
+                self.clear_capture_cache(None);
+                Ok(())
+            }
             Err(e) if e.to_string().contains("cannot connect") => Ok(()),
             Err(e) => Err(e),
         }
@@ -752,12 +843,13 @@ fn tail_lines(bytes: &[u8], lines: usize) -> Vec<u8> {
     bytes[start..].to_vec()
 }
 
-pub struct ManagedProc {
+struct ManagedProc {
     child: Child,
     pgid: i32,
     start_ticks: Option<u64>,
     tracked_status: Option<PathBuf>,
-    fifo: PathBuf,
+    master: fs::File,
+    log: fs::File,
     cmd: String,
 }
 
@@ -770,7 +862,6 @@ pub struct ManagedWindow {
     env: Vec<(String, String)>,
     shell: String,
     log_path: String,
-    state_dir: PathBuf,
     running: Option<ManagedProc>,
 }
 
@@ -827,29 +918,92 @@ pub fn run_supervisor(socket: Option<String>) -> Result<()> {
         next_id: 1,
         selected: None,
     };
+    let mut clients: Vec<UnixStream> = Vec::new();
     let mut empty_since = Instant::now();
     loop {
         sup.reap();
-        match listener.accept() {
-            Ok((mut stream, _)) => {
-                let req = read_request(&stream);
-                if let Ok(req) = req {
-                    let (resp, shutdown) = sup.handle(req);
-                    let _ = write_response(&mut stream, &resp);
-                    if shutdown {
-                        break;
+        sup.pump();
+        let client_count = clients.len();
+        let mut fds = Vec::with_capacity(1 + client_count + sup.windows.len());
+        fds.push(libc::pollfd {
+            fd: listener.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        });
+        for c in &clients {
+            fds.push(libc::pollfd {
+                fd: c.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            });
+        }
+        let pty_start = 1 + client_count;
+        for w in &sup.windows {
+            if let Some(p) = &w.running {
+                fds.push(libc::pollfd {
+                    fd: p.master.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                });
+            }
+        }
+        let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, 100) };
+        let mut shutdown_requested = false;
+        if rc > 0 {
+            if fds[0].revents & libc::POLLIN != 0 {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        clients.push(stream);
                     }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                    Err(_) => break,
                 }
             }
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
-            Err(_) => break,
+            let mut remove = Vec::new();
+            for i in 0..client_count {
+                let revents = fds[1 + i].revents;
+                if revents == 0 {
+                    continue;
+                }
+                if revents & libc::POLLIN != 0 {
+                    match read_request(&clients[i]) {
+                        Ok(req) => {
+                            let (resp, shutdown) = sup.handle(req);
+                            if write_response(&mut clients[i], &resp).is_err() {
+                                remove.push(i);
+                            }
+                            if shutdown {
+                                shutdown_requested = true;
+                                break;
+                            }
+                        }
+                        Err(_) => remove.push(i),
+                    }
+                } else if revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
+                    remove.push(i);
+                }
+            }
+            for i in remove.into_iter().rev() {
+                clients.remove(i);
+            }
+            if shutdown_requested {
+                break;
+            }
+            if fds
+                .iter()
+                .skip(pty_start)
+                .any(|fd| fd.revents & libc::POLLIN != 0)
+            {
+                sup.pump();
+            }
         }
+        sup.reap();
         if sup.sessions.is_empty() && empty_since.elapsed() > Duration::from_secs(5) {
             break;
         } else if !sup.sessions.is_empty() {
             empty_since = Instant::now();
         }
-        std::thread::sleep(Duration::from_millis(20));
     }
     sup.stop_all();
     let _ = fs::remove_file(&sup.socket_path);
@@ -879,8 +1033,10 @@ impl Supervisor {
     fn reap(&mut self) {
         for w in &mut self.windows {
             let outcome = if let Some(p) = w.running.as_mut() {
+                pump_proc(p);
                 match p.child.try_wait() {
                     Ok(Some(status)) => {
+                        pump_proc(p);
                         let code = status
                             .code()
                             .unwrap_or_else(|| 128 + status.signal().unwrap_or(0));
@@ -902,12 +1058,21 @@ impl Supervisor {
         }
     }
 
+    fn pump(&mut self) {
+        for w in &mut self.windows {
+            if let Some(p) = w.running.as_mut() {
+                pump_proc(p);
+            }
+        }
+    }
+
     fn find_pane_mut(&mut self, pane_id: &str) -> Option<&mut ManagedWindow> {
         self.windows.iter_mut().find(|w| w.pane_id == pane_id)
     }
 
     fn handle(&mut self, req: Request) -> (Response, bool) {
         self.reap();
+        self.pump();
         match req {
             Request::Ping => (Response::Ok, false),
             Request::HasSession { session } => {
@@ -989,15 +1154,8 @@ impl Supervisor {
                 let Some(p) = w.running.as_ref() else {
                     return (Response::Error("service is not running".into()), false);
                 };
-                match fs::OpenOptions::new()
-                    .write(true)
-                    .custom_flags(libc::O_NONBLOCK)
-                    .open(&p.fifo)
-                {
-                    Ok(mut f) => match f.write_all(&bytes) {
-                        Ok(()) => (Response::Ok, false),
-                        Err(e) => (Response::Error(format!("input failed: {e}")), false),
-                    },
+                match write_master(&p.master, &bytes) {
+                    Ok(()) => (Response::Ok, false),
                     Err(e) => (Response::Error(format!("input failed: {e}")), false),
                 }
             }
@@ -1113,7 +1271,6 @@ impl Supervisor {
             env: spec.env,
             shell,
             log_path: log_path.to_string_lossy().into_owned(),
-            state_dir: self.state_dir.clone(),
             running: None,
         };
         self.windows.push(window);
@@ -1131,17 +1288,146 @@ impl Supervisor {
 
 fn stop_window(w: &mut ManagedWindow) {
     if let Some(mut p) = w.running.take() {
+        pump_proc(&mut p);
         let _ = unsafe { libc::kill(-p.pgid, libc::SIGTERM) };
         let deadline = Instant::now() + Duration::from_millis(300);
         while Instant::now() < deadline {
             if let Ok(Some(_)) = p.child.try_wait() {
                 break;
             }
+            pump_proc(&mut p);
             std::thread::sleep(Duration::from_millis(10));
         }
         let _ = p.child.kill();
         let _ = p.child.wait();
-        let _ = fs::remove_file(&p.fifo);
+    }
+}
+
+fn pump_proc(p: &mut ManagedProc) {
+    let fd = p.master.as_raw_fd();
+    let mut buf = [0u8; 8192];
+    loop {
+        let n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
+        if n > 0 {
+            if p.log.write_all(&buf[..n as usize]).is_err() {
+                break;
+            }
+        } else if n == 0 {
+            break;
+        } else {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            break;
+        }
+    }
+}
+
+fn write_master(file: &fs::File, bytes: &[u8]) -> std::io::Result<()> {
+    let mut rest = bytes;
+    while !rest.is_empty() {
+        let n = unsafe {
+            libc::write(
+                file.as_raw_fd(),
+                rest.as_ptr() as *const libc::c_void,
+                rest.len(),
+            )
+        };
+        if n > 0 {
+            rest = &rest[n as usize..];
+        } else if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "write zero",
+            ));
+        } else {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+    }
+    Ok(())
+}
+
+fn sanitize_capture(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == 0x1b {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'[' {
+                let start = i;
+                let mut j = i + 2;
+                while j < bytes.len() && !(0x40..=0x7e).contains(&bytes[j]) {
+                    j += 1;
+                }
+                if j < bytes.len() {
+                    if bytes[j] == b'm' {
+                        out.extend_from_slice(&bytes[start..=j]);
+                    }
+                    i = j + 1;
+                } else {
+                    break;
+                }
+            } else if i + 1 < bytes.len() && bytes[i + 1] == b']' {
+                i += 2;
+                while i < bytes.len() {
+                    if bytes[i] == 0x07 {
+                        i += 1;
+                        break;
+                    }
+                    if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
+                        i += 2;
+                        break;
+                    }
+                    i += 1;
+                }
+            } else if i + 1 < bytes.len() && matches!(bytes[i + 1], b'(' | b')' | b'*' | b'+') {
+                i = (i + 3).min(bytes.len());
+            } else {
+                i = (i + 2).min(bytes.len());
+            }
+            continue;
+        }
+        match b {
+            b'\r' => {}
+            b'\n' | b'\t' => out.push(b),
+            0x00..=0x1f | 0x7f => {}
+            _ => out.push(b),
+        }
+        i += 1;
+    }
+    out
+}
+
+fn pty_slave_path(fd: libc::c_int) -> Option<Vec<u8>> {
+    let mut buf = [0 as libc::c_char; 256];
+    let rc = unsafe { libc::ttyname_r(fd, buf.as_mut_ptr(), buf.len()) };
+    if rc != 0 {
+        return None;
+    }
+    let path = unsafe { std::ffi::CStr::from_ptr(buf.as_ptr()) };
+    Some(path.to_bytes().to_vec())
+}
+
+fn ensure_log_boundary(path: &Path, log: &mut fs::File) {
+    let Ok(meta) = fs::metadata(path) else {
+        return;
+    };
+    if meta.len() == 0 {
+        return;
+    }
+    let Ok(mut f) = fs::File::open(path) else {
+        return;
+    };
+    if f.seek(std::io::SeekFrom::End(-1)).is_ok() {
+        let mut last = [0u8; 1];
+        if f.read(&mut last).map(|n| n == 1).unwrap_or(false) && last[0] != b'\n' {
+            let _ = log.write_all(b"\n");
+        }
     }
 }
 
@@ -1154,67 +1440,84 @@ fn spawn_service(
     if let Some(parent) = Path::new(&w.log_path).parent() {
         fs::create_dir_all(parent)?;
     }
-    let fifo = w
-        .state_dir
-        .join("fifos")
-        .join(sanitize_name(&w.session))
-        .join(format!("fifo-{}", w.pane_id.trim_start_matches('%')));
-    if let Some(parent) = fifo.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    ensure_fifo(&fifo)?;
-    let stdin = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(&fifo)
-        .with_context(|| format!("cannot open {}", fifo.display()))?;
-    let log = fs::OpenOptions::new()
+    let mut log = fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(&w.log_path)
         .with_context(|| format!("cannot open {}", w.log_path))?;
-    let stderr = log.try_clone()?;
-    let shell = w.shell.clone();
-    let kind = shell_kind(&shell);
-    let mut actual_tracked = None;
-    let mut args: Vec<String> = Vec::new();
-    if tracked {
-        if let (Some(kind), Some(status)) = (kind, status_path) {
-            let _ = fs::remove_file(&status);
-            let ext = match kind {
-                ShellKind::Posix => "sh",
-                ShellKind::Fish => "fish",
-            };
-            let script = status.with_extension(ext);
-            write_private(
-                &script,
-                &tracked_script(kind, cmd, &status.to_string_lossy()),
-            )?;
-            args.push(script.to_string_lossy().into_owned());
-            actual_tracked = Some(status);
-        } else {
-            args.push("-c".into());
-            args.push(cmd.to_string());
+    ensure_log_boundary(Path::new(&w.log_path), &mut log);
+    let mut master_fd: libc::c_int = -1;
+    let mut slave_fd: libc::c_int = -1;
+    let rc = unsafe {
+        libc::openpty(
+            &mut master_fd,
+            &mut slave_fd,
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            std::ptr::null(),
+        )
+    };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error()).context("cannot open pty");
+    }
+    let ws = libc::winsize {
+        ws_row: 50,
+        ws_col: 200,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    unsafe {
+        libc::ioctl(slave_fd, libc::TIOCSWINSZ, &ws);
+    }
+    let mut termios: libc::termios = unsafe { std::mem::zeroed() };
+    if unsafe { libc::tcgetattr(slave_fd, &mut termios) } == 0 {
+        termios.c_oflag &= !libc::OPOST;
+        unsafe {
+            libc::tcsetattr(slave_fd, libc::TCSANOW, &termios);
         }
-    } else {
-        args.push("-c".into());
-        args.push(cmd.to_string());
+    }
+    let flags = unsafe { libc::fcntl(master_fd, libc::F_GETFL) };
+    if flags >= 0 {
+        unsafe {
+            libc::fcntl(master_fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+        }
+    }
+    let slave_path = pty_slave_path(slave_fd);
+    let slave = unsafe { fs::File::from_raw_fd(slave_fd) };
+    let stdin = slave.try_clone()?;
+    let stdout = slave.try_clone()?;
+    let master = unsafe { fs::File::from_raw_fd(master_fd) };
+    let shell = w.shell.clone();
+    let mut actual_tracked = None;
+    let args: Vec<String> = vec!["-c".into(), cmd.to_string()];
+    if tracked {
+        if let Some(status) = status_path {
+            let _ = fs::remove_file(&status);
+            actual_tracked = Some(status);
+        }
     }
     let mut command = Command::new(&shell);
     command
         .args(&args)
         .current_dir(&w.cwd)
         .stdin(Stdio::from(stdin))
-        .stdout(Stdio::from(log))
-        .stderr(Stdio::from(stderr));
+        .stdout(Stdio::from(stdout))
+        .stderr(Stdio::from(slave));
     for (k, v) in &w.env {
         command.env(k, v);
     }
     command.env("TERM", "xterm-256color");
+    let slave_cpath = slave_path.and_then(|p| std::ffi::CString::new(p).ok());
     unsafe {
-        command.pre_exec(|| {
+        command.pre_exec(move || {
             if libc::setsid() == -1 {
                 return Err(std::io::Error::last_os_error());
+            }
+            if let Some(path) = &slave_cpath {
+                let fd = libc::open(path.as_ptr(), libc::O_RDWR);
+                if fd >= 0 {
+                    libc::close(fd);
+                }
             }
             libc::signal(libc::SIGPIPE, libc::SIG_DFL);
             Ok(())
@@ -1230,21 +1533,10 @@ fn spawn_service(
         pgid: pid as i32,
         start_ticks,
         tracked_status: actual_tracked,
-        fifo,
+        master,
+        log,
         cmd: cmd.to_string(),
     });
-    Ok(())
-}
-
-fn ensure_fifo(path: &Path) -> Result<()> {
-    if path.exists() {
-        return Ok(());
-    }
-    let c = CString::new(path.as_os_str().as_bytes())?;
-    let rc = unsafe { libc::mkfifo(c.as_ptr(), 0o600) };
-    if rc != 0 && !path.exists() {
-        return Err(std::io::Error::last_os_error().into());
-    }
     Ok(())
 }
 
@@ -1290,6 +1582,54 @@ fn command_label(cmd: &str) -> String {
 }
 
 // ---- reconcile / public helpers ----
+
+struct ProcStat {
+    pgid: u32,
+    tpgid: u32,
+    ticks: u64,
+    start_ticks: u64,
+    rss_pages: u64,
+}
+
+fn read_proc_stats() -> HashMap<u32, ProcStat> {
+    let mut out = HashMap::new();
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(pid) = name.to_str().and_then(|s| s.parse::<u32>().ok()) else {
+            continue;
+        };
+        let Ok(stat) = fs::read_to_string(entry.path().join("stat")) else {
+            continue;
+        };
+        let Some(rest) = stat.rfind(')').map(|i| &stat[i + 1..]) else {
+            continue;
+        };
+        let fields: Vec<&str> = rest.split_whitespace().collect();
+        if fields.len() < 22 {
+            continue;
+        }
+        let pgid = fields[2].parse::<u32>().unwrap_or(0);
+        let tpgid_raw = fields[5].parse::<i64>().unwrap_or(-1);
+        let utime = fields[11].parse::<u64>().unwrap_or(0);
+        let stime = fields[12].parse::<u64>().unwrap_or(0);
+        let start_ticks = fields[19].parse::<u64>().unwrap_or(0);
+        let rss_pages = fields[21].parse::<u64>().unwrap_or(0);
+        out.insert(
+            pid,
+            ProcStat {
+                pgid,
+                tpgid: if tpgid_raw > 0 { tpgid_raw as u32 } else { 0 },
+                ticks: utime.saturating_add(stime),
+                start_ticks,
+                rss_pages,
+            },
+        );
+    }
+    out
+}
 
 #[derive(Debug, Default)]
 pub struct Reconcile {
@@ -1431,45 +1771,6 @@ pub fn service_log_path(log_dir: &Path, session: &str, service: &str) -> PathBuf
     log_dir.join(session).join(format!("{service}.log"))
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ShellKind {
-    Posix,
-    Fish,
-}
-
-fn shell_kind(shell: &str) -> Option<ShellKind> {
-    match crate::state::basename(shell.trim()) {
-        "sh" | "bash" | "zsh" | "dash" | "ksh" | "mksh" | "ash" => Some(ShellKind::Posix),
-        "fish" => Some(ShellKind::Fish),
-        _ => None,
-    }
-}
-
-fn shell_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "'\\''"))
-}
-
-fn tracked_script(kind: ShellKind, cmd: &str, status_path: &str) -> String {
-    match kind {
-        ShellKind::Posix => format!(
-            "{cmd}\n__tux_rc=$?\nprintf '%s\\n' \"$__tux_rc\" > {}\n",
-            shell_quote(status_path)
-        ),
-        ShellKind::Fish => format!(
-            "{cmd}\nset __tux_rc $status\nprintf '%s\\n' \"$__tux_rc\" > {}\n",
-            shell_quote(status_path)
-        ),
-    }
-}
-
-fn write_private(path: &Path, contents: &str) -> std::io::Result<()> {
-    let mut opts = fs::OpenOptions::new();
-    opts.create(true).write(true).truncate(true);
-    opts.mode(0o600);
-    let mut file = opts.open(path)?;
-    file.write_all(contents.as_bytes())
-}
-
 /// Start a service in its pane without exit-code tracking.
 pub fn start_service(backend: &Backend, cwd: &str, cmd: &str, pane_id: &str) -> Result<()> {
     backend.mutation(&Request::StartService {
@@ -1576,20 +1877,6 @@ mod tests {
         assert_eq!(status_hint("C-q"), "Ctrl+q: back to tux");
         assert_eq!(status_hint("M-x"), "Alt+x: back to tux");
         assert_eq!(status_hint("F5"), "F5: back to tux");
-    }
-
-    #[test]
-    fn shell_kind_and_tracked_script() {
-        assert_eq!(shell_kind("/bin/sh"), Some(ShellKind::Posix));
-        assert_eq!(shell_kind("-zsh"), Some(ShellKind::Posix));
-        assert_eq!(shell_kind("/usr/bin/fish"), Some(ShellKind::Fish));
-        assert_eq!(shell_kind("nu"), None);
-        let posix = tracked_script(ShellKind::Posix, "exit 7", "/tmp/rc file");
-        assert_eq!(
-            posix,
-            "exit 7\n__tux_rc=$?\nprintf '%s\\n' \"$__tux_rc\" > '/tmp/rc file'\n"
-        );
-        assert_eq!(shell_quote("a'b"), "'a'\\''b'");
     }
 
     #[test]

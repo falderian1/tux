@@ -159,6 +159,8 @@ fn fixture_config() -> Config {
         preview_lines: 500,
         log_dir: None,
         theme: Default::default(),
+        theme_overrides: Default::default(),
+        severity: Vec::new(),
         notify: false,
         profiles: Default::default(),
         keymap: Default::default(),
@@ -1156,6 +1158,10 @@ fn palette_bulk_actions_stop_restart_kill_and_misc() {
         h.key(KeyCode::Char(c));
     }
     h.key(KeyCode::Enter);
+    assert_eq!(h.app.mode, Mode::ConfirmBulk);
+    h.expect_text("stop all services").expect_text("alpha");
+    h.key(KeyCode::Char('y'));
+    assert_eq!(h.app.mode, Mode::Normal);
     assert!(matches!(
         h.app.services[0].op,
         Op::Stopping { restart: false, .. }
@@ -1171,6 +1177,7 @@ fn palette_bulk_actions_stop_restart_kill_and_misc() {
         h.key(KeyCode::Char(c));
     }
     h.key(KeyCode::Enter);
+    h.key(KeyCode::Char('y'));
     assert!(matches!(
         h.app.services[0].op,
         Op::Stopping { restart: true, .. }
@@ -1277,6 +1284,9 @@ fn palette_group_actions_stop_only_group_members() {
         h.key(KeyCode::Char(c));
     }
     h.key(KeyCode::Enter);
+    assert_eq!(h.app.mode, Mode::ConfirmBulk);
+    h.expect_text("stop group backend").expect_text("beta");
+    h.key(KeyCode::Char('y'));
     assert!(matches!(
         h.app.services[0].op,
         Op::Stopping { restart: false, .. }
@@ -2539,4 +2549,521 @@ fn random_cycles_keep_invariants_and_render() {
             );
         }
     }
+}
+
+fn temp_road_config(tag: &str) -> (PathBuf, PathBuf) {
+    let dir = std::env::temp_dir().join(format!(
+        "tux-road-{tag}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let cfg_path = dir.join("tux.json");
+    std::fs::write(
+        &cfg_path,
+        r#"{"session":"road","theme":"auto","services":[{"name":"alpha","cwd":"/tmp","cmd":"sleep 30"},{"name":"beta","cwd":"/tmp","cmd":"sleep 30"}]}"#,
+    )
+    .unwrap();
+    (dir, cfg_path)
+}
+
+fn app_from_path(cfg_path: &PathBuf) -> (App, Receiver<PollCmd>) {
+    let cfg = tux::config::load(cfg_path).unwrap();
+    let (tx, rx) = mpsc::channel();
+    let app = App::new(
+        &cfg,
+        vec![
+            Some(("@0".into(), "%0".into())),
+            Some(("@1".into(), "%1".into())),
+        ],
+        Backend::new(Some("tux-road-no-server".into())),
+        tx,
+        None,
+    );
+    (app, rx)
+}
+
+#[test]
+fn details_overlay_profile_badge_and_all_blockers() {
+    let (app, rx) = fixture_app();
+    let mut h = Harness::new(app, rx, 120, 30);
+    h.app.active_profile = Some("dev".into());
+    h.app.services[1].cfg.groups = vec!["backend".into()];
+    h.app.services[1].cfg.depends_on = vec!["gamma".into(), "nope".into()];
+    h.app.services[1].cfg.url = Some("http://localhost:9999".into());
+    h.key(KeyCode::Char('2'));
+    h.tick();
+    h.expect_text("profile dev")
+        .expect_text("▾ backend")
+        .expect_text("waiting for gamma, nope");
+
+    h.key(KeyCode::Char('i'));
+    assert!(h.app.details_open);
+    h.expect_text("service: beta")
+        .expect_text("depends_on")
+        .expect_text("gamma ○ unmet, nope ○ unmet")
+        .expect_text("http://localhost:9999");
+    h.key(KeyCode::Esc);
+    assert!(!h.app.details_open);
+    h.expect_no_text("service: beta");
+}
+
+#[test]
+fn messages_overlay_keeps_pinned_errors_until_dismissed() {
+    let (app, rx) = fixture_app();
+    let mut h = Harness::new(app, rx, 100, 30);
+    h.msg(PollMsg::CaptureError("preview capture failed: boom".into()));
+    h.advance(Duration::from_secs(5));
+    h.tick();
+    h.expect_text("preview capture failed: boom");
+    assert!(h.app.status_pinned);
+
+    h.key(KeyCode::Char('m'));
+    assert!(h.app.messages_open);
+    h.expect_text("messages (")
+        .expect_text("preview capture failed: boom");
+    h.key(KeyCode::Esc);
+    assert!(!h.app.messages_open);
+    h.key(KeyCode::Esc);
+    assert!(h.app.status_msg.is_none());
+    assert!(!h.app.status_pinned);
+
+    h.key(KeyCode::Char('y'));
+    h.expect_text("copied 17 lines");
+    h.advance(Duration::from_secs(4));
+    h.tick();
+    assert!(h.app.status_msg.is_none());
+}
+
+#[test]
+fn short_terminal_collapses_hero_and_keeps_console() {
+    assert_eq!(ui::hero_height(24), 3);
+    assert_eq!(ui::hero_height(14), 1);
+    let (app, rx) = fixture_app();
+    let mut h = Harness::new(app, rx, 80, 24);
+    h.resize(60, 14);
+    h.key(KeyCode::Tab);
+    assert_eq!(h.app.focus, Focus::Preview);
+    h.expect_text("output")
+        .expect_text("line 30")
+        .expect_text("alpha")
+        .expect_no_text("cmd ");
+}
+
+#[test]
+fn z_zooms_output_and_restores_rail() {
+    let (app, rx) = fixture_app();
+    let mut h = Harness::new(app, rx, 120, 30);
+    let normal_cols = h.app.preview_size.0;
+    h.expect_text("tab → output");
+    h.key(KeyCode::Char('z'));
+    assert!(h.app.zoom);
+    assert!(h.app.preview_size.0 > normal_cols);
+    h.expect_no_text("tab → output");
+    h.key(KeyCode::Char('l'));
+    let zoomed_cols = h.app.preview_size.0;
+    h.key(KeyCode::Char('z'));
+    assert!(!h.app.zoom);
+    assert!(h.app.preview_size.0 < zoomed_cols);
+    h.expect_text("tab → services");
+}
+
+#[test]
+fn theme_picker_previews_saves_and_cancels() {
+    let (dir, cfg_path) = temp_road_config("theme");
+    let (app, rx) = app_from_path(&cfg_path);
+    let mut h = Harness::new(app, rx, 100, 30);
+    h.key(KeyCode::Char('t'));
+    assert!(h.app.theme_picker.is_some());
+    h.expect_text("theme").expect_text("preview · Enter save");
+    let before = h.app.theme;
+    h.key(KeyCode::Right);
+    assert_ne!(h.app.theme, before);
+    h.key(KeyCode::Esc);
+    assert_eq!(h.app.theme, before);
+    assert!(h.app.theme_picker.is_none());
+
+    h.key(KeyCode::Char('t'));
+    h.key(KeyCode::Right);
+    let chosen = h.app.theme;
+    h.key(KeyCode::Enter);
+    assert_eq!(h.app.theme, chosen);
+    assert!(h.app.theme_override);
+    let snap_path = tux::snapshot::path_for(&cfg_path);
+    let snap = tux::snapshot::load(&snap_path).expect("snapshot saved");
+    assert_eq!(snap.theme, chosen.label());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn global_search_finds_matches_across_services_and_jumps() {
+    let (app, rx) = fixture_app();
+    let mut h = Harness::new(app, rx, 100, 30);
+    h.msg(capture("%1", &["boot", "needle here", "done"]));
+    h.key(KeyCode::Char('S'));
+    assert!(h.app.global_search.is_some());
+    for c in "needle".chars() {
+        h.key(KeyCode::Char(c));
+    }
+    h.expect_text("beta:2").expect_text("needle here");
+    h.key(KeyCode::Enter);
+    assert!(h.app.global_search.is_none());
+    assert_eq!(h.app.selected, 1);
+    assert_eq!(h.app.search_query, "needle");
+    assert_eq!(h.app.search_line, Some(1));
+}
+
+#[test]
+fn unseen_activity_marks_rail_and_clears_on_select() {
+    let (app, rx) = fixture_app();
+    let mut h = Harness::new(app, rx, 100, 30);
+    h.msg(capture("%1", &["1", "2", "3", "4", "5", "6"]));
+    assert_eq!(h.app.services[1].unseen, 1);
+    h.expect_text("•");
+    h.key(KeyCode::Char('2'));
+    assert_eq!(h.app.services[1].unseen, 0);
+}
+
+#[test]
+fn keymap_editor_rebinds_and_persists() {
+    let (dir, cfg_path) = temp_road_config("keys");
+    let (app, rx) = app_from_path(&cfg_path);
+    let mut h = Harness::new(app, rx, 100, 30);
+    h.key(KeyCode::Char('K'));
+    assert!(h.app.keymap_editor.is_some());
+    h.expect_text("key bindings").expect_text("quit");
+    h.key(KeyCode::Enter);
+    h.key(KeyCode::Char('w'));
+    assert_eq!(h.app.keymap.quit(), 'w');
+    assert!(!h.app.keymap_editor.as_ref().unwrap().capturing);
+    let text = std::fs::read_to_string(&cfg_path).unwrap();
+    assert!(text.contains("\"quit\": \"w\""), "{text}");
+
+    h.key(KeyCode::Enter);
+    h.key(KeyCode::Char('j'));
+    assert_eq!(h.app.keymap.quit(), 'w');
+    h.expect_text("conflict");
+    h.key(KeyCode::Esc);
+    h.key(KeyCode::Esc);
+    assert!(h.app.keymap_editor.is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn paste_is_ignored_outside_typing_and_reports_send_failure_in_typing() {
+    let (app, rx) = fixture_app();
+    let mut h = Harness::new(app, rx, 80, 24);
+    h.app.status_msg = None;
+    h.app.handle_paste("hello".into());
+    assert!(h.app.status_msg.is_none());
+    h.key(KeyCode::Enter);
+    assert!(h.app.interactive);
+    h.app.handle_paste("hello".into());
+    let msg = h
+        .app
+        .status_msg
+        .as_ref()
+        .map(|(m, _)| m.clone())
+        .unwrap_or_default();
+    assert!(msg.contains("paste failed"), "{msg}");
+}
+
+#[test]
+fn service_editor_shows_inline_validation_and_field_help() {
+    let (dir, cfg_path) = temp_road_config("editor");
+    let (app, rx) = app_from_path(&cfg_path);
+    let mut h = Harness::new(app, rx, 100, 30);
+    h.key(KeyCode::Char('e'));
+    assert!(h.app.service_editor.is_some());
+    h.expect_text("name:").expect_text("unique name");
+    h.app.service_editor.as_mut().unwrap().fields[0].value = "bad name!".into();
+    h.ctrl('s');
+    assert!(h.app.service_editor.is_some());
+    assert!(h.app.service_editor.as_ref().unwrap().error.is_some());
+    h.expect_text("✕");
+    h.key(KeyCode::Esc);
+    assert!(h.app.service_editor.is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn bulk_confirmation_can_be_cancelled() {
+    let (app, rx) = fixture_app();
+    let mut h = Harness::new(app, rx, 100, 30);
+    h.ctrl('p');
+    for c in "stop all".chars() {
+        h.key(KeyCode::Char(c));
+    }
+    h.key(KeyCode::Enter);
+    assert_eq!(h.app.mode, Mode::ConfirmBulk);
+    h.expect_text("stop all services").expect_text("esc cancel");
+    h.key(KeyCode::Esc);
+    assert_eq!(h.app.mode, Mode::Normal);
+    assert_eq!(h.app.services[0].op, Op::None);
+    h.expect_text("bulk action cancelled");
+}
+
+#[test]
+fn split_stage_shows_selected_and_next_service() {
+    let (app, rx) = fixture_app();
+    let mut h = Harness::new(app, rx, 140, 30);
+    let normal_cols = h.app.preview_size.0;
+    h.key(KeyCode::Char('\\'));
+    assert!(h.app.split);
+    assert!(h.app.preview_size.0 < normal_cols);
+    h.expect_text(" beta ").expect_text("live output");
+    h.key(KeyCode::Char('\\'));
+    assert!(!h.app.split);
+    assert_eq!(h.app.preview_size.0, normal_cols);
+    h.expect_text("live output");
+}
+
+#[test]
+fn overview_grid_navigates_and_selects_service() {
+    let (app, rx) = fixture_app();
+    let mut h = Harness::new(app, rx, 100, 30);
+    h.key(KeyCode::Char('g'));
+    assert!(h.app.overview.is_some());
+    h.expect_text("overview (3 services)")
+        .expect_text("alpha")
+        .expect_text("beta")
+        .expect_text("gamma");
+    h.key(KeyCode::Down);
+    assert_eq!(h.app.overview, Some(1));
+    h.key(KeyCode::Enter);
+    assert!(h.app.overview.is_none());
+    assert_eq!(h.app.selected, 1);
+}
+
+#[test]
+fn group_collapse_hides_rows_and_header_click_expands() {
+    let (app, rx) = fixture_app();
+    let mut h = Harness::new(app, rx, 100, 30);
+    h.app.services[0].cfg.groups = vec!["backend".into()];
+    h.app.services[1].cfg.groups = vec!["backend".into()];
+    h.app.services[2].cfg.groups = vec!["ops".into()];
+    h.tick();
+    h.expect_text("▾ backend").expect_text("01 ● alpha");
+    h.key(KeyCode::Char('c'));
+    assert!(h.app.collapsed_groups.contains("backend"));
+    assert_eq!(h.app.selected, 2);
+    h.expect_text("▸ backend · 2").expect_no_text("01 ● alpha");
+    // list starts at row 4: header backend is row 4, gamma row 5.
+    h.mouse(MouseEventKind::Down(MouseButton::Left), 5, 4);
+    assert!(!h.app.collapsed_groups.contains("backend"));
+    h.expect_text("▾ backend");
+}
+
+#[test]
+fn severity_rules_tint_lines_and_jump_between_matches() {
+    let dir = std::env::temp_dir().join(format!(
+        "tux-road-sev-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let cfg_path = dir.join("tux.json");
+    std::fs::write(
+        &cfg_path,
+        r#"{"session":"sev","severity":[{"level":"error","pattern":"error\\s+\\d+"},{"level":"warn","pattern":"warn"}],"services":[{"name":"alpha","cwd":"/tmp","cmd":"sleep 30"},{"name":"beta","cwd":"/tmp","cmd":"sleep 30"}]}"#,
+    )
+    .unwrap();
+    let (mut app, rx) = app_from_path(&cfg_path);
+    app.services[0].state = ServiceState::Running("node".into());
+    app.services[0].last_command = "node".into();
+    let mut h = Harness::new(app, rx, 100, 30);
+    assert_eq!(h.app.severity.len(), 2);
+    let mut lines: Vec<String> = (0..40).map(|i| format!("info line {i}")).collect();
+    lines[25] = "ERROR 42 broke".into();
+    lines[5] = "ERROR 7 broke".into();
+    lines[10] = "warn slow".into();
+    let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+    h.msg(capture("%0", &refs));
+    let (x, y) = preview_cell_for(&h, 25, 0);
+    let cell = h.term.backend().buffer()[(x, y)].clone();
+    assert_eq!(cell.style().fg, Some(Color::Red));
+    assert!(cell.style().add_modifier.contains(Modifier::BOLD));
+    assert_eq!(h.app.services[0].preview.scroll_from_bottom, 0);
+    h.key(KeyCode::Char('>'));
+    assert!(h.app.services[0].preview.scroll_from_bottom > 0);
+    h.expect_text("severity match");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn theme_file_overrides_named_ansi_slots() {
+    let dir = std::env::temp_dir().join(format!(
+        "tux-road-theme-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let theme_path = dir.join("theme.json");
+    std::fs::write(&theme_path, r#"{"cyan":"magenta"}"#).unwrap();
+    let cfg_path = dir.join("tux.json");
+    std::fs::write(
+        &cfg_path,
+        r#"{"session":"th","theme_file":"theme.json","services":[{"name":"alpha","cwd":"/tmp","cmd":"sleep 30"}]}"#,
+    )
+    .unwrap();
+    let (app, rx) = app_from_path(&cfg_path);
+    let h = Harness::new(app, rx, 80, 24);
+    assert_eq!(
+        h.app.theme_overrides.map.get("cyan").map(String::as_str),
+        Some("magenta")
+    );
+    let buf = h.term.backend().buffer();
+    let has =
+        |color: Color| (0..80).any(|x| (0..24).any(|y| buf[(x, y)].style().fg == Some(color)));
+    assert!(has(Color::Magenta), "cyan should map to magenta");
+    assert!(!has(Color::Cyan), "cyan slot should be overridden");
+
+    // Reject a non-ANSI slot name in theme_file.
+    std::fs::write(&theme_path, "{\"cyan\":\"rgb\"}").unwrap();
+    assert!(tux::config::load(&cfg_path).is_err());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rail_reorder_persists_service_order_to_config() {
+    let dir = std::env::temp_dir().join(format!(
+        "tux-road-order-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let cfg_path = dir.join("tux.json");
+    let base = r#"{"session":"ord","services":[SERVICES]}"#;
+    let full = base.replace(
+        "SERVICES",
+        r#"{"name":"alpha","cwd":"/tmp","cmd":"sleep 30"},{"name":"beta","cwd":"/tmp","cmd":"sleep 30"},{"name":"gamma","cwd":"/tmp","cmd":"sleep 30"}"#,
+    );
+    std::fs::write(&cfg_path, full).unwrap();
+    let cfg = tux::config::load(&cfg_path).unwrap();
+    let (tx, rx) = mpsc::channel();
+    let app = App::new(
+        &cfg,
+        vec![
+            Some(("@0".into(), "%0".into())),
+            Some(("@1".into(), "%1".into())),
+            None,
+        ],
+        Backend::new(Some("tux-road-no-server".into())),
+        tx,
+        None,
+    );
+    let mut h = Harness::new(app, rx, 100, 30);
+    h.key(KeyCode::Char(']'));
+    assert_eq!(h.app.selected, 1);
+    assert_eq!(h.app.services[0].cfg.name, "beta");
+    let text = std::fs::read_to_string(&cfg_path).unwrap();
+    let beta_at = text.find("\"name\": \"beta\"").unwrap();
+    let alpha_at = text.find("\"name\": \"alpha\"").unwrap();
+    assert!(
+        beta_at < alpha_at,
+        "beta must be written before alpha:\n{text}"
+    );
+    h.expect_text("moved alpha down");
+    h.key(KeyCode::Char('['));
+    let text = std::fs::read_to_string(&cfg_path).unwrap();
+    let beta_at = text.find("\"name\": \"beta\"").unwrap();
+    let alpha_at = text.find("\"name\": \"alpha\"").unwrap();
+    assert!(alpha_at < beta_at, "alpha restored before beta:\n{text}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn structural_keys_are_remappable_and_validated() {
+    let (app, rx) = fixture_app();
+    let mut h = Harness::new(app, rx, 100, 30);
+    let mut overrides = BTreeMap::new();
+    overrides.insert("edit_service".to_string(), "w".to_string());
+    h.app.keymap = tux::config::Keymap::from_overrides(&overrides).unwrap();
+    h.key(KeyCode::Char('w'));
+    assert!(h.app.service_editor.is_some());
+    h.key(KeyCode::Esc);
+
+    // Reserved and conflicting bindings are rejected for new actions too.
+    let mut bad = BTreeMap::new();
+    bad.insert("next_match".to_string(), "j".to_string());
+    assert!(tux::config::Keymap::from_overrides(&bad).is_err());
+    let mut bad = BTreeMap::new();
+    bad.insert("palette".to_string(), "s".to_string());
+    assert!(tux::config::Keymap::from_overrides(&bad).is_err());
+}
+
+#[test]
+fn named_modifier_and_range_bindings_work() {
+    let (app, rx) = fixture_app();
+    let mut h = Harness::new(app, rx, 100, 30);
+    let mut overrides = BTreeMap::new();
+    overrides.insert("palette".to_string(), "C-k".to_string());
+    overrides.insert("quit".to_string(), "C-q".to_string());
+    overrides.insert("page_up".to_string(), "w".to_string());
+    overrides.insert("select_index".to_string(), "!-)".to_string());
+    h.app.keymap = tux::config::Keymap::from_overrides(&overrides).unwrap();
+    assert_eq!(h.app.keymap.label("palette"), "ctrl+k");
+
+    h.ctrl('p');
+    assert!(!h.app.palette_open, "old palette key must be ignored");
+    h.ctrl('k');
+    assert!(h.app.palette_open);
+    h.key(KeyCode::Esc);
+    assert!(!h.app.palette_open);
+
+    h.key(KeyCode::Char('1'));
+    assert_eq!(h.app.selected, 0, "old digit range must be ignored");
+    h.key(KeyCode::Char(')'));
+    assert_eq!(h.app.selected, 0, "out-of-range index is ignored");
+    h.key(KeyCode::Char('"'));
+    assert_eq!(h.app.selected, 1);
+    h.key(KeyCode::Char('!'));
+    assert_eq!(h.app.selected, 0);
+
+    h.key(KeyCode::Tab);
+    assert_eq!(h.app.focus, Focus::Preview);
+    h.key(KeyCode::Char('w'));
+    assert!(h.app.services[0].preview.scroll_from_bottom > 0);
+
+    let named = tux::config::Keymap::from_overrides(&BTreeMap::from([(
+        "back".to_string(),
+        "Backspace".to_string(),
+    )]))
+    .unwrap();
+    assert_eq!(named.label("back"), "Backspace");
+
+    let bad = BTreeMap::from([("quit".to_string(), "Bogus".to_string())]);
+    assert!(tux::config::Keymap::from_overrides(&bad).is_err());
+
+    h.ctrl('q');
+    assert!(h.app.quit);
+
+    let (app, rx) = fixture_app();
+    let mut h = Harness::new(app, rx, 100, 30);
+    let arrow = tux::config::Keymap::from_overrides(&BTreeMap::from([(
+        "up_arrow".to_string(),
+        "u".to_string(),
+    )]))
+    .unwrap();
+    assert_eq!(arrow.label("up_arrow"), "u");
+    h.app.keymap = arrow;
+    h.key(KeyCode::Char('2'));
+    assert_eq!(h.app.selected, 1);
+    h.key(KeyCode::Up);
+    h.tick();
+    assert_eq!(h.app.selected, 1, "old arrow key must be ignored");
+    h.key(KeyCode::Char('u'));
+    assert_eq!(h.app.selected, 0);
 }

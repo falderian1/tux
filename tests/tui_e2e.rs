@@ -500,12 +500,20 @@ fn live_tui_interactive_preview_sends_keys_and_keeps_prompt() {
     env.send_keys(&["C-c"]);
     env.wait_until(
         "interactive Ctrl+C reaches pane",
-        || !env.window_running("beta"),
+        || env.service_output("beta").contains("^C"),
         Duration::from_secs(5),
     );
     env.wait_for(
         "interactive stays open after Ctrl+C",
         |s| s.contains("live output interactive"),
+        Duration::from_secs(5),
+    );
+
+    env.send_text("exit");
+    env.send_keys(&["Enter"]);
+    env.wait_until(
+        "interactive shell exits",
+        || !env.window_running("beta"),
         Duration::from_secs(5),
     );
 
@@ -1296,6 +1304,12 @@ fn live_tui_palette_bulk_actions_and_theme() {
     );
     env.send_text("restart all");
     env.send_keys(&["Enter"]);
+    env.wait_for(
+        "restart confirm modal",
+        |s| s.contains("restart all services") && s.contains("y confirm"),
+        Duration::from_secs(5),
+    );
+    env.send_keys(&["y"]);
     env.wait_until(
         "restart all reran both commands",
         || {
@@ -1303,6 +1317,11 @@ fn live_tui_palette_bulk_actions_and_theme() {
                 && env.exact_line_count("beta", "beta-ready") >= 2
         },
         Duration::from_secs(10),
+    );
+    env.wait_for(
+        "both services running again",
+        |s| s.contains("● 2 running"),
+        Duration::from_secs(8),
     );
 
     // Stop all should leave both services idle.
@@ -1313,7 +1332,18 @@ fn live_tui_palette_bulk_actions_and_theme() {
         Duration::from_secs(5),
     );
     env.send_text("stop all");
+    env.wait_for(
+        "palette stop item",
+        |s| s.contains("stop all services"),
+        Duration::from_secs(5),
+    );
     env.send_keys(&["Enter"]);
+    env.wait_for(
+        "stop confirm modal",
+        |s| s.contains("stop all services") && s.contains("y confirm"),
+        Duration::from_secs(5),
+    );
+    env.send_keys(&["y"]);
     env.wait_for(
         "stop all idles services",
         |s| s.contains("○ 2 idle"),

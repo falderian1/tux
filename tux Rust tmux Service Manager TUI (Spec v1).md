@@ -2,6 +2,11 @@
 
 Specification v1. Revised from the original draft; the last section lists what changed and why.
 
+> **Status:** kept for architecture history. The shipped UI went beyond v1: §4
+> non-goals (crash exit codes, log search, dependency ordering, TUI config
+> editing) are implemented, and §7 keybindings are superseded by the in-app `?`
+> sheet. See `design/ui-ux-roadmap.md` for the current inventory.
+
 ## 1. Overview
 
 tux is a fast, single-binary Rust TUI that manages local microservices as windows of a real tmux session. Every service runs inside an interactive shell in its own tmux window, so Ctrl+C stops the service and leaves a live prompt for ad-hoc commands. tux adds a status sidebar, a live colored preview of the selected service, and one-key start, stop, restart and attach.
@@ -340,7 +345,7 @@ capture-pane -p -e -t %PANE -S -N      # N = preview_lines
 | Key | Action | Behavior |
 | --- | --- | --- |
 | `j` / `k` / Down / Up | Select | Moves the selection and immediately refreshes the preview. |
-| Enter | Attach | Section 6.10. |
+| Enter | Interactive typing | Sends keys into the pane; Esc or Ctrl+q exits. (v1 attached the tmux client; the TUI now types into the preview.) |
 | `s` | Start | Idle: start. Missing: recreate and start. Running: message “already running”. |
 | `x` | Stop | Running or Stopping: send Ctrl+C. Idle: message “not running”. |
 | `r` | Restart | Section 6.7. |

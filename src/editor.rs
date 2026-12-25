@@ -19,6 +19,77 @@ pub struct ServiceEditor {
     pub selected: usize,
     pub editing: bool,
     pub buffer: String,
+    pub error: Option<String>,
+}
+
+pub fn field_help(label: &str) -> &'static str {
+    match label {
+        "name" => "unique name: letters, digits, . _ - (max 32 chars)",
+        "cmd" => "shell command run inside cwd (single line)",
+        "cwd" => "working directory; relative resolves from tux.json",
+        "shell" => "optional shell override, e.g. bash or zsh",
+        "env_file" => "optional .env path; defaults to .env in cwd",
+        "autostart" => "true or false: start with the tux session",
+        "timeout" => "seconds after Ctrl+C before force kill",
+        "groups" => "comma-separated group names",
+        "depends_on" => "comma-separated services that start first",
+        "port" => "optional localhost port probed for readiness",
+        "url" => "optional URL opened with o",
+        _ => "",
+    }
+}
+
+pub fn save_keymap_binding(path: &Path, action: &str, token: &str) -> Result<()> {
+    let text =
+        std::fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?;
+    let mut root: Value = serde_json::from_str(&text)
+        .with_context(|| format!("invalid JSON in {}", path.display()))?;
+    let obj = root
+        .as_object_mut()
+        .context("config root is not an object")?;
+    let map = obj
+        .entry("keymap")
+        .or_insert_with(|| Value::Object(Map::new()));
+    let map = map.as_object_mut().context("keymap is not an object")?;
+    map.insert(action.to_string(), Value::String(token.to_string()));
+    save_root_validated(path, &root)
+}
+
+/// Rewrite the `services` array order in tux.json to match `names`.
+pub fn save_service_order(path: &Path, names: &[String]) -> Result<()> {
+    let text =
+        std::fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?;
+    let mut root: Value = serde_json::from_str(&text)
+        .with_context(|| format!("invalid JSON in {}", path.display()))?;
+    let services = root
+        .get("services")
+        .and_then(Value::as_array)
+        .cloned()
+        .context("services array missing")?;
+    if services.len() != names.len() {
+        bail!("config services changed on disk; reload and retry");
+    }
+    let mut by_name: std::collections::HashMap<String, Value> = std::collections::HashMap::new();
+    for svc in services {
+        let name = svc
+            .get("name")
+            .and_then(Value::as_str)
+            .context("service is missing name")?
+            .to_string();
+        by_name.insert(name, svc);
+    }
+    let mut ordered = Vec::with_capacity(names.len());
+    for name in names {
+        let svc = by_name
+            .remove(name)
+            .with_context(|| format!("service {name:?} missing from config"))?;
+        ordered.push(svc);
+    }
+    let obj = root
+        .as_object_mut()
+        .context("config root is not an object")?;
+    obj.insert("services".into(), Value::Array(ordered));
+    save_root_validated(path, &root)
 }
 
 impl ServiceEditor {
@@ -34,6 +105,7 @@ impl ServiceEditor {
             field.value = self.buffer.trim().to_string();
         }
         self.editing = false;
+        self.error = None;
     }
 }
 

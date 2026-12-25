@@ -26,6 +26,7 @@ pub enum PollMsg {
 
 pub enum PollCmd {
     Select { window_id: String, pane_id: String },
+    Watch { panes: Vec<(String, String)> },
     Resize { cols: u16, rows: u16 },
     Pause(Sender<()>),
     Resume,
@@ -36,6 +37,7 @@ pub enum PollCmd {
 
 const PANES_INTERVAL: Duration = Duration::from_millis(500);
 const CAPTURE_INTERVAL: Duration = Duration::from_millis(200);
+const WATCH_INTERVAL: Duration = Duration::from_millis(120);
 const USAGE_INTERVAL: Duration = Duration::from_secs(1);
 
 pub fn spawn(
@@ -48,10 +50,14 @@ pub fn spawn(
     thread::spawn(move || {
         let mut paused = false;
         let mut selected: Option<(String, String)> = None;
+        let mut watch: Vec<(String, String)> = Vec::new();
+        let mut watch_cursor = 0usize;
+        let mut watch_history: HashMap<String, usize> = HashMap::new();
         let mut size: (u16, u16) = (0, 0);
 
         let mut next_panes = Instant::now();
         let mut next_capture = Instant::now();
+        let mut next_watch = Instant::now();
         let mut next_usage = Instant::now();
         let mut next_health = Instant::now();
         let mut health_targets: Vec<(String, u16)> = Vec::new();
@@ -70,7 +76,8 @@ pub fn spawn(
             } else {
                 let np = next_panes.saturating_duration_since(now);
                 let nc = next_capture.saturating_duration_since(now);
-                np.min(nc)
+                let nw = next_watch.saturating_duration_since(now);
+                np.min(nc).min(nw)
             };
 
             let first = match rx_cmd.recv_timeout(timeout) {
@@ -102,6 +109,11 @@ pub fn spawn(
                             }
                         }
                     }
+                    PollCmd::Watch { panes } => {
+                        watch = panes;
+                        watch_cursor = 0;
+                        next_watch = Instant::now();
+                    }
                     PollCmd::Resize { cols, rows } => {
                         size = (cols, rows);
                         force_capture = true;
@@ -122,9 +134,11 @@ pub fn spawn(
                         paused = false;
                         next_panes = Instant::now();
                         next_capture = Instant::now();
+                        next_watch = Instant::now();
                         next_usage = Instant::now();
                         force_capture = true;
                         last_bytes.clear();
+                        watch_history.clear();
                         last_pane = None;
                         last_history = 0;
                         last_cursor = None;
@@ -159,7 +173,15 @@ pub fn spawn(
                         session_lost_sent = false;
                         if now >= next_usage {
                             next_usage = now + USAGE_INTERVAL;
-                            if let Some(usage) = backend.pane_usage(&panes) {
+                            let visible: Vec<_> = match &selected {
+                                Some((_, pane_id)) => panes
+                                    .iter()
+                                    .filter(|p| &p.pane_id == pane_id)
+                                    .cloned()
+                                    .collect(),
+                                None => Vec::new(),
+                            };
+                            if let Some(usage) = backend.pane_usage(&visible) {
                                 let _ = tx_msg.send(PollMsg::Usage(usage));
                             }
                         }
@@ -203,8 +225,8 @@ pub fn spawn(
             if now >= next_capture {
                 next_capture = now + CAPTURE_INTERVAL;
                 if let Some((_, pane_id)) = selected.clone() {
-                    match backend.capture_pane(&pane_id, preview_lines) {
-                        Ok(captured) => {
+                    match backend.capture_pane_cached(&pane_id, preview_lines, force_capture) {
+                        Ok(Some(captured)) => {
                             last_capture_error = None;
                             session_lost_sent = false;
                             let same_pane = last_pane.as_deref() == Some(pane_id.as_str());
@@ -242,6 +264,10 @@ pub fn spawn(
                                 });
                             }
                         }
+                        Ok(None) => {
+                            last_capture_error = None;
+                            session_lost_sent = false;
+                        }
                         Err(e) => match backend.has_session(&session) {
                             Ok(false) => {
                                 if !session_lost_sent {
@@ -260,6 +286,43 @@ pub fn spawn(
                                 let _ = tx_msg.send(PollMsg::Error(he.to_string()));
                             }
                         },
+                    }
+                }
+            }
+            // Background captures for non-selected services feed unseen
+            // activity markers and the global log search.
+            let now = Instant::now();
+            if now >= next_watch && !watch.is_empty() {
+                next_watch = now + WATCH_INTERVAL;
+                for _ in 0..watch.len() {
+                    if watch.is_empty() {
+                        break;
+                    }
+                    watch_cursor %= watch.len();
+                    let (_, pane_id) = watch[watch_cursor].clone();
+                    watch_cursor += 1;
+                    if selected.as_ref().map(|(_, p)| p.as_str()) == Some(pane_id.as_str()) {
+                        continue;
+                    }
+                    match backend.capture_pane_cached(&pane_id, preview_lines, false) {
+                        Ok(Some(captured)) => {
+                            let old_history = watch_history.get(&pane_id).copied().unwrap_or(0);
+                            let history_delta = captured.history_size.saturating_sub(old_history);
+                            watch_history.insert(pane_id.clone(), captured.history_size);
+                            let mut text = parse_capture_raw(&captured.bytes);
+                            trim_trailing_blanks(&mut text);
+                            let lines = text.lines.len();
+                            let _ = tx_msg.send(PollMsg::Capture {
+                                pane_id,
+                                text,
+                                lines,
+                                history_delta,
+                                cursor: None,
+                            });
+                            break;
+                        }
+                        Ok(None) => continue,
+                        Err(_) => continue,
                     }
                 }
             }

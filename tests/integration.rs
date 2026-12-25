@@ -166,7 +166,7 @@ fn service_ignoring_ctrl_c_reaches_slow_stop() {
     let env = TestEnv::new("slow");
     let dir = env.dir.to_string_lossy();
     env.write_cfg(&format!(
-        "{{\"session\": \"s3\", \"socket\": \"{}\", \"services\": [{{\"name\": \"stubborn\", \"cwd\": \"{dir}\", \"cmd\": \"bash -c 'trap \\\"\\\" INT; while true; do sleep 1; done'\"}}]}}",
+        "{{\"session\": \"s3\", \"socket\": \"{}\", \"services\": [{{\"name\": \"stubborn\", \"cwd\": \"{dir}\", \"cmd\": \"bash -c 'trap \\\"\\\" INT; echo ready; while true; do sleep 1; done'\"}}]}}",
         env.socket
     ));
     let cfg = env.config();
@@ -184,6 +184,13 @@ fn service_ignoring_ctrl_c_reaches_slow_stop() {
     };
     assert!(wait_until(
         || matches!(observe(), ServiceState::Running(_)),
+        Duration::from_secs(5)
+    ));
+    assert!(wait_until(
+        || tmux
+            .capture_pane(&pane, 100)
+            .map(|c| String::from_utf8_lossy(&c.bytes).contains("ready"))
+            .unwrap_or(false),
         Duration::from_secs(5)
     ));
     let now = Instant::now();

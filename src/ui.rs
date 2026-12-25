@@ -51,6 +51,8 @@ const SIDEBAR_HINTS: &[RawHint] = &[
     ("tab", "output", 1),
     ("/", "filter", 1),
     ("h/l", "panes", 2),
+    ("ctrl+p", "commands", 1),
+    ("i", "details", 2),
     ("?", "help", 0),
     ("q", "quit", 0),
 ];
@@ -62,6 +64,8 @@ const PREVIEW_HINTS: &[RawHint] = &[
     ("v", "select lines", 1),
     ("y", "copy", 1),
     ("o", "open", 2),
+    ("z", "zoom", 2),
+    ("ctrl+p", "commands", 1),
     ("enter", "type", 0),
     ("tab", "services", 1),
     ("PgUp/PgDn", "page", 1),
@@ -78,13 +82,15 @@ const NARROW_SIDEBAR_HINTS: &[RawHint] = &[
     ("j/k", "move", 2),
     ("tab", "output", 1),
     ("s/x/r", "start/stop/restart", 1),
+    ("ctrl+p", "commands", 1),
     ("?", "help", 0),
     ("q", "quit", 0),
 ];
 
 const NARROW_PREVIEW_HINTS: &[RawHint] = &[
-    ("j/k", "scroll", 2),
     ("tab", "list", 1),
+    ("j/k", "scroll", 1),
+    ("ctrl+p", "commands", 1),
     ("/", "find", 2),
     ("?", "help", 0),
     ("q", "quit", 0),
@@ -119,10 +125,21 @@ const HELP_GLOBAL: HelpSection = HelpSection {
         ("E", "edit tux.json in $EDITOR"),
         ("W", "switch workspace"),
         ("Ctrl+P", "command palette"),
+        ("i", "service details"),
+        ("m", "message history"),
+        ("z", "zoom output (hide rail)"),
+        ("t", "theme picker"),
+        ("S", "search all logs"),
+        ("K", "rebind keys"),
         ("?", "show this help"),
         ("q", "quit; leave services up"),
         ("X then y", "kill session + services"),
         ("Ctrl+C", "ignored in tux; stops pane while typing"),
+        ("c", "collapse / expand selected group"),
+        ("\\", "split stage: selected + next service"),
+        ("g", "overview grid"),
+        ("[ / ]", "move selected service and save order"),
+        ("< / >", "prev / next severity match"),
     ],
 };
 
@@ -213,10 +230,55 @@ pub fn sidebar_width(total_width: u16) -> u16 {
         .min(total_width.saturating_sub(10))
 }
 
+/// Width of the rail when output zoom is active (rail hidden).
+pub fn sidebar_width_with(total_width: u16, zoom: bool) -> u16 {
+    if zoom {
+        0
+    } else {
+        sidebar_width(total_width)
+    }
+}
+
+/// Height reserved for the hero block. Short terminals collapse it to a
+/// single summary line before the console would drop below usable size.
+pub fn hero_height(term_height: u16) -> u16 {
+    let workspace_h = term_height.saturating_sub(TOP_BAR_H + FOOTER_H);
+    let content_h = workspace_h.saturating_sub(2 + STAGE_TOP_PAD + STAGE_BOTTOM_PAD);
+    if content_h.saturating_sub(HERO_H + HERO_GAP + ACTIONLINE_H) >= 5 {
+        HERO_H
+    } else {
+        1
+    }
+}
+
+pub fn preview_inner_size_layout(width: u16, height: u16, zoom: bool, split: bool) -> (u16, u16) {
+    if !split {
+        return preview_inner_size_with(width, height, zoom);
+    }
+    let sw = sidebar_width_with(width, zoom);
+    let sep = u16::from(!is_narrow(width) && !zoom && width > sw);
+    let stage_w = width.saturating_sub(sw).saturating_sub(sep);
+    let content_w = stage_w.saturating_sub(2).saturating_sub(2 * STAGE_HPAD);
+    if is_narrow(width) || content_w < 60 {
+        return preview_inner_size_with(width, height, zoom);
+    }
+    let left_w = content_w.saturating_sub(1) / 2;
+    let cols = left_w
+        .saturating_sub(CONSOLE_BORDER)
+        .saturating_sub(2 * CONSOLE_HPAD)
+        .max(1);
+    let rows = preview_inner_size_with(width, height, zoom).1;
+    (cols, rows)
+}
+
 /// Size of the visible backend pane area inside the output block.
 pub fn preview_inner_size(width: u16, height: u16) -> (u16, u16) {
-    let sw = sidebar_width(width);
-    let sep = u16::from(!is_narrow(width) && width > sw);
+    preview_inner_size_with(width, height, false)
+}
+
+pub fn preview_inner_size_with(width: u16, height: u16, zoom: bool) -> (u16, u16) {
+    let sw = sidebar_width_with(width, zoom);
+    let sep = u16::from(!is_narrow(width) && !zoom && width > sw);
     let stage_w = width.saturating_sub(sw).saturating_sub(sep);
     let cols = stage_w
         .saturating_sub(2) // outer pane border
@@ -225,10 +287,11 @@ pub fn preview_inner_size(width: u16, height: u16) -> (u16, u16) {
         .saturating_sub(2 * CONSOLE_HPAD)
         .max(1);
     let workspace_h = height.saturating_sub(TOP_BAR_H + FOOTER_H);
+    let hero_h = hero_height(height);
     let console_h = workspace_h
         .saturating_sub(2) // outer pane border
         .saturating_sub(STAGE_TOP_PAD + STAGE_BOTTOM_PAD) // padding from main border
-        .saturating_sub(HERO_H + HERO_GAP)
+        .saturating_sub(hero_h + HERO_GAP)
         .saturating_sub(ACTIONLINE_H);
     let rows = console_h.saturating_sub(CONSOLE_BORDER).max(1);
     (cols, rows)
@@ -242,13 +305,48 @@ pub fn preview_text_position(
     col: u16,
     row: u16,
 ) -> Option<(usize, usize)> {
+    preview_text_position_with(term, lines, scroll_from_bottom, col, row, false)
+}
+
+pub fn preview_text_position_with(
+    term: (u16, u16),
+    lines: usize,
+    scroll_from_bottom: usize,
+    col: u16,
+    row: u16,
+    zoom: bool,
+) -> Option<(usize, usize)> {
+    preview_text_position_inner(term, lines, scroll_from_bottom, col, row, zoom, false)
+}
+
+pub fn preview_text_position_layout(
+    term: (u16, u16),
+    lines: usize,
+    scroll_from_bottom: usize,
+    col: u16,
+    row: u16,
+    zoom: bool,
+    split: bool,
+) -> Option<(usize, usize)> {
+    preview_text_position_inner(term, lines, scroll_from_bottom, col, row, zoom, split)
+}
+
+fn preview_text_position_inner(
+    term: (u16, u16),
+    lines: usize,
+    scroll_from_bottom: usize,
+    col: u16,
+    row: u16,
+    zoom: bool,
+    split: bool,
+) -> Option<(usize, usize)> {
     let (w, h) = term;
     if w == 0 || h == 0 {
         return None;
     }
     let workspace_y = TOP_BAR_H.min(h);
     let workspace_h = h.saturating_sub(TOP_BAR_H + FOOTER_H);
-    let stage_x = if is_narrow(w) {
+    let stage_x = if is_narrow(w) || zoom {
         0
     } else {
         sidebar_width(w).saturating_add(1)
@@ -277,17 +375,24 @@ pub fn preview_text_position(
     if content.width == 0 || content.height == 0 {
         return None;
     }
-    let console_y = content.y.saturating_add(HERO_H + HERO_GAP);
+    let hero_h = hero_height(h);
+    let console_y = content.y.saturating_add(hero_h + HERO_GAP);
     let console_h = content
         .height
-        .saturating_sub(HERO_H + HERO_GAP + ACTIONLINE_H);
+        .saturating_sub(hero_h + HERO_GAP + ACTIONLINE_H);
     if console_h < 3 {
         return None;
     }
+    let split_here = split && !is_narrow(w) && content.width >= 60;
+    let (console_x, console_w) = if split_here {
+        (content.x, content.width.saturating_sub(1) / 2)
+    } else {
+        (content.x, content.width)
+    };
     let c_inner = Rect::new(
-        content.x + 1,
+        console_x + 1,
         console_y + 1,
-        content.width.saturating_sub(CONSOLE_BORDER),
+        console_w.saturating_sub(CONSOLE_BORDER),
         console_h.saturating_sub(CONSOLE_BORDER),
     );
     let body_x = c_inner.x.saturating_add(CONSOLE_HPAD);
@@ -323,6 +428,84 @@ fn sidebar_list_geometry(height: u16) -> (u16, u16) {
     (list_y, list_h)
 }
 
+enum RailRow {
+    Header(String),
+    Service(usize),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RailHit {
+    Service(usize),
+    Group(String),
+}
+
+fn primary_group(app: &App, idx: usize) -> String {
+    app.services
+        .get(idx)
+        .and_then(|s| s.cfg.groups.first().cloned())
+        .unwrap_or_else(|| "other".into())
+}
+
+fn rail_rows(app: &App) -> Vec<RailRow> {
+    let indices = app.visible_service_indices();
+    let show_headers =
+        app.filter_query.is_empty() && app.services.iter().any(|s| !s.cfg.groups.is_empty());
+    if !show_headers {
+        return indices.into_iter().map(RailRow::Service).collect();
+    }
+    let mut rows = Vec::new();
+    let mut last: Option<String> = None;
+    for idx in indices {
+        let group = primary_group(app, idx);
+        if last.as_deref() != Some(group.as_str()) {
+            rows.push(RailRow::Header(group.clone()));
+            last = Some(group.clone());
+        }
+        if !app.collapsed_groups.contains(&group) {
+            rows.push(RailRow::Service(idx));
+        }
+    }
+    rows
+}
+
+/// Wide-rail hit test; headers toggle their group and rows select a service.
+pub fn rail_hit_at(term: (u16, u16), col: u16, row: u16, app: &App) -> Option<RailHit> {
+    if is_narrow(term.0) || app.zoom {
+        return None;
+    }
+    if col == 0 || col >= sidebar_width(term.0) {
+        return None;
+    }
+    let (list_y, list_h) = sidebar_list_geometry(term.1);
+    let list_h = list_h as usize;
+    if list_h == 0 || row < list_y || row >= list_y.saturating_add(list_h as u16) {
+        return None;
+    }
+    let rows = rail_rows(app);
+    let sel_pos = rows
+        .iter()
+        .position(|r| matches!(r, RailRow::Service(i) if *i == app.selected))
+        .unwrap_or(0);
+    let start = service_window(sel_pos, rows.len(), list_h);
+    let visible = rows.len().saturating_sub(start).min(list_h);
+    let offset = (row - list_y) as usize;
+    if offset >= visible {
+        return None;
+    }
+    match &rows[start + offset] {
+        RailRow::Service(i) => Some(RailHit::Service(*i)),
+        RailRow::Header(g) => Some(RailHit::Group(g.clone())),
+    }
+}
+
+/// Grouped wide-rail hit test (mirrors `service_at_position` for flat lists).
+pub fn service_at_position_rail(term: (u16, u16), col: u16, row: u16, app: &App) -> Option<usize> {
+    match rail_hit_at(term, col, row, app) {
+        Some(RailHit::Service(idx)) => Some(idx),
+        _ => None,
+    }
+}
+
 /// Floating services list used in narrow mode. Empty when the terminal is too
 /// small to fit a usable panel.
 fn narrow_overlay_rect(term: (u16, u16), total: usize) -> Rect {
@@ -337,8 +520,8 @@ fn narrow_overlay_rect(term: (u16, u16), total: usize) -> Rect {
     }
     let pw = (u32::from(w) * 3).div_ceil(4) as u16;
     let pw = pw.clamp(20, MAX_SIDEBAR).min(w.saturating_sub(2)).max(1);
-    let desired = (total.min(u16::MAX as usize) as u16).saturating_add(4);
-    let ph = desired.min(max_h).max(4);
+    let _ = total;
+    let ph = max_h;
     Rect::new(1, TOP_BAR_H.min(h).saturating_add(1), pw, ph)
 }
 
@@ -774,7 +957,7 @@ pub fn render_with_now(frame: &mut Frame, app: &App, now: Instant) {
     let workspace_h = area.height.saturating_sub(TOP_BAR_H + FOOTER_H);
     if workspace_h > 0 {
         let narrow = is_narrow(area.width);
-        if !narrow {
+        if !narrow && !app.zoom {
             let sw = sidebar_width(area.width);
             render_sidebar(frame, app, now, sw, workspace_y, workspace_h);
         }
@@ -792,6 +975,9 @@ pub fn render_with_now(frame: &mut Frame, app: &App, now: Instant) {
     if app.mode == Mode::ConfirmKill {
         render_confirm_kill(frame, app, area);
     }
+    if app.mode == Mode::ConfirmBulk {
+        render_confirm_bulk(frame, app, area);
+    }
     if app.palette_open {
         render_palette(frame, app);
     }
@@ -807,7 +993,83 @@ pub fn render_with_now(frame: &mut Frame, app: &App, now: Instant) {
     if let Some(failure) = &app.edit_failure {
         render_edit_failure(frame, failure);
     }
-    apply_theme(frame, app.theme);
+    if app.details_open {
+        render_details(frame, app, area);
+    }
+    if app.messages_open {
+        render_messages(frame, app, area);
+    }
+    if let Some(gs) = &app.global_search {
+        let hits = app.global_search_hits();
+        render_global_search(frame, app, gs, &hits, area);
+    }
+    if app.theme_picker.is_some() {
+        render_theme_picker(frame, app, area);
+    }
+    if let Some(ed) = &app.keymap_editor {
+        render_keymap_editor(frame, app, ed, area);
+    }
+    if app.overview.is_some() {
+        render_overview(frame, app, area);
+    }
+    apply_theme(frame, app.theme, &app.theme_overrides);
+}
+
+fn ansi_color(name: &str) -> Option<Color> {
+    Some(match name {
+        "reset" => Color::Reset,
+        "black" => Color::Black,
+        "red" => Color::Red,
+        "green" => Color::Green,
+        "yellow" => Color::Yellow,
+        "blue" => Color::Blue,
+        "magenta" => Color::Magenta,
+        "cyan" => Color::Cyan,
+        "gray" => Color::Gray,
+        "darkgray" => Color::DarkGray,
+        "lightred" => Color::LightRed,
+        "lightgreen" => Color::LightGreen,
+        "lightyellow" => Color::LightYellow,
+        "lightblue" => Color::LightBlue,
+        "lightmagenta" => Color::LightMagenta,
+        "lightcyan" => Color::LightCyan,
+        "white" => Color::White,
+        _ => return None,
+    })
+}
+
+fn color_slot_name(c: Color) -> Option<&'static str> {
+    Some(match c {
+        Color::Reset => "reset",
+        Color::Black => "black",
+        Color::Red => "red",
+        Color::Green => "green",
+        Color::Yellow => "yellow",
+        Color::Blue => "blue",
+        Color::Magenta => "magenta",
+        Color::Cyan => "cyan",
+        Color::Gray => "gray",
+        Color::DarkGray => "darkgray",
+        Color::LightRed => "lightred",
+        Color::LightGreen => "lightgreen",
+        Color::LightYellow => "lightyellow",
+        Color::LightBlue => "lightblue",
+        Color::LightMagenta => "lightmagenta",
+        Color::LightCyan => "lightcyan",
+        Color::White => "white",
+        _ => return None,
+    })
+}
+
+fn override_color(c: Color, overrides: &crate::config::ThemeOverrides) -> Color {
+    let Some(name) = color_slot_name(c) else {
+        return c;
+    };
+    overrides
+        .map
+        .get(name)
+        .and_then(|to| ansi_color(to))
+        .unwrap_or(c)
 }
 
 fn render_edit_failure(frame: &mut Frame, failure: &EditFailure) {
@@ -873,9 +1135,9 @@ fn render_service_editor(frame: &mut Frame, editor: &ServiceEditor) {
         return;
     }
     let w = area.width.saturating_sub(4).clamp(32, 96);
-    let h = (editor.fields.len() as u16 + 5)
+    let h = (editor.fields.len() as u16 + 7)
         .min(area.height.saturating_sub(2))
-        .max(6);
+        .max(8);
     let popup = centered_popup(area, w, h);
     let border_style = Style::default()
         .fg(Color::Cyan)
@@ -901,7 +1163,7 @@ fn render_service_editor(frame: &mut Frame, editor: &ServiceEditor) {
     if inner.width == 0 || inner.height == 0 {
         return;
     }
-    let list_h = inner.height.saturating_sub(2) as usize;
+    let list_h = inner.height.saturating_sub(3) as usize;
     if list_h > 0 {
         let selected = editor.selected.min(editor.fields.len().saturating_sub(1));
         let start = selected
@@ -925,10 +1187,48 @@ fn render_service_editor(frame: &mut Frame, editor: &ServiceEditor) {
             };
             let style = if is_selected {
                 Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD)
+            } else if editor
+                .error
+                .as_deref()
+                .is_some_and(|e| e.to_lowercase().contains(&field.label.to_ascii_lowercase()))
+            {
+                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)
             } else {
                 Style::default()
             };
             frame.render_widget(Paragraph::new(Line::from(Span::styled(text, style))), row);
+        }
+    }
+    if inner.height >= 3 {
+        let selected = editor.selected.min(editor.fields.len().saturating_sub(1));
+        let label = editor.fields.get(selected).map(|f| f.label).unwrap_or("");
+        let help = format!(" {}: {}", label, crate::editor::field_help(label));
+        frame.render_widget(
+            Paragraph::new(Span::styled(
+                truncate_chars(&help, inner.width as usize),
+                muted_style(),
+            )),
+            Rect::new(
+                inner.x,
+                inner.y + inner.height.saturating_sub(3),
+                inner.width,
+                1,
+            ),
+        );
+        if let Some(err) = &editor.error {
+            let error_text = format!(" ✕ {}", err.replace('\n', " "));
+            frame.render_widget(
+                Paragraph::new(Span::styled(
+                    truncate_chars(&error_text, inner.width as usize),
+                    Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+                )),
+                Rect::new(
+                    inner.x,
+                    inner.y + inner.height.saturating_sub(2),
+                    inner.width,
+                    1,
+                ),
+            );
         }
     }
     if inner.height >= 2 {
@@ -1192,8 +1492,8 @@ fn render_palette(frame: &mut Frame, app: &App) {
     }
 }
 
-fn apply_theme(frame: &mut Frame, theme: Theme) {
-    if theme == Theme::Auto {
+fn apply_theme(frame: &mut Frame, theme: Theme, overrides: &crate::config::ThemeOverrides) {
+    if theme == Theme::Auto && overrides.map.is_empty() {
         return;
     }
     let area = frame.area();
@@ -1207,9 +1507,9 @@ fn apply_theme(frame: &mut Frame, theme: Theme) {
             let Some(fg) = style.fg else {
                 continue;
             };
-            let mapped = match theme {
+            let base = match theme {
                 Theme::Mono => Color::Reset,
-                Theme::Auto => unreachable!("Auto returned early"),
+                Theme::Auto => fg,
                 Theme::Dark => match fg {
                     Color::Cyan => Color::LightCyan,
                     Color::Yellow => Color::LightYellow,
@@ -1224,6 +1524,11 @@ fn apply_theme(frame: &mut Frame, theme: Theme) {
                     Color::DarkGray => Color::Gray,
                     other => other,
                 },
+            };
+            let mapped = if theme == Theme::Mono {
+                base
+            } else {
+                override_color(base, overrides)
             };
             if mapped != fg {
                 cell.set_style(style.fg(mapped));
@@ -1244,6 +1549,9 @@ fn render_top_bar(frame: &mut Frame, app: &App) {
         Span::styled(" tux ", bold),
         Span::styled(format!("│ {} ", app.session), bar_style),
     ];
+    if let Some(profile) = &app.active_profile {
+        base.push(Span::styled(format!("│ profile {profile} "), bar_style));
+    }
     let base_w = spans_width(&base);
     let right = vec![Span::styled("? help ", bar_style)];
     let right_w = spans_width(&right);
@@ -1373,7 +1681,8 @@ fn render_sidebar(frame: &mut Frame, app: &App, now: Instant, sw: u16, y0: u16, 
     let inner_end = inner.y.saturating_add(inner.height);
     if list_h > 0 && list_y < inner_end {
         let visible_h = list_end.min(inner_end).saturating_sub(list_y);
-        let n = indices.len();
+        let rows = rail_rows(app);
+        let n = rows.len();
         if n == 0 {
             frame.render_widget(
                 Paragraph::new(Span::styled(
@@ -1383,16 +1692,42 @@ fn render_sidebar(frame: &mut Frame, app: &App, now: Instant, sw: u16, y0: u16, 
                 Rect::new(inner.x, list_y, inner.width, 1),
             );
         } else {
-            let sel_pos = indices.iter().position(|&i| i == app.selected).unwrap_or(0);
-            let start = service_window(sel_pos, n, visible_h as usize);
-            for (offset, &idx) in indices
+            let sel_pos = rows
                 .iter()
-                .skip(start)
-                .take(visible_h as usize)
-                .enumerate()
+                .position(|r| matches!(r, RailRow::Service(i) if *i == app.selected))
+                .unwrap_or(0);
+            let start = service_window(sel_pos, n, visible_h as usize);
+            for (offset, row_entry) in rows.iter().skip(start).take(visible_h as usize).enumerate()
             {
                 let row = Rect::new(inner.x, list_y + offset as u16, inner.width, 1);
-                render_service_row(frame, row, app, idx, now);
+                match row_entry {
+                    RailRow::Header(group) => {
+                        let collapsed = app.collapsed_groups.contains(group);
+                        let count = app
+                            .services
+                            .iter()
+                            .filter(|s| {
+                                s.cfg.groups.first().map(String::as_str).unwrap_or("other")
+                                    == group.as_str()
+                            })
+                            .count();
+                        let text = if collapsed {
+                            truncate_chars(&format!(" ▸ {group} · {count}"), inner.width as usize)
+                        } else {
+                            truncate_chars(&format!(" ▾ {group}"), inner.width as usize)
+                        };
+                        frame.render_widget(
+                            Paragraph::new(Line::from(Span::styled(
+                                text,
+                                Style::default()
+                                    .fg(Color::DarkGray)
+                                    .add_modifier(Modifier::BOLD),
+                            ))),
+                            row,
+                        );
+                    }
+                    RailRow::Service(idx) => render_service_row(frame, row, app, *idx, now),
+                }
             }
         }
     }
@@ -1518,7 +1853,14 @@ fn render_service_row(frame: &mut Frame, row: Rect, app: &App, idx: usize, now: 
         return;
     }
     let info = status_info(svc, now, &app.shell_name);
-    let tag = info.tag();
+    let mut tag = info.tag();
+    if svc.unseen > 0 {
+        tag = if tag.is_empty() {
+            "•".to_string()
+        } else {
+            format!("• {tag}")
+        };
+    }
     let tag_w = tag.chars().count().min(width.saturating_sub(8));
     let tag = truncate_chars(&tag, tag_w);
     let name_max = width.saturating_sub(8 + tag_w);
@@ -1560,7 +1902,7 @@ fn render_service_row(frame: &mut Frame, row: Rect, app: &App, idx: usize, now: 
     } else {
         muted_style()
     };
-    let tag_style = if info.slow {
+    let tag_style = if info.slow || svc.unseen > 0 {
         Style::default()
             .fg(Color::Yellow)
             .add_modifier(Modifier::BOLD)
@@ -1586,7 +1928,7 @@ fn render_stage(frame: &mut Frame, app: &App, now: Instant) {
     let workspace_y = TOP_BAR_H.min(area.height);
     let workspace_h = area.height.saturating_sub(TOP_BAR_H + FOOTER_H);
     let narrow = is_narrow(area.width);
-    let stage_x = if narrow {
+    let stage_x = if narrow || app.zoom {
         0
     } else {
         sidebar_width(area.width).saturating_add(1)
@@ -1627,6 +1969,7 @@ fn render_stage(frame: &mut Frame, app: &App, now: Instant) {
     }
     let svc = app.selected_service();
     let info = status_info(svc, now, &app.shell_name);
+    let hero_h = hero_height(area.height);
     render_hero(
         frame,
         app,
@@ -1636,23 +1979,46 @@ fn render_stage(frame: &mut Frame, app: &App, now: Instant) {
             content.x,
             content.y,
             content.width,
-            HERO_H.min(content.height),
+            hero_h.min(content.height),
         ),
     );
-    let console_y = content.y.saturating_add(HERO_H + HERO_GAP);
+    let console_y = content.y.saturating_add(hero_h + HERO_GAP);
     let console_h = content
         .height
-        .saturating_sub(HERO_H + HERO_GAP + ACTIONLINE_H);
+        .saturating_sub(hero_h + HERO_GAP + ACTIONLINE_H);
+    let split_here = app.split && !narrow && app.services.len() > 1 && content.width >= 60;
     if console_h >= 3 {
-        render_console(
-            frame,
-            app,
-            svc,
-            &info,
-            Rect::new(content.x, console_y, content.width, console_h),
-        );
+        if split_here {
+            let left_w = content.width.saturating_sub(1) / 2;
+            let right_w = content.width.saturating_sub(left_w + 1);
+            let left = Rect::new(content.x, console_y, left_w, console_h);
+            let right = Rect::new(content.x + left_w + 1, console_y, right_w, console_h);
+            render_console_pane(frame, app, svc, &info, left, true, None);
+            let next = (app.selected + 1) % app.services.len();
+            let other = &app.services[next];
+            let other_info = status_info(other, now, &app.shell_name);
+            render_console_pane(
+                frame,
+                app,
+                other,
+                &other_info,
+                right,
+                false,
+                Some(&other.cfg.name),
+            );
+        } else {
+            render_console_pane(
+                frame,
+                app,
+                svc,
+                &info,
+                Rect::new(content.x, console_y, content.width, console_h),
+                true,
+                None,
+            );
+        }
     }
-    if content.height > HERO_H + HERO_GAP + ACTIONLINE_H {
+    if content.height > hero_h + HERO_GAP + ACTIONLINE_H {
         let action_y = console_y.saturating_add(console_h);
         render_actionline(
             frame,
@@ -1755,7 +2121,13 @@ fn render_actionline(
         frame.render_widget(Paragraph::new(line), area);
         return;
     }
-    if let Some(dep) = blocking_dependency(app, svc) {
+    let unmet = unmet_dependencies(app, svc);
+    if !unmet.is_empty() {
+        let list = if unmet.len() == 1 {
+            format!("dependency {}", unmet[0])
+        } else {
+            unmet.join(", ")
+        };
         let line = Line::from(vec![
             Span::styled(
                 " blocked ",
@@ -1765,7 +2137,8 @@ fn render_actionline(
             ),
             Span::styled(
                 format!(
-                    " waiting for dependency {dep} · {} starts deps first",
+                    " waiting for {} · {} starts deps first",
+                    list,
                     app.keymap.start()
                 ),
                 Style::default()
@@ -1981,19 +2354,56 @@ fn char_to_byte(s: &str, char_idx: usize) -> usize {
         .unwrap_or(s.len())
 }
 
+fn severity_style(rules: &[crate::config::SeverityRule], plain: &str) -> Option<Style> {
+    for rule in rules {
+        if !rule.regex.is_match(plain) {
+            continue;
+        }
+        return Some(match rule.level {
+            crate::config::SeverityLevel::Error => {
+                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)
+            }
+            crate::config::SeverityLevel::Warn => Style::default().fg(Color::Yellow),
+            crate::config::SeverityLevel::Info => Style::default().fg(Color::Cyan),
+        });
+    }
+    None
+}
+
+fn tint_line(line: &Line<'static>, style: Style) -> Line<'static> {
+    let spans: Vec<Span<'static>> = line
+        .spans
+        .iter()
+        .map(|span| {
+            let mut s = span.style;
+            if let Some(fg) = style.fg {
+                s = s.fg(fg);
+            }
+            s = s.add_modifier(style.add_modifier);
+            Span::styled(span.content.clone(), s)
+        })
+        .collect();
+    Line::from(spans)
+}
+
 fn decorate_log_line(
     line: &Line<'static>,
     line_idx: usize,
     query: &str,
     selection: Option<crate::app::LogSelection>,
+    rules: &[crate::config::SeverityRule],
 ) -> Line<'static> {
+    let plain: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+    let base = match severity_style(rules, &plain) {
+        Some(style) => tint_line(line, style),
+        None => line.clone(),
+    };
     let mut out = if query.is_empty() {
-        line.clone()
+        base
     } else {
-        highlight_line(line, query)
+        highlight_line(&base, query)
     };
     if let Some(sel) = selection {
-        let plain: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
         let n_chars = plain.chars().count();
         if let Some((a, b)) = sel.bounds_for_line(line_idx, n_chars) {
             if a < b {
@@ -2009,19 +2419,23 @@ fn decorate_log_line(
     out
 }
 
-fn blocking_dependency<'a>(app: &'a App, svc: &'a Service) -> Option<&'a str> {
+fn unmet_dependencies<'a>(app: &'a App, svc: &'a Service) -> Vec<&'a str> {
     if matches!(svc.state, ServiceState::Running(_) | ServiceState::Unknown) {
-        return None;
+        return Vec::new();
     }
-    svc.cfg.depends_on.iter().find_map(|dep| {
-        let running = app
-            .services
-            .iter()
-            .find(|s| s.cfg.name == *dep)
-            .map(|s| matches!(s.state, ServiceState::Running(_)))
-            .unwrap_or(false);
-        (!running).then_some(dep.as_str())
-    })
+    svc.cfg
+        .depends_on
+        .iter()
+        .filter_map(|dep| {
+            let running = app
+                .services
+                .iter()
+                .find(|s| s.cfg.name == *dep)
+                .map(|s| matches!(s.state, ServiceState::Running(_)))
+                .unwrap_or(false);
+            (!running).then_some(dep.as_str())
+        })
+        .collect()
 }
 
 fn render_hero(frame: &mut Frame, app: &App, svc: &Service, info: &StatusInfo, area: Rect) {
@@ -2053,6 +2467,15 @@ fn render_hero(frame: &mut Frame, app: &App, svc: &Service, info: &StatusInfo, a
             "· slow",
             Style::default()
                 .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+    if area.height < 3 {
+        left.push(Span::raw("  "));
+        left.push(Span::styled(
+            svc.cfg.name.clone(),
+            Style::default()
+                .fg(Color::Cyan)
                 .add_modifier(Modifier::BOLD),
         ));
     }
@@ -2237,14 +2660,40 @@ fn console_titles(
     )
 }
 
-fn render_console(frame: &mut Frame, app: &App, svc: &Service, info: &StatusInfo, area: Rect) {
+fn render_console_pane(
+    frame: &mut Frame,
+    app: &App,
+    svc: &Service,
+    info: &StatusInfo,
+    area: Rect,
+    primary: bool,
+    name: Option<&str>,
+) {
     if area.width < 4 || area.height < 3 {
         return;
     }
+    let interactive = primary && app.interactive;
+    let focused = primary && app.focus == Focus::Preview;
     let border_style = Style::default().fg(Color::DarkGray);
     let out_of_window = matches!(svc.state, ServiceState::Missing | ServiceState::Unknown);
-    let (left_title, right_title) =
-        console_titles(svc, info, app.interactive, out_of_window, area.width);
+    let (left_title, right_title) = if let Some(label) = name {
+        let left = Line::from(vec![
+            Span::raw(" "),
+            Span::styled(info.glyph, state_style(info)),
+            Span::raw(" "),
+            Span::styled(
+                format!("{label} "),
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]);
+        let level = if area.width >= 42 { 1 } else { 0 };
+        let right = console_right_title(svc, out_of_window, level);
+        (left, right)
+    } else {
+        console_titles(svc, info, interactive, out_of_window, area.width)
+    };
     let block = Block::new()
         .borders(Borders::ALL)
         .border_type(BorderType::Plain)
@@ -2275,27 +2724,31 @@ fn render_console(frame: &mut Frame, app: &App, svc: &Service, info: &StatusInfo
     let inner_h = body.height as usize;
     let total = svc.preview.lines;
     let (start, end) = visible_range(total, inner_h, svc.preview.scroll_from_bottom);
-    let query = app.search_query.as_str();
-    let lines: Vec<Line<'static>> = if inner_h == 0 {
-        Vec::new()
+    let query = if primary {
+        app.search_query.as_str()
     } else {
-        (start..end)
-            .filter_map(|line_idx| {
-                svc.preview
-                    .text
-                    .lines
-                    .get(line_idx)
-                    .map(|line| decorate_log_line(line, line_idx, query, app.selection))
-            })
-            .collect()
+        ""
     };
+    let selection = if primary { app.selection } else { None };
+    let lines: Vec<Line<'static>> =
+        if inner_h == 0 {
+            Vec::new()
+        } else {
+            (start..end)
+                .filter_map(|line_idx| {
+                    svc.preview.text.lines.get(line_idx).map(|line| {
+                        decorate_log_line(line, line_idx, query, selection, &app.severity)
+                    })
+                })
+                .collect()
+        };
     let show_scrollbar = max_scroll(total, inner_h) > 0 && body.width > 1;
     let text_w = body.width.saturating_sub(u16::from(show_scrollbar));
     frame.render_widget(
         Paragraph::new(Text::from(lines)),
         Rect::new(body.x, body.y, text_w, body.height),
     );
-    if app.interactive {
+    if interactive {
         if let Some((line, col)) = svc.cursor {
             if line >= start && line < end && body.height > 0 && text_w > 0 {
                 let row = body.y + (line - start) as u16;
@@ -2317,9 +2770,9 @@ fn render_console(frame: &mut Frame, app: &App, svc: &Service, info: &StatusInfo
         }
     }
     if show_scrollbar {
-        let thumb_color = if app.interactive {
+        let thumb_color = if interactive {
             Color::Yellow
-        } else if app.focus == Focus::Preview {
+        } else if focused {
             Color::Cyan
         } else {
             Color::DarkGray
@@ -2446,11 +2899,18 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
     let avail = (footer.width as usize).saturating_sub(right_w + 3);
     if app.help_open
         || app.mode == Mode::ConfirmKill
+        || app.mode == Mode::ConfirmBulk
         || app.palette_open
         || app.service_editor.is_some()
         || app.env_editor.is_some()
         || app.workspace_picker.is_some()
         || app.edit_failure.is_some()
+        || app.details_open
+        || app.messages_open
+        || app.global_search.is_some()
+        || app.theme_picker.is_some()
+        || app.keymap_editor.is_some()
+        || app.overview.is_some()
     {
         let line = two_ends(vec![Span::raw(" ")], session, footer.width);
         frame.render_widget(Paragraph::new(line), footer);
@@ -2572,25 +3032,644 @@ fn render_confirm_kill(frame: &mut Frame, app: &App, area: Rect) {
     );
 }
 
+fn render_confirm_bulk(frame: &mut Frame, app: &App, area: Rect) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let targets = app.bulk_confirm_targets();
+    let max_w = u32::from(area.width.saturating_sub(2)).clamp(1, 72);
+    let w = ((u32::from(area.width) * 2) / 3).max(26).min(max_w) as u16;
+    let want_h = 5 + targets.len().min(8) as u16;
+    let h = want_h
+        .min(area.height.saturating_sub(2))
+        .max(6)
+        .min(area.height)
+        .max(1);
+    let popup = centered_popup(area, w, h);
+    frame.render_widget(Clear, popup);
+    let border_style = Style::default()
+        .fg(Color::Yellow)
+        .add_modifier(Modifier::BOLD);
+    let title = app.bulk_confirm_title();
+    let block = Block::new()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Double)
+        .border_style(border_style)
+        .title_top(Line::from(Span::styled(format!(" {title} "), border_style)));
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+    if inner.width < 4 || inner.height < 3 {
+        return;
+    }
+    let affected = format!(
+        "{} service{} affected",
+        targets.len(),
+        if targets.len() == 1 { "" } else { "s" }
+    );
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::raw(" "),
+            Span::styled(affected, Style::default().add_modifier(Modifier::BOLD)),
+        ])),
+        Rect::new(inner.x, inner.y, inner.width, 1),
+    );
+    let names: Vec<String> = targets.iter().map(|name| format!(" {name}")).collect();
+    let list_area = Rect::new(
+        inner.x,
+        inner.y + 1,
+        inner.width,
+        inner.height.saturating_sub(3),
+    );
+    if list_area.height > 0 {
+        let text: Vec<Line<'static>> = names
+            .into_iter()
+            .map(|n| Line::from(Span::styled(n, muted_style())))
+            .collect();
+        frame.render_widget(Paragraph::new(text), list_area);
+    }
+    let actions = Line::from(vec![
+        Span::raw(" "),
+        Span::styled(
+            " y confirm ",
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD | Modifier::REVERSED),
+        ),
+        Span::styled(" esc cancel", muted_style()),
+    ]);
+    frame.render_widget(
+        Paragraph::new(actions),
+        Rect::new(
+            inner.x,
+            inner.y + inner.height.saturating_sub(1),
+            inner.width,
+            1,
+        ),
+    );
+}
+
+fn overlay_block(title: String, _width: String, area: Rect) -> (Rect, Rect, Block<'static>) {
+    let max_w = area.width.saturating_sub(2).max(1);
+    let max_h = area.height.saturating_sub(2).max(1);
+    let w = ((u32::from(area.width) * 3 / 5) as u16)
+        .max(36)
+        .min(max_w)
+        .min(100)
+        .min(area.width);
+    let h = ((u32::from(area.height) * 2 / 3) as u16)
+        .max(8)
+        .min(max_h)
+        .min(26)
+        .min(area.height);
+    let popup = centered_popup(area, w, h);
+    let border_style = Style::default()
+        .fg(Color::Cyan)
+        .add_modifier(Modifier::BOLD);
+    let block = Block::new()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Double)
+        .border_style(border_style)
+        .title_top(Line::from(Span::styled(title, border_style)));
+    let inner = block.inner(popup);
+    (popup, inner, block)
+}
+
+fn render_details(frame: &mut Frame, app: &App, area: Rect) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let svc = app.selected_service();
+    let info = status_info(svc, Instant::now(), &app.shell_name);
+    let (popup, inner, block) =
+        overlay_block(format!(" service: {} ", svc.cfg.name), String::new(), area);
+    frame.render_widget(Clear, popup);
+    frame.render_widget(block, popup);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+    let fields = crate::editor::load_fields(&app.config_path, app.selected, &svc.cfg);
+    let raw = |label: &str| -> String {
+        fields
+            .iter()
+            .find(|f| f.label == label)
+            .map(|f| f.value.trim().to_string())
+            .unwrap_or_default()
+    };
+    let label = Style::default()
+        .fg(Color::Cyan)
+        .add_modifier(Modifier::BOLD);
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    let mut push = |k: &str, v: String| {
+        lines.push(Line::from(vec![
+            Span::styled(format!(" {k:<11}"), label),
+            Span::raw(v),
+        ]));
+    };
+    push(
+        "state",
+        format!(
+            "{} {}{}",
+            info.word,
+            if info.proc.is_empty() {
+                String::new()
+            } else {
+                format!("[{}] ", info.proc)
+            },
+            if info.slow { "· slow" } else { "" }
+        ),
+    );
+    push("cmd", svc.cfg.cmd.clone());
+    push("cwd", svc.cfg.cwd.display().to_string());
+    push(
+        "shell",
+        svc.cfg.shell.clone().unwrap_or_else(|| "default".into()),
+    );
+    push(
+        "autostart",
+        if svc.cfg.autostart { "true" } else { "false" }.into(),
+    );
+    push("timeout", format!("{}s", svc.cfg.stop_timeout_secs));
+    push(
+        "groups",
+        if svc.cfg.groups.is_empty() {
+            "—".into()
+        } else {
+            svc.cfg.groups.join(", ")
+        },
+    );
+    push(
+        "port",
+        match svc.cfg.port {
+            Some(port) => match svc.port_ready {
+                Some(true) => format!("{port} ready"),
+                Some(false) => format!("{port} waiting"),
+                None => port.to_string(),
+            },
+            None => "—".into(),
+        },
+    );
+    push("url", svc.cfg.url.clone().unwrap_or_else(|| "—".into()));
+    push("env_file", {
+        let e = raw("env_file");
+        if e.is_empty() {
+            ".env (default)".into()
+        } else {
+            e
+        }
+    });
+    push(
+        "inline env",
+        if svc.cfg.env.is_empty() {
+            "0 vars".into()
+        } else {
+            format!(
+                "{} vars: {}",
+                svc.cfg.env.len(),
+                svc.cfg
+                    .env
+                    .iter()
+                    .map(|(k, _)| k.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        },
+    );
+    if svc.cfg.depends_on.is_empty() {
+        push("depends_on", "—".into());
+    } else {
+        push(
+            "depends_on",
+            svc.cfg
+                .depends_on
+                .iter()
+                .map(|dep| {
+                    let running = app
+                        .services
+                        .iter()
+                        .find(|s| s.cfg.name == *dep)
+                        .map(|s| matches!(s.state, ServiceState::Running(_)))
+                        .unwrap_or(false);
+                    format!("{dep} {}", if running { "● up" } else { "○ unmet" })
+                })
+                .collect::<Vec<_>>()
+                .join(", "),
+        );
+    }
+    let unmet = unmet_dependencies(app, svc);
+    if !unmet.is_empty() {
+        push("blocked", format!("waiting for {}", unmet.join(", ")));
+    }
+    let body_h = inner.height.saturating_sub(1) as usize;
+    let max_start = lines.len().saturating_sub(body_h);
+    let start = app.details_scroll.min(max_start);
+    let visible: Vec<Line<'static>> = lines.into_iter().skip(start).take(body_h).collect();
+    frame.render_widget(
+        Paragraph::new(Text::from(visible)).wrap(Wrap { trim: false }),
+        Rect::new(inner.x, inner.y, inner.width, body_h as u16),
+    );
+    frame.render_widget(
+        Paragraph::new(Span::styled(
+            truncate_chars(" j/k scroll · i or Esc close ", inner.width as usize),
+            muted_style(),
+        )),
+        Rect::new(inner.x, inner.y + inner.height - 1, inner.width, 1),
+    );
+}
+
+fn render_messages(frame: &mut Frame, app: &App, area: Rect) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let (popup, inner, block) = overlay_block(
+        format!(" messages ({}) ", app.msg_history.len()),
+        String::new(),
+        area,
+    );
+    frame.render_widget(Clear, popup);
+    frame.render_widget(block, popup);
+    if inner.width == 0 || inner.height < 2 {
+        return;
+    }
+    let body_h = inner.height.saturating_sub(1) as usize;
+    if app.msg_history.is_empty() {
+        frame.render_widget(
+            Paragraph::new(Span::styled(" no messages yet", muted_style())),
+            Rect::new(inner.x, inner.y, inner.width, 1),
+        );
+    } else {
+        let total = app.msg_history.len();
+        let max_start = total.saturating_sub(body_h);
+        let start = app.messages_scroll.min(max_start);
+        let mut lines = Vec::new();
+        for pos in start..(start + body_h).min(total) {
+            let idx = total - 1 - pos;
+            let msg = &app.msg_history[idx];
+            let is_err = {
+                let m = msg.to_ascii_lowercase();
+                [
+                    "failed",
+                    "error",
+                    "cannot",
+                    "blocked",
+                    "lost",
+                    "disconnected",
+                    "invalid",
+                ]
+                .iter()
+                .any(|k| m.contains(k))
+            };
+            let style = if is_err {
+                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)
+            } else {
+                Style::default()
+            };
+            let num = truncate_chars(&format!("{:>3} ", idx + 1), 4);
+            lines.push(Line::from(vec![
+                Span::styled(num, muted_style()),
+                Span::styled(
+                    truncate_chars(msg, inner.width.saturating_sub(5) as usize),
+                    style,
+                ),
+            ]));
+        }
+        frame.render_widget(
+            Paragraph::new(Text::from(lines)),
+            Rect::new(inner.x, inner.y, inner.width, body_h as u16),
+        );
+    }
+    frame.render_widget(
+        Paragraph::new(Span::styled(
+            truncate_chars(" j/k scroll · m or Esc close ", inner.width as usize),
+            muted_style(),
+        )),
+        Rect::new(inner.x, inner.y + inner.height - 1, inner.width, 1),
+    );
+}
+
+fn render_global_search(
+    frame: &mut Frame,
+    app: &App,
+    gs: &crate::app::GlobalSearch,
+    hits: &[crate::app::GlobalHit],
+    area: Rect,
+) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let (popup, inner, block) = overlay_block(" search all logs ".into(), String::new(), area);
+    frame.render_widget(Clear, popup);
+    frame.render_widget(block, popup);
+    if inner.width == 0 || inner.height < 3 {
+        return;
+    }
+    let label_style = Style::default()
+        .fg(Color::Cyan)
+        .add_modifier(Modifier::BOLD);
+    let input = Line::from(vec![
+        Span::raw(" "),
+        Span::styled("Find: ", label_style),
+        if gs.query.is_empty() {
+            Span::styled("type to search every service…", muted_style())
+        } else {
+            Span::raw(gs.query.clone())
+        },
+        Span::styled("▌", label_style),
+    ]);
+    frame.render_widget(
+        Paragraph::new(input),
+        Rect::new(inner.x, inner.y, inner.width, 1),
+    );
+    let body_y = inner.y + 2;
+    let body_h = inner.height.saturating_sub(3) as usize;
+    if body_h > 0 {
+        let mut lines: Vec<Line<'static>> = Vec::new();
+        if gs.query.trim().is_empty() {
+            lines.push(Line::from(Span::styled(
+                " type to find matches in all captured previews",
+                muted_style(),
+            )));
+        } else if hits.is_empty() {
+            lines.push(Line::from(Span::styled(
+                " no matches in captured previews",
+                muted_style(),
+            )));
+        } else {
+            let start = gs
+                .selected
+                .saturating_sub(body_h / 2)
+                .min(hits.len().saturating_sub(body_h));
+            for (i, hit) in hits.iter().enumerate().skip(start).take(body_h) {
+                let name = app
+                    .services
+                    .get(hit.service)
+                    .map(|s| s.cfg.name.as_str())
+                    .unwrap_or("?");
+                let style = if i == gs.selected {
+                    Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD)
+                } else {
+                    Style::default()
+                };
+                let text = truncate_chars(
+                    &format!(" {:>2} {}:{}  {}", i + 1, name, hit.line + 1, hit.text),
+                    inner.width as usize,
+                );
+                lines.push(Line::from(Span::styled(text, style)));
+            }
+        }
+        frame.render_widget(
+            Paragraph::new(Text::from(lines)),
+            Rect::new(inner.x, body_y, inner.width, body_h as u16),
+        );
+    }
+    let count = format!(
+        "{} match{}",
+        hits.len(),
+        if hits.len() == 1 { "" } else { "es" }
+    );
+    let hint = format!(" {count} · ↑↓ pick · Enter jump · Esc close ");
+    frame.render_widget(
+        Paragraph::new(Span::styled(
+            truncate_chars(&hint, inner.width as usize),
+            muted_style(),
+        )),
+        Rect::new(inner.x, inner.y + inner.height - 1, inner.width, 1),
+    );
+}
+
+fn render_theme_picker(frame: &mut Frame, app: &App, area: Rect) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let (popup, inner, block) = overlay_block(" theme ".into(), String::new(), area);
+    frame.render_widget(Clear, popup);
+    frame.render_widget(block, popup);
+    if inner.width == 0 || inner.height < 3 {
+        return;
+    }
+    let current = app.theme_picker.unwrap_or(0) % Theme::ALL.len();
+    for (i, theme) in Theme::ALL.iter().enumerate() {
+        if i as u16 + 1 >= inner.height {
+            break;
+        }
+        let row = Rect::new(inner.x, inner.y + i as u16, inner.width, 1);
+        let selected = i == current;
+        let text = format!(" {} {}", if selected { "▸" } else { " " }, theme.label());
+        let style = if selected {
+            Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD)
+        } else {
+            Style::default()
+        };
+        frame.render_widget(Paragraph::new(Line::from(Span::styled(text, style))), row);
+    }
+    let hint = " ←/→ or h/l preview · Enter save · Esc cancel ";
+    frame.render_widget(
+        Paragraph::new(Span::styled(
+            truncate_chars(hint, inner.width as usize),
+            muted_style(),
+        )),
+        Rect::new(inner.x, inner.y + inner.height - 1, inner.width, 1),
+    );
+}
+
+fn render_keymap_editor(frame: &mut Frame, app: &App, ed: &crate::app::KeymapEditor, area: Rect) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let (popup, inner, block) = overlay_block(" key bindings ".into(), String::new(), area);
+    frame.render_widget(Clear, popup);
+    frame.render_widget(block, popup);
+    if inner.width == 0 || inner.height < 2 {
+        return;
+    }
+    let actions = crate::config::KEYMAP_ACTIONS;
+    let list_h = inner.height.saturating_sub(1) as usize;
+    if list_h > 0 {
+        let selected = ed.selected.min(actions.len() - 1);
+        let start = selected
+            .saturating_sub(list_h / 2)
+            .min(actions.len().saturating_sub(list_h));
+        for (offset, action) in actions.iter().enumerate().skip(start).take(list_h) {
+            let row = Rect::new(inner.x, inner.y + (offset - start) as u16, inner.width, 1);
+            let idx = start + (offset - start);
+            let is_sel = idx == selected;
+            let key = app.keymap.label(action);
+            let text = format!(" {:<18} {}", action, key);
+            let style = if is_sel {
+                Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD)
+            } else {
+                Style::default()
+            };
+            frame.render_widget(Paragraph::new(Line::from(Span::styled(text, style))), row);
+        }
+    }
+    let hint = if ed.capturing {
+        " press a key to bind · Esc cancel "
+    } else {
+        " j/k pick · Enter rebind · d reset to default · Esc close "
+    };
+    let (text, style) = match &app.status_msg {
+        Some((msg, _)) => (msg.as_str(), Style::default().fg(Color::Yellow)),
+        None => (hint, muted_style()),
+    };
+    frame.render_widget(
+        Paragraph::new(Span::styled(
+            truncate_chars(text, inner.width as usize),
+            style,
+        )),
+        Rect::new(inner.x, inner.y + inner.height - 1, inner.width, 1),
+    );
+}
+
+fn render_overview(frame: &mut Frame, app: &App, area: Rect) {
+    if area.width == 0 || area.height == 0 || app.services.is_empty() {
+        return;
+    }
+    let (popup, inner, block) = overlay_block(
+        format!(" overview ({} services) ", app.services.len()),
+        String::new(),
+        area,
+    );
+    frame.render_widget(Clear, popup);
+    frame.render_widget(block, popup);
+    if inner.width == 0 || inner.height < 2 {
+        return;
+    }
+    let selected = app
+        .overview
+        .unwrap_or(app.selected)
+        .min(app.services.len() - 1);
+    let cols = if inner.width >= 76 { 2 } else { 1 };
+    let col_w = (inner.width as usize) / cols;
+    let rows = app.services.len().div_ceil(cols);
+    let body_h = inner.height.saturating_sub(1) as usize;
+    let row_start = (selected / cols).saturating_sub(body_h / 2);
+    let now = Instant::now();
+    for (row_off, row_idx) in (row_start..rows).take(body_h).enumerate() {
+        let mut line_spans: Vec<Span<'static>> = Vec::new();
+        for c in 0..cols {
+            let idx = row_idx * cols + c;
+            if idx >= app.services.len() {
+                break;
+            }
+            let svc = &app.services[idx];
+            let info = status_info(svc, now, &app.shell_name);
+            let is_sel = idx == selected;
+            let mut text = format!(
+                " {:02} {} {:<10} {:<8}",
+                idx + 1,
+                info.glyph,
+                truncate_chars(&svc.cfg.name, 10),
+                info.word
+            );
+            if let ServiceState::Crashed(code) = svc.state {
+                text.push_str(&format!(" exit {code}"));
+            }
+            if let Some(port) = svc.cfg.port {
+                let ready = if svc.port_ready.unwrap_or(false) {
+                    "ready"
+                } else {
+                    "wait"
+                };
+                text.push_str(&format!(" :{port} {ready}"));
+            }
+            if svc.unseen > 0 {
+                text.push_str(&format!(" •{}", svc.unseen));
+            }
+            let cell = truncate_chars(&text, col_w.saturating_sub(1));
+            let padded = format!("{cell:<width$}", width = col_w.saturating_sub(1));
+            let style = if is_sel {
+                Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD)
+            } else {
+                Style::default()
+            };
+            let mut spans: Vec<Span<'static>> = vec![
+                Span::styled(
+                    if is_sel { "▸" } else { " " }.to_string(),
+                    if is_sel {
+                        Style::default()
+                            .fg(Color::Cyan)
+                            .add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default()
+                    },
+                ),
+                Span::styled(padded, style),
+            ];
+            if c > 0 {
+                line_spans.push(Span::raw("│"));
+            }
+            line_spans.append(&mut spans);
+        }
+        frame.render_widget(
+            Paragraph::new(Line::from(line_spans)),
+            Rect::new(inner.x, inner.y + row_off as u16, inner.width, 1),
+        );
+    }
+    frame.render_widget(
+        Paragraph::new(Span::styled(
+            truncate_chars(" ↑↓←→ pick · Enter open · Esc close ", inner.width as usize),
+            muted_style(),
+        )),
+        Rect::new(inner.x, inner.y + inner.height - 1, inner.width, 1),
+    );
+}
+
 // ---------- help ----------
 
 fn remap_key_label(key: &str, keymap: &Keymap) -> String {
+    let l = |action: &str| keymap.label(action);
     match key {
-        "q" => keymap.quit().to_string(),
-        "s" => keymap.start().to_string(),
-        "x" => keymap.stop().to_string(),
-        "r" => keymap.restart().to_string(),
-        "X then y" => format!("{} then y", keymap.kill()),
-        "X" => keymap.kill().to_string(),
-        "Q" => keymap.quit().to_string(),
-        "H" => keymap.help().to_string(),
-        "?" => keymap.help().to_string(),
-        "/" => keymap.search().to_string(),
-        "y" => keymap.copy().to_string(),
-        "v" => keymap.select().to_string(),
-        "o" => keymap.open().to_string(),
-        "R" => keymap.reload().to_string(),
-        "W" => keymap.workspace().to_string(),
+        "q" | "Q" => l("quit"),
+        "s" => l("start"),
+        "x" => l("stop"),
+        "r" => l("restart"),
+        "X then y" => format!("{} then y", l("kill")),
+        "X" => l("kill"),
+        "H" | "?" => l("help"),
+        "/" => l("search"),
+        "y" => l("copy"),
+        "v" => l("select"),
+        "o" => l("open"),
+        "R" => l("reload"),
+        "W" => l("workspace"),
+        "i" => l("details"),
+        "m" => l("messages"),
+        "z" => l("zoom"),
+        "t" => l("theme"),
+        "S" => l("search_all"),
+        "K" => l("keymap_editor"),
+        "e" => l("edit_service"),
+        "E" => l("edit_config"),
+        "Ctrl+P" | "ctrl+p" => l("palette"),
+        "n" | "N" | "n/N" | "n / N" => format!("{} / {}", l("next_match"), l("prev_match")),
+        "c" => l("collapse"),
+        "\\" => l("split"),
+        "g" => l("overview"),
+        "[ / ]" => format!("{} / {}", l("move_up"), l("move_down")),
+        "< / >" => format!("{} / {}", l("prev_severity"), l("next_severity")),
+        "1–9" => l("select_index").replace('-', "–"),
+        "tab" => l("focus_next").to_lowercase(),
+        "enter" => l("interactive").to_lowercase(),
+        "Tab/S-Tab" => format!("{}/{}", l("focus_next"), l("focus_prev")),
+        "h / l" => format!("{} / {}", l("focus_rail"), l("focus_preview")),
+        "j/k" => format!("{}/{}", l("down"), l("up")),
+        "j/k, ↑/↓" => format!(
+            "{}/{}, {}/{}",
+            l("down"),
+            l("up"),
+            l("up_arrow"),
+            l("down_arrow")
+        ),
+        "Enter" => l("interactive"),
+        "Esc" => l("back"),
+        "s/x/r" => format!("{}/{}/{}", l("start"), l("stop"), l("restart")),
+        "Ctrl+e/y" => format!("{}/{}", l("scroll_line_down"), l("scroll_line_up")),
+        "Ctrl+d/u" => format!("{}/{}", l("scroll_half_down"), l("scroll_half_up")),
+        "Ctrl+f/b" => format!("{}/{}", l("scroll_page_down"), l("scroll_page_up")),
+        "PgUp/PgDn" => format!("{}/{}", l("page_up"), l("page_down")),
+        "Home/End" => format!("{}/{}", l("top"), l("follow")),
+        "Ctrl+E" => l("editor_env"),
+        "Ctrl+O" => l("editor_raw"),
         other => other.to_string(),
     }
 }
@@ -2832,7 +3911,7 @@ mod tests {
         let hints = remap_hints(SIDEBAR_HINTS, &Keymap::default());
         let spans = fit_legend(&hints, 200);
         let line = Line::from(spans);
-        assert_eq!(line.width(), 122);
+        assert_eq!(line.width(), 150);
     }
 
     #[test]
@@ -2887,6 +3966,8 @@ mod tests {
             preview_lines: 500,
             log_dir: None,
             theme: Default::default(),
+            theme_overrides: Default::default(),
+            severity: Vec::new(),
             notify: false,
             profiles: Default::default(),
             keymap: Default::default(),

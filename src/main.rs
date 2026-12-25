@@ -563,9 +563,48 @@ fn send_notification(title: &str, body: &str) -> Result<()> {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn()
-        .context("cannot start notify-send")?;
-    reap_child(child);
+        .spawn();
+    match child {
+        Ok(child) => {
+            reap_child(child);
+            Ok(())
+        }
+        Err(_) => write_osc_notification(title, body),
+    }
+}
+
+fn sanitize_osc_text(text: &str) -> String {
+    text.chars()
+        .filter(|c| *c != '\x1b' && *c != '\x07' && !c.is_control())
+        .collect()
+}
+
+/// OSC 9 (iTerm2/WezTerm/VS Code) or OSC 777 (urxvt/kitty-compatible)
+/// notification fallback for terminals without a desktop notifier.
+fn osc_notification_sequence(title: &str, body: &str) -> String {
+    let program = std::env::var("TERM_PROGRAM").unwrap_or_default();
+    let term = std::env::var("TERM").unwrap_or_default();
+    osc_sequence_for(&program, &term, title, body)
+}
+
+fn osc_sequence_for(program: &str, term: &str, title: &str, body: &str) -> String {
+    let t = sanitize_osc_text(title);
+    let b = sanitize_osc_text(body);
+    let is_osc9 = matches!(program, "iTerm.app" | "WezTerm" | "vscode")
+        || term.contains("wezterm")
+        || term.contains("iterm");
+    if is_osc9 {
+        format!("\x1b]9;{t}: {b}\x07")
+    } else {
+        format!("\x1b]777;notify;{t};{b}\x07")
+    }
+}
+
+fn write_osc_notification(title: &str, body: &str) -> Result<()> {
+    let seq = osc_notification_sequence(title, body);
+    let mut out = io::stdout().lock();
+    out.write_all(seq.as_bytes())?;
+    out.flush()?;
     Ok(())
 }
 
@@ -794,6 +833,7 @@ fn handle_terminal_event(app: &mut App, ev: Event, now: Instant) {
         Event::Key(key) if key.kind == KeyEventKind::Press => app.handle_key(key, now),
         Event::Mouse(m) => app.handle_mouse(m),
         Event::Resize(w, h) => app.set_terminal_size(w, h),
+        Event::Paste(text) => app.handle_paste(text),
         _ => {}
     }
 }
@@ -832,6 +872,8 @@ mod tests {
             preview_lines: 500,
             log_dir: None,
             theme: Default::default(),
+            theme_overrides: Default::default(),
+            severity: Vec::new(),
             notify: false,
             profiles: Default::default(),
             keymap: Default::default(),
@@ -846,6 +888,18 @@ mod tests {
             tx,
             None,
         )
+    }
+
+    #[test]
+    fn osc_notifications_pick_sequence_and_sanitize() {
+        assert_eq!(
+            osc_sequence_for("WezTerm", "xterm-256color", "tux", "alpha crashed"),
+            "\x1b]9;tux: alpha crashed\x07"
+        );
+        assert_eq!(
+            osc_sequence_for("", "xterm-256color", "tux\x07", "line\nnext\x1b"),
+            "\x1b]777;notify;tux;linenext\x07"
+        );
     }
 
     #[test]

@@ -20,12 +20,63 @@ struct RawConfig {
     #[serde(default)]
     theme: Option<String>,
     #[serde(default)]
+    theme_file: Option<String>,
+    #[serde(default)]
+    severity: Option<Vec<RawSeverityRule>>,
+    #[serde(default)]
     notify: Option<bool>,
     #[serde(default)]
     profiles: Option<BTreeMap<String, Vec<String>>>,
     #[serde(default)]
     keymap: Option<BTreeMap<String, String>>,
     services: Vec<RawService>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawSeverityRule {
+    level: String,
+    pattern: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SeverityLevel {
+    Error,
+    Warn,
+    Info,
+}
+
+#[derive(Debug, Clone)]
+pub struct SeverityRule {
+    pub level: SeverityLevel,
+    pub pattern: String,
+    pub regex: regex::Regex,
+}
+
+pub const ANSI_SLOTS: &[&str] = &[
+    "reset",
+    "black",
+    "red",
+    "green",
+    "yellow",
+    "blue",
+    "magenta",
+    "cyan",
+    "gray",
+    "darkgray",
+    "lightred",
+    "lightgreen",
+    "lightyellow",
+    "lightblue",
+    "lightmagenta",
+    "lightcyan",
+    "white",
+];
+
+/// Named ANSI slot overrides loaded from `theme_file`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ThemeOverrides {
+    pub map: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -83,34 +134,306 @@ pub const KEYMAP_ACTIONS: &[&str] = &[
     "copy",
     "select",
     "open",
+    "details",
+    "messages",
+    "zoom",
+    "theme",
+    "search_all",
+    "keymap_editor",
+    "collapse",
+    "edit_service",
+    "edit_config",
+    "palette",
+    "next_match",
+    "prev_match",
+    "split",
+    "overview",
+    "move_up",
+    "move_down",
+    "next_severity",
+    "prev_severity",
+    "focus_next",
+    "focus_prev",
+    "focus_rail",
+    "focus_preview",
+    "down",
+    "up",
+    "down_arrow",
+    "up_arrow",
+    "interactive",
+    "back",
+    "select_index",
+    "scroll_line_down",
+    "scroll_line_up",
+    "scroll_half_down",
+    "scroll_half_up",
+    "scroll_page_down",
+    "scroll_page_up",
+    "page_down",
+    "page_up",
+    "top",
+    "follow",
+    "editor_edit",
+    "editor_cancel",
+    "editor_env",
+    "editor_raw",
+    "editor_new",
+    "editor_save",
+    "env_edit",
+    "env_cancel",
+    "env_add",
+    "env_delete",
+    "env_source",
+    "env_save",
+    "env_raw",
 ];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyScope {
+    Global,
+    Editor,
+    Env,
+}
+
+pub const KEYMAP_SPECS: &[(&str, &str, KeyScope)] = &[
+    ("quit", "q", KeyScope::Global),
+    ("start", "s", KeyScope::Global),
+    ("stop", "x", KeyScope::Global),
+    ("restart", "r", KeyScope::Global),
+    ("kill", "X", KeyScope::Global),
+    ("reload", "R", KeyScope::Global),
+    ("workspace", "W", KeyScope::Global),
+    ("help", "?", KeyScope::Global),
+    ("search", "/", KeyScope::Global),
+    ("copy", "y", KeyScope::Global),
+    ("select", "v", KeyScope::Global),
+    ("open", "o", KeyScope::Global),
+    ("details", "i", KeyScope::Global),
+    ("messages", "m", KeyScope::Global),
+    ("zoom", "z", KeyScope::Global),
+    ("theme", "t", KeyScope::Global),
+    ("search_all", "S", KeyScope::Global),
+    ("keymap_editor", "K", KeyScope::Global),
+    ("collapse", "c", KeyScope::Global),
+    ("edit_service", "e", KeyScope::Global),
+    ("edit_config", "E", KeyScope::Global),
+    ("palette", "C-p", KeyScope::Global),
+    ("next_match", "n", KeyScope::Global),
+    ("prev_match", "N", KeyScope::Global),
+    ("split", "\\", KeyScope::Global),
+    ("overview", "g", KeyScope::Global),
+    ("move_up", "[", KeyScope::Global),
+    ("move_down", "]", KeyScope::Global),
+    ("next_severity", ">", KeyScope::Global),
+    ("prev_severity", "<", KeyScope::Global),
+    ("focus_next", "Tab", KeyScope::Global),
+    ("focus_prev", "S-Tab", KeyScope::Global),
+    ("focus_rail", "h", KeyScope::Global),
+    ("focus_preview", "l", KeyScope::Global),
+    ("down", "j", KeyScope::Global),
+    ("up", "k", KeyScope::Global),
+    ("down_arrow", "Down", KeyScope::Global),
+    ("up_arrow", "Up", KeyScope::Global),
+    ("interactive", "Enter", KeyScope::Global),
+    ("back", "Esc", KeyScope::Global),
+    ("select_index", "1-9", KeyScope::Global),
+    ("scroll_line_down", "C-e", KeyScope::Global),
+    ("scroll_line_up", "C-y", KeyScope::Global),
+    ("scroll_half_down", "C-d", KeyScope::Global),
+    ("scroll_half_up", "C-u", KeyScope::Global),
+    ("scroll_page_down", "C-f", KeyScope::Global),
+    ("scroll_page_up", "C-b", KeyScope::Global),
+    ("page_down", "PgDn", KeyScope::Global),
+    ("page_up", "PgUp", KeyScope::Global),
+    ("top", "Home", KeyScope::Global),
+    ("follow", "End", KeyScope::Global),
+    ("editor_edit", "Enter", KeyScope::Editor),
+    ("editor_cancel", "Esc", KeyScope::Editor),
+    ("editor_env", "C-e", KeyScope::Editor),
+    ("editor_raw", "C-o", KeyScope::Editor),
+    ("editor_new", "C-n", KeyScope::Editor),
+    ("editor_save", "C-s", KeyScope::Editor),
+    ("env_edit", "Enter", KeyScope::Env),
+    ("env_cancel", "Esc", KeyScope::Env),
+    ("env_add", "a", KeyScope::Env),
+    ("env_delete", "d", KeyScope::Env),
+    ("env_source", "Tab", KeyScope::Env),
+    ("env_save", "C-s", KeyScope::Env),
+    ("env_raw", "C-o", KeyScope::Env),
+];
+
+pub fn validate_key(action: &str, ch: char) -> std::result::Result<(), String> {
+    if ch.is_control() || ch.is_whitespace() {
+        return Err(format!(
+            "keymap {action:?}: key must be a printable non-space character"
+        ));
+    }
+    Ok(())
+}
+
+pub fn parse_key_token(action: &str, raw: &str) -> std::result::Result<KeyBinding, String> {
+    let s = raw;
+    if action == "select_index" {
+        let Some((a, b)) = s.split_once('-') else {
+            return Err(format!(
+                "keymap {action:?}: expected a nine-key range like \"1-9\", got {s:?}"
+            ));
+        };
+        let mut ac = a.chars();
+        let mut bc = b.chars();
+        let (Some(a), None, Some(b), None) = (ac.next(), ac.next(), bc.next(), bc.next()) else {
+            return Err(format!(
+                "keymap {action:?}: expected a nine-key range like \"1-9\", got {s:?}"
+            ));
+        };
+        if !a.is_ascii_graphic() || !b.is_ascii_graphic() || (b as u32) != (a as u32) + 8 {
+            return Err(format!(
+                "keymap {action:?}: range must be nine consecutive printable ASCII keys, got {s:?}"
+            ));
+        }
+        return Ok(KeyBinding::Range(a, b));
+    }
+    if let Some(rest) = s
+        .strip_prefix("C-")
+        .or_else(|| s.strip_prefix("c-"))
+        .or_else(|| s.strip_prefix("ctrl+"))
+        .or_else(|| s.strip_prefix("Ctrl+"))
+    {
+        let mut chars = rest.chars();
+        let (Some(ch), None) = (chars.next(), chars.next()) else {
+            return Err(format!(
+                "keymap {action:?}: Ctrl binding must be C-<letter>, got {s:?}"
+            ));
+        };
+        if !ch.is_ascii_alphabetic() {
+            return Err(format!(
+                "keymap {action:?}: Ctrl binding must be C-<letter>, got {s:?}"
+            ));
+        }
+        return Ok(KeyBinding::Ctrl(ch.to_ascii_lowercase()));
+    }
+    if let Some(rest) = s.strip_prefix("M-").or_else(|| s.strip_prefix("m-")) {
+        let mut chars = rest.chars();
+        let (Some(ch), None) = (chars.next(), chars.next()) else {
+            return Err(format!(
+                "keymap {action:?}: Alt binding must be M-<char>, got {s:?}"
+            ));
+        };
+        validate_key(action, ch)?;
+        return Ok(KeyBinding::Alt(ch));
+    }
+    if let Some(named) = named_key(s) {
+        return Ok(KeyBinding::Named(named.to_string()));
+    }
+    let mut chars = s.chars();
+    let (Some(ch), None) = (chars.next(), chars.next()) else {
+        return Err(format!(
+            "keymap {action:?}: expected a single key, a named key, C-x/M-x or range, got {s:?}"
+        ));
+    };
+    validate_key(action, ch)?;
+    Ok(KeyBinding::Char(ch))
+}
+
+fn named_key(s: &str) -> Option<&'static str> {
+    Some(match s.to_ascii_lowercase().as_str() {
+        "enter" | "return" => "Enter",
+        "esc" | "escape" => "Esc",
+        "tab" => "Tab",
+        "s-tab" | "backtab" | "btab" => "S-Tab",
+        "up" => "Up",
+        "down" => "Down",
+        "left" => "Left",
+        "right" => "Right",
+        "home" => "Home",
+        "end" => "End",
+        "pgup" | "pageup" | "page_up" => "PgUp",
+        "pgdn" | "pagedown" | "page_down" => "PgDn",
+        "bspace" | "backspace" => "Backspace",
+        "del" | "delete" => "Delete",
+        _ => return None,
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeyBinding {
+    Char(char),
+    Named(String),
+    Ctrl(char),
+    Alt(char),
+    Range(char, char),
+}
+
+impl KeyBinding {
+    pub fn display(&self) -> String {
+        match self {
+            KeyBinding::Char(c) => c.to_string(),
+            KeyBinding::Named(n) => match n.as_str() {
+                "Up" => "↑".into(),
+                "Down" => "↓".into(),
+                "Left" => "←".into(),
+                "Right" => "→".into(),
+                other => other.to_string(),
+            },
+            KeyBinding::Ctrl(c) => format!("ctrl+{c}"),
+            KeyBinding::Alt(c) => format!("alt+{c}"),
+            KeyBinding::Range(a, b) => format!("{a}-{b}"),
+        }
+    }
+
+    pub fn token(&self) -> String {
+        match self {
+            KeyBinding::Char(c) => c.to_string(),
+            KeyBinding::Named(n) => n.clone(),
+            KeyBinding::Ctrl(c) => format!("C-{c}"),
+            KeyBinding::Alt(c) => format!("M-{c}"),
+            KeyBinding::Range(a, b) => format!("{a}-{b}"),
+        }
+    }
+
+    fn tokens(&self) -> Vec<String> {
+        match self {
+            KeyBinding::Char(c) => vec![format!("char:{c}")],
+            KeyBinding::Named(n) => vec![format!("named:{n}")],
+            KeyBinding::Ctrl(c) => vec![format!("ctrl:{c}")],
+            KeyBinding::Alt(c) => vec![format!("alt:{c}")],
+            KeyBinding::Range(a, b) => {
+                let mut out = Vec::new();
+                let mut ch = *a as u32;
+                while ch <= *b as u32 {
+                    if let Some(c) = char::from_u32(ch) {
+                        out.push(format!("char:{c}"));
+                    }
+                    ch += 1;
+                }
+                out
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct Keymap {
-    bindings: BTreeMap<String, char>,
+    bindings: BTreeMap<String, KeyBinding>,
 }
 
 impl Default for Keymap {
     fn default() -> Self {
         let mut bindings = BTreeMap::new();
-        for (action, key) in [
-            ("quit", 'q'),
-            ("start", 's'),
-            ("stop", 'x'),
-            ("restart", 'r'),
-            ("kill", 'X'),
-            ("reload", 'R'),
-            ("workspace", 'W'),
-            ("help", '?'),
-            ("search", '/'),
-            ("copy", 'y'),
-            ("select", 'v'),
-            ("open", 'o'),
-        ] {
-            bindings.insert(action.to_string(), key);
+        for &(action, token, _) in KEYMAP_SPECS {
+            let binding = parse_key_token(action, token).expect("valid default keybinding");
+            bindings.insert(action.to_string(), binding);
         }
         Self { bindings }
     }
+}
+
+pub fn key_scope(action: &str) -> KeyScope {
+    KEYMAP_SPECS
+        .iter()
+        .find(|(name, _, _)| *name == action)
+        .map(|(_, _, scope)| *scope)
+        .unwrap_or(KeyScope::Global)
 }
 
 impl Keymap {
@@ -118,44 +441,71 @@ impl Keymap {
         overrides: &BTreeMap<String, String>,
     ) -> std::result::Result<Self, String> {
         let mut keymap = Self::default();
-        for (action, key) in overrides {
-            if !KEYMAP_ACTIONS.contains(&action.as_str()) {
-                return Err(format!("unknown keymap action {action:?}"));
-            }
-            let mut chars = key.chars();
-            let Some(ch) = chars.next() else {
-                return Err(format!("keymap {action:?}: key must be one character"));
-            };
-            if chars.next().is_some() {
-                return Err(format!("keymap {action:?}: key must be one character"));
-            }
-            if ch.is_control() || ch.is_whitespace() {
-                return Err(format!(
-                    "keymap {action:?}: key must be a printable non-space character"
-                ));
-            }
-            if "jklh1234567890nN".contains(ch) {
-                return Err(format!(
-                    "keymap {action:?}: key {ch:?} is reserved for navigation"
-                ));
-            }
-            keymap.bindings.insert(action.clone(), ch);
-        }
-        let mut seen: BTreeMap<char, &str> = BTreeMap::new();
-        for action in KEYMAP_ACTIONS {
-            let ch = keymap.key(action);
-            if let Some(prev) = seen.insert(ch, action) {
-                return Err(format!(
-                    "keymap conflict: key {ch:?} bound to {prev:?} and {action:?}"
-                ));
-            }
+        for (action, token) in overrides {
+            keymap.set_token_checked(action, token)?;
         }
         Ok(keymap)
     }
 
-    pub fn key(&self, action: &str) -> char {
-        self.bindings.get(action).copied().unwrap_or('?')
+    fn validate_conflicts(&self) -> std::result::Result<(), String> {
+        for scope in [KeyScope::Global, KeyScope::Editor, KeyScope::Env] {
+            let mut seen: BTreeMap<String, &str> = BTreeMap::new();
+            for action in KEYMAP_ACTIONS {
+                if key_scope(action) != scope {
+                    continue;
+                }
+                let Some(binding) = self.bindings.get(*action) else {
+                    continue;
+                };
+                for token in binding.tokens() {
+                    if let Some(prev) = seen.insert(token.clone(), action) {
+                        return Err(format!(
+                            "keymap conflict: key {} bound to {prev:?} and {action:?}",
+                            binding.display()
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
     }
+
+    pub fn key(&self, action: &str) -> char {
+        match self.bindings.get(action) {
+            Some(KeyBinding::Char(c)) => *c,
+            Some(KeyBinding::Range(a, _)) => *a,
+            Some(KeyBinding::Ctrl(c)) | Some(KeyBinding::Alt(c)) => *c,
+            _ => '?',
+        }
+    }
+
+    pub fn binding(&self, action: &str) -> Option<&KeyBinding> {
+        self.bindings.get(action)
+    }
+
+    pub fn label(&self, action: &str) -> String {
+        self.bindings
+            .get(action)
+            .map(KeyBinding::display)
+            .unwrap_or_else(|| "?".to_string())
+    }
+
+    pub fn token(&self, action: &str) -> String {
+        self.bindings
+            .get(action)
+            .map(KeyBinding::token)
+            .unwrap_or_else(|| "?".to_string())
+    }
+
+    pub fn index_for(&self, ch: char) -> Option<usize> {
+        match self.bindings.get("select_index") {
+            Some(KeyBinding::Range(a, b)) if ch >= *a && ch <= *b => {
+                Some((ch as u32 - *a as u32) as usize)
+            }
+            _ => None,
+        }
+    }
+
     pub fn quit(&self) -> char {
         self.key("quit")
     }
@@ -192,6 +542,85 @@ impl Keymap {
     pub fn open(&self) -> char {
         self.key("open")
     }
+    pub fn details(&self) -> char {
+        self.key("details")
+    }
+    pub fn messages(&self) -> char {
+        self.key("messages")
+    }
+    pub fn zoom(&self) -> char {
+        self.key("zoom")
+    }
+    pub fn theme(&self) -> char {
+        self.key("theme")
+    }
+    pub fn search_all(&self) -> char {
+        self.key("search_all")
+    }
+    pub fn keymap_editor(&self) -> char {
+        self.key("keymap_editor")
+    }
+    pub fn collapse(&self) -> char {
+        self.key("collapse")
+    }
+    pub fn edit_service(&self) -> char {
+        self.key("edit_service")
+    }
+    pub fn edit_config(&self) -> char {
+        self.key("edit_config")
+    }
+    pub fn palette(&self) -> char {
+        self.key("palette")
+    }
+    pub fn next_match(&self) -> char {
+        self.key("next_match")
+    }
+    pub fn prev_match(&self) -> char {
+        self.key("prev_match")
+    }
+    pub fn split(&self) -> char {
+        self.key("split")
+    }
+    pub fn overview(&self) -> char {
+        self.key("overview")
+    }
+    pub fn move_up(&self) -> char {
+        self.key("move_up")
+    }
+    pub fn move_down(&self) -> char {
+        self.key("move_down")
+    }
+    pub fn next_severity(&self) -> char {
+        self.key("next_severity")
+    }
+    pub fn prev_severity(&self) -> char {
+        self.key("prev_severity")
+    }
+
+    pub fn set_token_checked(
+        &mut self,
+        action: &str,
+        token: &str,
+    ) -> std::result::Result<(), String> {
+        if !KEYMAP_ACTIONS.contains(&action) {
+            return Err(format!("unknown keymap action {action:?}"));
+        }
+        let binding = parse_key_token(action, token)?;
+        let mut candidate = self.clone();
+        candidate.bindings.insert(action.to_string(), binding);
+        candidate.validate_conflicts()?;
+        self.bindings
+            .insert(action.to_string(), candidate.bindings[action].clone());
+        Ok(())
+    }
+
+    pub fn set_checked(&mut self, action: &str, ch: char) -> std::result::Result<(), String> {
+        self.set_token_checked(action, &ch.to_string())
+    }
+
+    pub fn bindings(&self) -> &BTreeMap<String, KeyBinding> {
+        &self.bindings
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -204,6 +633,21 @@ pub enum Theme {
 }
 
 impl Theme {
+    pub const ALL: [Theme; 4] = [Self::Auto, Self::Dark, Self::Light, Self::Mono];
+
+    pub fn index(self) -> usize {
+        match self {
+            Self::Auto => 0,
+            Self::Dark => 1,
+            Self::Light => 2,
+            Self::Mono => 3,
+        }
+    }
+
+    pub fn from_index(idx: usize) -> Self {
+        Self::ALL[idx % Self::ALL.len()]
+    }
+
     pub fn parse(value: &str) -> Option<Self> {
         match value {
             "auto" => Some(Self::Auto),
@@ -243,6 +687,8 @@ pub struct Config {
     pub preview_lines: usize,
     pub log_dir: Option<PathBuf>,
     pub theme: Theme,
+    pub theme_overrides: ThemeOverrides,
+    pub severity: Vec<SeverityRule>,
     pub notify: bool,
     pub profiles: BTreeMap<String, Vec<String>>,
     pub keymap: Keymap,
@@ -536,6 +982,72 @@ fn validate(raw: RawConfig, path: &Path) -> Result<Config> {
     }
 
     let base_dir = path.parent().unwrap_or(Path::new("."));
+    let theme_overrides = match &raw.theme_file {
+        None => ThemeOverrides::default(),
+        Some(raw_path) => {
+            if raw_path.is_empty() || raw_path.chars().any(|c| c.is_control()) {
+                return Err(ctx(
+                    "theme_file must not be empty or contain control characters".into(),
+                ));
+            }
+            let p = if Path::new(raw_path).is_absolute() {
+                PathBuf::from(raw_path)
+            } else {
+                base_dir.join(raw_path)
+            };
+            let text = std::fs::read_to_string(&p)
+                .map_err(|e| ctx(format!("theme_file {}: {}", p.display(), e)))?;
+            let map: BTreeMap<String, String> = serde_json::from_str(&text)
+                .map_err(|e| ctx(format!("theme_file {}: {}", p.display(), e)))?;
+            for (from, to) in &map {
+                if !ANSI_SLOTS.contains(&from.as_str()) {
+                    return Err(ctx(format!(
+                        "theme_file {}: unknown ANSI slot {:?} (allowed: {})",
+                        p.display(),
+                        from,
+                        ANSI_SLOTS.join(", ")
+                    )));
+                }
+                if !ANSI_SLOTS.contains(&to.as_str()) {
+                    return Err(ctx(format!(
+                        "theme_file {}: value {to:?} for {from:?} is not a named ANSI slot",
+                        p.display()
+                    )));
+                }
+            }
+            ThemeOverrides { map }
+        }
+    };
+    let mut severity = Vec::new();
+    for raw_rule in raw.severity.unwrap_or_default() {
+        let level = match raw_rule.level.to_ascii_lowercase().as_str() {
+            "error" => SeverityLevel::Error,
+            "warn" | "warning" => SeverityLevel::Warn,
+            "info" => SeverityLevel::Info,
+            other => {
+                return Err(ctx(format!(
+                    "severity level must be error, warn, or info, got {other:?}"
+                )));
+            }
+        };
+        if raw_rule.pattern.is_empty() {
+            return Err(ctx("severity pattern must not be empty".into()));
+        }
+        let regex = regex::RegexBuilder::new(&raw_rule.pattern)
+            .case_insensitive(true)
+            .build()
+            .map_err(|e| {
+                ctx(format!(
+                    "invalid severity pattern {:?}: {e}",
+                    raw_rule.pattern
+                ))
+            })?;
+        severity.push(SeverityRule {
+            level,
+            pattern: raw_rule.pattern,
+            regex,
+        });
+    }
     let mut seen = HashSet::new();
     let mut services = Vec::with_capacity(raw.services.len());
 
@@ -874,6 +1386,8 @@ fn validate(raw: RawConfig, path: &Path) -> Result<Config> {
         preview_lines,
         log_dir,
         theme,
+        theme_overrides,
+        severity,
         notify,
         profiles,
         keymap,
