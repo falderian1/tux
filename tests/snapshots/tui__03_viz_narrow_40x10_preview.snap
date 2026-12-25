@@ -1,0 +1,14 @@
+---
+source: tests/tui.rs
+expression: text
+---
+" tux │ demo   ●1  ○1  ✕1         ? help "
+"┌──────────────────────────────────────┐"
+"│                                      │"
+"│ 01/03  ● running [node]  alpha   tmp │"
+"│                                      │"
+"│                                      │"
+"│ enter types into output · r restart  │"
+"│                                      │"
+"└──────────────────────────────────────┘"
+" tab list  ? help  q quit  session demo "

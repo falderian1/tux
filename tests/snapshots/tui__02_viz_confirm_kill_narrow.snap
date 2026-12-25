@@ -1,0 +1,24 @@
+---
+source: tests/tui.rs
+expression: text
+---
+" tux │ demo   ● 1 running  ○ 1 idle  ✕ 1 missing     ? help "
+"┌──────────────────────────────────────────────────────────┐"
+"│╔════════════════════════════════════════╗                │"
+"│║ services                     Esc close ║            tmp │"
+"│║────────────────────────────────────────║                │"
+"│║ 01 ● al╔ kill session ════════════════════════╗         │"
+"│║ 02 ○ be║ Kill session and all services?       ║         │"
+"│║ 03 ✕ ga║ This closes session demo and all 3   ║lowing ┐ │"
+"│║        ║ service windows. Their processes     ║     ▲ │ │"
+"│║        ║ will not keep running.               ║     ░ │ │"
+"│║        ║                                      ║     ░ │ │"
+"│║        ║                                      ║     ░ │ │"
+"│║        ║y kill  esc keep                      ║     █ │ │"
+"│║        ╚══════════════════════════════════════╝     ░ │ │"
+"│║                                        ║            ▼ │ │"
+"│║                                        ║──────────────┘ │"
+"│║                                        ║top             │"
+"│║                                        ║                │"
+"└╚════════════════════════════════════════╝────────────────┘"
+"                                               session demo "

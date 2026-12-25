@@ -6,13 +6,15 @@ use ratatui::style::{Color, Modifier};
 use ratatui::text::{Line, Text};
 use ratatui::Terminal;
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 use tux::app::{App, Focus, Mode, Preview};
 use tux::backend::{Backend, PaneObs};
 use tux::config::{Config, ServiceCfg};
-use tux::external_editor::{self, EditOutcome, EditRequest, EditTarget, ValidationContext};
+use tux::external_editor::{
+    self, EditFailure, EditOutcome, EditRequest, EditSession, EditTarget, ValidationContext,
+};
 use tux::poller::{PollCmd, PollMsg};
 use tux::state::{max_scroll, Op, ServiceState};
 use tux::ui;
@@ -24,6 +26,7 @@ enum Ev {
     Tick,
     Msg(PollMsg),
     Mouse(MouseEventKind, u16, u16),
+    Paste(String),
 }
 
 struct Harness {
@@ -71,6 +74,7 @@ impl Harness {
                     modifiers: KeyModifiers::NONE,
                 });
             }
+            Ev::Paste(text) => self.app.handle_paste(text),
         }
         self.term
             .draw(|f| ui::render_with_now(f, &self.app, self.now))
@@ -99,12 +103,33 @@ impl Harness {
     fn mouse(&mut self, kind: MouseEventKind, column: u16, row: u16) -> &mut Self {
         self.send(Ev::Mouse(kind, column, row))
     }
+    fn paste(&mut self, text: &str) -> &mut Self {
+        self.send(Ev::Paste(text.to_string()))
+    }
+    fn text(&mut self, text: &str) -> &mut Self {
+        for c in text.chars() {
+            self.key(KeyCode::Char(c));
+        }
+        self
+    }
     fn advance(&mut self, d: Duration) {
         self.now += d;
+    }
+    fn tick_after(&mut self, d: Duration) -> &mut Self {
+        self.advance(d);
+        self.tick()
+    }
+    fn check_invariants(&self) -> &Self {
+        check_app_invariants(&self.app, self.cycle);
+        self
     }
 
     fn screen(&self) -> String {
         self.term.backend().to_string()
+    }
+
+    fn cell(&self, x: u16, y: u16) -> &ratatui::buffer::Cell {
+        &self.term.backend().buffer()[(x, y)]
     }
 
     fn expect_text(&self, needle: &str) -> &Self {
@@ -128,8 +153,144 @@ impl Harness {
     }
 
     fn snap(&self, label: &str) -> &Self {
-        insta::assert_snapshot!(format!("{:02}_{label}", self.cycle), self.screen());
+        let tmp = std::env::temp_dir().to_string_lossy().into_owned();
+        let text = self.screen().replace(tmp.as_str(), "<TMP>");
+        insta::assert_snapshot!(format!("{:02}_{label}", self.cycle), text);
         self
+    }
+}
+
+fn check_app_invariants(app: &App, cycle: usize) {
+    assert!(!app.services.is_empty(), "cycle {cycle}: no services");
+    assert!(
+        app.selected < app.services.len(),
+        "cycle {cycle}: selected {} out of {}",
+        app.selected,
+        app.services.len()
+    );
+    let vp = app.preview_size.1.max(1) as usize;
+    for (i, s) in app.services.iter().enumerate() {
+        let max = max_scroll(s.preview.lines, vp);
+        assert!(
+            s.preview.scroll_from_bottom <= max,
+            "cycle {cycle}: service {i} scroll {} > max_scroll({}, {})",
+            s.preview.scroll_from_bottom,
+            s.preview.lines,
+            vp
+        );
+        if s.preview.follow {
+            assert_eq!(
+                s.preview.scroll_from_bottom, 0,
+                "cycle {cycle}: follow with scroll"
+            );
+            assert_eq!(
+                s.preview.new_lines, 0,
+                "cycle {cycle}: follow with new_lines"
+            );
+        }
+        assert!(
+            s.preview.new_lines <= s.preview.scroll_from_bottom,
+            "cycle {cycle}: new_lines exceeds scroll"
+        );
+    }
+    let (w, h) = app.term_size;
+    let (cols, rows) = ui::preview_inner_size_layout(w, h, app.zoom, app.split);
+    assert!(
+        cols >= 1 && rows >= 1,
+        "cycle {cycle}: zero preview geometry"
+    );
+    if app.split {
+        assert!(
+            app.services.len() >= 2,
+            "cycle {cycle}: split with <2 services"
+        );
+    }
+    if app.mode == Mode::ConfirmBulk {
+        assert!(
+            app.pending_bulk.is_some(),
+            "cycle {cycle}: bulk modal without pending"
+        );
+    } else {
+        assert!(
+            app.pending_bulk.is_none(),
+            "cycle {cycle}: stale pending_bulk"
+        );
+    }
+    if app.mode == Mode::ConfirmKill {
+        assert!(
+            !app.palette_open
+                && !app.help_open
+                && app.service_editor.is_none()
+                && app.env_editor.is_none()
+                && app.keymap_editor.is_none()
+                && !app.messages_open
+                && !app.details_open
+                && app.theme_picker.is_none()
+                && app.global_search.is_none()
+                && app.workspace_picker.is_none()
+                && app.edit_failure.is_none()
+                && app.overview.is_none(),
+            "cycle {cycle}: confirm kill overlaps another overlay"
+        );
+    }
+    if let Some(sel) = app.overview {
+        assert!(
+            sel < app.services.len(),
+            "cycle {cycle}: overview index out of range"
+        );
+    }
+    app.keymap
+        .validate()
+        .unwrap_or_else(|e| panic!("cycle {cycle}: invalid keymap: {e}"));
+    for (from, to) in &app.theme_overrides.map {
+        assert!(
+            tux::config::ANSI_SLOTS.contains(&from.as_str()),
+            "cycle {cycle}: unknown override slot {from}"
+        );
+        assert!(
+            tux::config::ANSI_SLOTS.contains(&to.as_str()),
+            "cycle {cycle}: non-ANSI override value {to}"
+        );
+    }
+    for rule in &app.severity {
+        assert!(
+            !rule.pattern.is_empty(),
+            "cycle {cycle}: empty severity pattern"
+        );
+    }
+}
+
+fn check_screen_style_policy(h: &Harness) {
+    let buf = h.term.backend().buffer();
+    let (w, hgt) = (buf.area.width, buf.area.height);
+    for y in 0..hgt {
+        for x in 0..w {
+            if let Some(c) = buf.cell((x, y)).and_then(|c| c.style().fg) {
+                assert!(
+                    matches!(
+                        c,
+                        Color::Reset
+                            | Color::Black
+                            | Color::Red
+                            | Color::Green
+                            | Color::Yellow
+                            | Color::Blue
+                            | Color::Magenta
+                            | Color::Cyan
+                            | Color::Gray
+                            | Color::DarkGray
+                            | Color::LightRed
+                            | Color::LightGreen
+                            | Color::LightYellow
+                            | Color::LightBlue
+                            | Color::LightMagenta
+                            | Color::LightCyan
+                            | Color::White
+                    ),
+                    "non-ANSI colour {c:?} at ({x},{y})"
+                );
+            }
+        }
     }
 }
 
@@ -166,6 +327,7 @@ fn fixture_config() -> Config {
         keymap: Default::default(),
         active_profile: None,
         services: vec![svc("alpha"), svc("beta"), svc("gamma")],
+        tasks: Vec::new(),
     }
 }
 
@@ -184,6 +346,7 @@ fn preview(lines: usize) -> Preview {
 
 fn fixture_app() -> (App, Receiver<PollCmd>) {
     let cfg = fixture_config();
+    let _ = std::fs::remove_file(tux::snapshot::path_for(&cfg.path));
     let (tx, rx) = mpsc::channel();
     let mut app = App::new(
         &cfg,
@@ -1148,6 +1311,30 @@ fn palette_filters_runs_actions_and_closes() {
 }
 
 #[test]
+fn palette_runs_configured_custom_task() {
+    let (dir, cfg_path) = temp_road_config("task");
+    std::fs::write(
+        &cfg_path,
+        r#"{"session":"road","tasks":[{"name":"migrate","cmd":"echo migrated > marker","cwd":"."}],"services":[{"name":"alpha","cwd":"/tmp","cmd":"sleep 30"}]}"#,
+    )
+    .unwrap();
+    let (app, rx) = app_from_path(&cfg_path);
+    let mut h = Harness::new(app, rx, 110, 30);
+    h.ctrl('p');
+    for c in "migrate".chars() {
+        h.key(KeyCode::Char(c));
+    }
+    h.expect_text("run task migrate");
+    h.key(KeyCode::Enter);
+    assert!(!h.app.palette_open);
+    let task = h.app.task_request.take().expect("task request queued");
+    assert_eq!(task.name, "migrate");
+    assert_eq!(task.cmd, "echo migrated > marker");
+    assert_eq!(task.cwd, dir.canonicalize().unwrap());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn palette_bulk_actions_stop_restart_kill_and_misc() {
     let (app, rx) = fixture_app();
     let mut h = Harness::new(app, rx, 120, 30);
@@ -1258,6 +1445,44 @@ fn hero_shows_service_usage_telemetry() {
     });
     h.tick();
     h.expect_text("cpu 12% · rss 84M");
+}
+
+#[test]
+fn hero_sparkline_tracks_usage_samples_and_clears_when_gone() {
+    let (app, rx) = fixture_app();
+    let mut h = Harness::new(app, rx, 120, 30);
+    for pct in [10.0, 50.0, 100.0] {
+        let mut usage = std::collections::HashMap::new();
+        usage.insert(
+            "%0".to_string(),
+            tux::backend::PaneUsage {
+                cpu_pct: pct,
+                rss_kb: 100,
+            },
+        );
+        h.msg(PollMsg::Usage(usage));
+    }
+    assert_eq!(h.app.services[0].cpu_history, vec![10, 50, 100]);
+    h.expect_text("cpu 100% ▁▄█ · rss 100K");
+
+    let mut many = std::collections::HashMap::new();
+    many.insert(
+        "%0".to_string(),
+        tux::backend::PaneUsage {
+            cpu_pct: 0.0,
+            rss_kb: 100,
+        },
+    );
+    for _ in 0..12 {
+        h.msg(PollMsg::Usage(many.clone()));
+    }
+    assert_eq!(h.app.services[0].cpu_history.len(), 10);
+    assert!(h.screen().contains("▁▁▁▁▁▁▁▁▁▁"));
+
+    h.msg(PollMsg::Usage(std::collections::HashMap::new()));
+    assert!(h.app.services[0].usage.is_none());
+    assert!(h.app.services[0].cpu_history.is_empty());
+    h.expect_no_text("cpu ");
 }
 
 #[test]
@@ -1382,6 +1607,54 @@ fn snapshot_save_restore_and_open_url() {
     h.app.services[0].cfg.port = None;
     h.key(KeyCode::Char('o'));
     h.expect_text("no url or port configured");
+}
+
+#[test]
+fn snapshot_saves_and_restores_layout_filter_and_zoom() {
+    let (app, rx) = fixture_app();
+    let mut h = Harness::new(app, rx, 120, 30);
+    let cfg_path = std::env::temp_dir().join(format!(
+        "tux-snap-layout-{}-{}.json",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    h.app.config_path = cfg_path.clone();
+    let snap_path = tux::snapshot::path_for(&cfg_path);
+    let _ = std::fs::remove_file(&snap_path);
+
+    h.app.search_query = "line".into();
+    h.app.filter_query = "ga".into();
+    h.app.zoom = true;
+    h.app.split = true;
+    h.app.focus = Focus::Sidebar;
+    h.app.selected = 0;
+    h.app.save_snapshot();
+    let saved = tux::snapshot::load(&snap_path).expect("snapshot written");
+    assert_eq!(saved.filter, "ga");
+    assert!(saved.zoom);
+    assert!(saved.split);
+
+    h.app.search_query.clear();
+    h.app.filter_query.clear();
+    h.app.zoom = false;
+    h.app.split = false;
+    h.app.selected = 0;
+    h.app.focus = Focus::Sidebar;
+    h.app.restore_snapshot();
+    assert_eq!(h.app.search_query, "line");
+    assert_eq!(h.app.filter_query, "ga");
+    assert!(h.app.zoom);
+    assert!(h.app.split);
+    assert_eq!(h.app.focus, Focus::Preview);
+    assert_eq!(h.app.selected, 2, "hidden selection maps to first visible");
+    assert_eq!(
+        h.app.preview_size,
+        tux::ui::preview_inner_size_layout(120, 30, true, true)
+    );
+    let _ = std::fs::remove_file(&snap_path);
 }
 
 #[test]
@@ -2570,7 +2843,7 @@ fn temp_road_config(tag: &str) -> (PathBuf, PathBuf) {
     (dir, cfg_path)
 }
 
-fn app_from_path(cfg_path: &PathBuf) -> (App, Receiver<PollCmd>) {
+fn app_from_path(cfg_path: &Path) -> (App, Receiver<PollCmd>) {
     let cfg = tux::config::load(cfg_path).unwrap();
     let (tx, rx) = mpsc::channel();
     let app = App::new(
@@ -2695,6 +2968,61 @@ fn theme_picker_previews_saves_and_cancels() {
     let snap_path = tux::snapshot::path_for(&cfg_path);
     let snap = tux::snapshot::load(&snap_path).expect("snapshot saved");
     assert_eq!(snap.theme, chosen.label());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn theme_picker_scrolls_to_last_premade_theme_and_saves() {
+    let (dir, cfg_path) = temp_road_config("theme-preset");
+    let (app, rx) = app_from_path(&cfg_path);
+    let mut h = Harness::new(app, rx, 80, 24);
+    h.key(KeyCode::Char('t'));
+    h.expect_text("auto");
+    h.key(KeyCode::Left);
+    assert_eq!(h.app.theme, tux::config::Theme::Catppuccin);
+    h.expect_text("catppuccin");
+    h.key(KeyCode::Enter);
+    assert_eq!(h.app.theme, tux::config::Theme::Catppuccin);
+    let snap_path = tux::snapshot::path_for(&cfg_path);
+    let snap = tux::snapshot::load(&snap_path).expect("snapshot saved");
+    assert_eq!(snap.theme, "catppuccin");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn premade_theme_recolors_slots_and_theme_file_wins() {
+    let (app, rx) = fixture_app();
+    let mut h = Harness::new(app, rx, 80, 24);
+    h.app.theme = tux::config::Theme::Dracula;
+    h.tick();
+    let has_fg = |h: &Harness, color: Color| {
+        let buf = h.term.backend().buffer();
+        (0..80).any(|x| (0..24).any(|y| buf[(x, y)].style().fg == Some(color)))
+    };
+    assert!(has_fg(&h, Color::LightCyan));
+    assert!(!has_fg(&h, Color::Cyan));
+
+    let dir = std::env::temp_dir().join(format!(
+        "tux-road-theme-preset-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("theme.json"), r#"{"lightcyan":"magenta"}"#).unwrap();
+    let cfg_path = dir.join("tux.json");
+    std::fs::write(
+        &cfg_path,
+        r#"{"session":"tp","theme":"dracula","theme_file":"theme.json","services":[{"name":"alpha","cwd":"/tmp","cmd":"sleep 30"}]}"#,
+    )
+    .unwrap();
+    let (app, rx) = app_from_path(&cfg_path);
+    let h = Harness::new(app, rx, 80, 24);
+    assert_eq!(h.app.theme, tux::config::Theme::Dracula);
+    assert!(has_fg(&h, Color::Magenta));
+    assert!(!has_fg(&h, Color::LightCyan));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -3066,4 +3394,1682 @@ fn named_modifier_and_range_bindings_work() {
     assert_eq!(h.app.selected, 1, "old arrow key must be ignored");
     h.key(KeyCode::Char('u'));
     assert_eq!(h.app.selected, 0);
+}
+
+// ---------- Plan Phase 1: logic gap tests, table-driven keymap + seams ----------
+
+fn recording_fixture_app() -> (App, Receiver<PollCmd>) {
+    let cfg = fixture_config();
+    let _ = std::fs::remove_file(tux::snapshot::path_for(&cfg.path));
+    let (tx, rx) = mpsc::channel();
+    let backend = Backend::recording();
+    let mut app = App::new(
+        &cfg,
+        vec![
+            Some(("@0".into(), "%0".into())),
+            Some(("@1".into(), "%1".into())),
+            None,
+        ],
+        backend,
+        tx,
+        None,
+    );
+    app.shell_name = "zsh".into();
+    app.services[0].state = ServiceState::Running("node".into());
+    app.services[0].last_command = "node".into();
+    app.services[0].preview = preview(30);
+    app.services[1].state = ServiceState::Idle;
+    app.services[1].preview = preview(30);
+    app.services[2].state = ServiceState::Missing;
+    (app, rx)
+}
+
+fn key_code_for_named(name: &str) -> KeyCode {
+    match name {
+        "Enter" => KeyCode::Enter,
+        "Esc" => KeyCode::Esc,
+        "Tab" => KeyCode::Tab,
+        "S-Tab" => KeyCode::BackTab,
+        "Up" => KeyCode::Up,
+        "Down" => KeyCode::Down,
+        "Left" => KeyCode::Left,
+        "Right" => KeyCode::Right,
+        "Home" => KeyCode::Home,
+        "End" => KeyCode::End,
+        "PgUp" => KeyCode::PageUp,
+        "PgDn" => KeyCode::PageDown,
+        "Backspace" => KeyCode::Backspace,
+        "Delete" => KeyCode::Delete,
+        other => panic!("unsupported named key {other}"),
+    }
+}
+
+fn send_binding(h: &mut Harness, binding: &tux::config::KeyBinding) {
+    use tux::config::KeyBinding::*;
+    match binding {
+        Char(c) => {
+            h.key(KeyCode::Char(*c));
+        }
+        Named(name) => {
+            h.key(key_code_for_named(name));
+        }
+        Ctrl(c) => {
+            h.ctrl(*c);
+        }
+        Alt(c) => {
+            h.alt(*c);
+        }
+        Range(a, _) => {
+            h.key(KeyCode::Char(*a));
+        }
+    }
+}
+
+fn app_fingerprint(app: &App) -> String {
+    let svc = app
+        .services
+        .iter()
+        .map(|s| {
+            format!(
+                "{}:{:?}:{:?}:{}:{}:{}",
+                s.cfg.name,
+                s.state,
+                s.op,
+                s.preview.scroll_from_bottom,
+                s.preview.new_lines,
+                s.unseen
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("|");
+    format!(
+        "sel={}|focus={:?}|mode={:?}|quit={}|help={}:{}:{}|search={}:{}:{:?}|filter={}:{}|inter={}|palette={}:{}:{}|theme={:?}:{}:{:?}|zoom={}|split={}|ov={:?}|collapsed={:?}|details={}:{}|messages={}:{}|gs={:?}|km={:?}|se={}|se_edit={:?}|env={}|env_state={:?}|edit_req={}|edit_fail={}|copy={:?}|open={:?}|notify={:?}|ws={:?}:{}|wreq={}|pending={:?}|status={:?}:{}|hist={}|pin={}|sel_kb={}|selection={:?}|search_line={:?}|services={}|rec={:?}|misc={}|theme_override={}",
+        app.selected,
+        app.focus,
+        app.mode,
+        app.quit,
+        app.help_open,
+        app.help_query,
+        app.help_scroll,
+        app.search_query,
+        app.search_editing,
+        app.search_line,
+        app.filter_query,
+        app.filter_editing,
+        app.interactive,
+        app.palette_open,
+        app.palette_query,
+        app.palette_selected,
+        app.theme,
+        app.theme_override,
+        app.theme_picker,
+        app.zoom,
+        app.split,
+        app.overview,
+        app.collapsed_groups,
+        app.details_open,
+        app.details_scroll,
+        app.messages_open,
+        app.messages_scroll,
+        app.global_search.as_ref().map(|g| (g.query.clone(), g.selected)),
+        app.keymap_editor.as_ref().map(|k| (k.selected, k.capturing)),
+        app.service_editor.is_some(),
+        app.service_editor
+            .as_ref()
+            .map(|e| (e.service_name.clone(), e.is_new, e.selected, e.editing, e.error.clone())),
+        app.env_editor.is_some(),
+        app.env_editor.as_ref().map(|e| {
+            (
+                e.selected,
+                e.editing,
+                e.adding,
+                e.buffer.clone(),
+                e.error.clone(),
+                e.entries().len(),
+                e.target.clone(),
+            )
+        }),
+        app.edit_request.is_some(),
+        app.edit_failure.is_some(),
+        app.copy_request,
+        app.open_request,
+        app.notify_request,
+        app.workspace_picker.as_ref().map(|p| p.selected),
+        app.workspace_picker.as_ref().map(|p| p.entries.len()).unwrap_or(0),
+        app.workspace_request.is_some(),
+        app.pending_bulk,
+        app.status_msg.as_ref().map(|(m, _)| m.clone()),
+        app.status_pinned,
+        app.msg_history.len(),
+        app.status_pinned,
+        app.selection_keyboard,
+        app.selection,
+        app.search_line,
+        svc,
+        app.backend.recorded(),
+        app.theme_overrides.map.len(),
+        app.theme_override,
+    )
+}
+
+fn setup_action_context(action: &str, h: &mut Harness) {
+    match action {
+        "up" | "up_arrow" => h.app.selected = 1,
+        "select_index" => h.app.selected = 1,
+        "focus_rail" => h.app.focus = Focus::Preview,
+        "focus_preview" => h.app.focus = Focus::Sidebar,
+        "focus_next" | "focus_prev" => h.app.focus = Focus::Sidebar,
+        "top" | "follow" | "scroll_line_down" | "scroll_line_up" | "scroll_half_down"
+        | "scroll_half_up" | "scroll_page_down" | "scroll_page_up" | "page_down" | "page_up" => {
+            h.app.focus = Focus::Preview;
+            let s = &mut h.app.services[0];
+            s.preview.scroll_from_bottom = 10;
+            s.preview.follow = false;
+        }
+        "next_match" | "prev_match" => {
+            h.app.focus = Focus::Preview;
+            h.app.search_query = "line".into();
+            h.app.search_line = None;
+        }
+        "back" => {
+            h.app.focus = Focus::Preview;
+            h.app.search_query.clear();
+            h.app.clear_selection();
+            h.app.status_pinned = false;
+        }
+        "start" => h.app.selected = 1,
+        "collapse" => h.app.services[0].cfg.groups = vec!["backend".into()],
+        "move_up" => h.app.selected = 1,
+        "move_down" => h.app.selected = 0,
+        "editor_edit" | "editor_cancel" | "editor_env" | "editor_raw" | "editor_new"
+        | "editor_save" => h.app.open_service_editor(),
+        "env_edit" | "env_cancel" | "env_add" | "env_delete" | "env_source" | "env_save"
+        | "env_raw" => {
+            h.app.open_service_editor();
+            h.app.open_env_editor();
+            let env = h.app.env_editor.as_mut().expect("env editor");
+            env.inline_available = true;
+            let entry = tux::editor::EnvVar {
+                key: "A".into(),
+                value: "1".into(),
+            };
+            env.file_entries.push(entry.clone());
+            env.inline_entries.push(entry);
+            if action == "env_cancel" {
+                env.editing = true;
+                env.buffer = "A=1".into();
+            }
+        }
+        _ => {}
+    }
+}
+
+fn candidate_for_action(action: &str) -> tux::config::KeyBinding {
+    if action == "select_index" {
+        for a in '!'..='~' {
+            let Some(b) = char::from_u32(a as u32 + 8) else {
+                continue;
+            };
+            if !b.is_ascii_graphic() {
+                continue;
+            }
+            let token = format!("{a}-{b}");
+            let mut km = tux::config::Keymap::default();
+            if km.set_token_checked(action, &token).is_ok() {
+                return km.binding(action).cloned().expect("binding");
+            }
+        }
+        panic!("no free remap range for select_index");
+    }
+    let mut used: Vec<String> = Vec::new();
+    for (name, token, _) in tux::config::KEYMAP_SPECS {
+        if *name != action && tux::config::key_scope(name) == tux::config::key_scope(action) {
+            used.extend(parse_simple_token(token));
+        }
+    }
+    let old = tux::config::Keymap::default()
+        .binding(action)
+        .cloned()
+        .expect("default binding");
+    let pool = "~@#$%^&*()_+=|;:\",.<>?/wdfmtuvoypbnqezcgihlksrxWERTYUIOPASDFGHJKLZXCVBNM";
+    for c in pool.chars() {
+        if used.iter().any(|u| u == &format!("char:{c}")) {
+            continue;
+        }
+        let mut km = tux::config::Keymap::default();
+        if km.set_token_checked(action, &c.to_string()).is_ok() {
+            let binding = km.binding(action).cloned().expect("binding");
+            if binding != old {
+                return binding;
+            }
+        }
+    }
+    panic!("no free remap candidate for {action}");
+}
+
+fn parse_simple_token(tok: &str) -> Vec<String> {
+    if let Some(c) = tok.strip_prefix("C-") {
+        return vec![format!("ctrl:{}", c.to_ascii_lowercase())];
+    }
+    if let Some(c) = tok.strip_prefix("M-") {
+        return vec![format!("alt:{c}")];
+    }
+    if tok != "S-Tab" {
+        if let Some((a, b)) = tok.split_once('-') {
+            if a.len() == 1 && b.len() == 1 {
+                let start = a.chars().next().unwrap() as u32;
+                let end = b.chars().next().unwrap() as u32;
+                return (start..=end)
+                    .filter_map(char::from_u32)
+                    .map(|c| format!("char:{c}"))
+                    .collect();
+            }
+        }
+    }
+    let named = [
+        "Enter", "Esc", "Tab", "S-Tab", "Up", "Down", "Left", "Right", "Home", "End", "PgUp",
+        "PgDn",
+    ];
+    if named.contains(&tok) {
+        return vec![format!("named:{tok}")];
+    }
+    vec![format!("char:{tok}")]
+}
+
+#[test]
+fn every_keymap_action_has_default_and_remapped_effect() {
+    for action in tux::config::KEYMAP_ACTIONS {
+        let default_binding = tux::config::Keymap::default()
+            .binding(action)
+            .cloned()
+            .unwrap_or_else(|| panic!("{action}: missing default binding"));
+
+        let (app, rx) = recording_fixture_app();
+        let mut h = Harness::new(app, rx, 100, 30);
+        setup_action_context(action, &mut h);
+        h.check_invariants();
+        let before = app_fingerprint(&h.app);
+        send_binding(&mut h, &default_binding);
+        h.check_invariants();
+        let after = app_fingerprint(&h.app);
+        assert_ne!(
+            before,
+            after,
+            "action {action}: default {} had no observable effect\n{}",
+            default_binding.display(),
+            h.screen()
+        );
+
+        let remapped = candidate_for_action(action);
+        let (app, rx) = recording_fixture_app();
+        let mut h = Harness::new(app, rx, 100, 30);
+        setup_action_context(action, &mut h);
+        let token = remapped.token();
+        let mut overrides = BTreeMap::new();
+        overrides.insert(action.to_string(), token.clone());
+        h.app.keymap = tux::config::Keymap::from_overrides(&overrides)
+            .unwrap_or_else(|e| panic!("{action}: remap to {token} failed: {e}"));
+        let base = app_fingerprint(&h.app);
+        if !matches!(default_binding, tux::config::KeyBinding::Range(_, _)) {
+            send_binding(&mut h, &default_binding);
+            h.check_invariants();
+            assert_eq!(
+                app_fingerprint(&h.app),
+                base,
+                "action {action}: old default {} still fires after remap to {token}",
+                default_binding.display()
+            );
+        } else {
+            h.key(KeyCode::Char('1'));
+            h.check_invariants();
+            assert_eq!(
+                app_fingerprint(&h.app),
+                base,
+                "action {action}: old digit range still fires after remap to {token}"
+            );
+        }
+        send_binding(&mut h, &remapped);
+        h.check_invariants();
+        assert_ne!(
+            app_fingerprint(&h.app),
+            base,
+            "action {action}: remapped binding {token} had no effect"
+        );
+    }
+}
+
+#[test]
+fn keymap_scoped_conflicts_and_token_forms() {
+    let dup = BTreeMap::from([("quit".to_string(), "s".to_string())]);
+    assert!(tux::config::Keymap::from_overrides(&dup).is_err());
+    let scoped = BTreeMap::from([
+        ("editor_edit".to_string(), "Tab".to_string()),
+        ("focus_next".to_string(), "Tab".to_string()),
+    ]);
+    let km = tux::config::Keymap::from_overrides(&scoped).unwrap();
+    assert_eq!(km.label("editor_edit"), "Tab");
+    assert_eq!(km.label("focus_next"), "Tab");
+    let scoped = BTreeMap::from([("env_edit".to_string(), "Tab".to_string())]);
+    assert!(tux::config::Keymap::from_overrides(&scoped).is_err());
+    let range_conflict = BTreeMap::from([
+        ("select_index".to_string(), "a-j".to_string()),
+        ("start".to_string(), "e".to_string()),
+    ]);
+    assert!(tux::config::Keymap::from_overrides(&range_conflict).is_err());
+    let forms = BTreeMap::from([
+        ("palette".to_string(), "C-k".to_string()),
+        ("help".to_string(), "F1".to_string()),
+    ]);
+    assert!(tux::config::Keymap::from_overrides(&forms).is_err());
+    let forms = BTreeMap::from([
+        ("palette".to_string(), "C-k".to_string()),
+        ("copy".to_string(), "M-y".to_string()),
+        ("interactive".to_string(), "Space".to_string()),
+    ]);
+    assert!(tux::config::Keymap::from_overrides(&forms).is_err());
+    let forms = BTreeMap::from([
+        ("palette".to_string(), "C-k".to_string()),
+        ("copy".to_string(), "M-y".to_string()),
+        ("interactive".to_string(), "Return".to_string()),
+    ]);
+    let km = tux::config::Keymap::from_overrides(&forms).unwrap();
+    assert_eq!(km.label("palette"), "ctrl+k");
+    assert_eq!(km.label("copy"), "alt+y");
+    assert_eq!(km.label("interactive"), "Enter");
+    tux::config::Keymap::default().validate().unwrap();
+}
+
+fn move_keymap_editor_to(h: &mut Harness, target: usize) {
+    let cur = h
+        .app
+        .keymap_editor
+        .as_ref()
+        .expect("keymap editor")
+        .selected;
+    if target > cur {
+        for _ in cur..target {
+            h.key(KeyCode::Char('j'));
+        }
+    } else if cur > target {
+        for _ in target..cur {
+            h.key(KeyCode::Char('k'));
+        }
+    }
+    assert_eq!(h.app.keymap_editor.as_ref().unwrap().selected, target);
+}
+
+#[test]
+fn keymap_editor_captures_named_ctrl_alt_and_range_tokens() {
+    let (dir, cfg_path) = temp_road_config("kmcapture");
+    let (app, rx) = app_from_path(&cfg_path);
+    let mut h = Harness::new(app, rx, 100, 30);
+    h.key(KeyCode::Char('K'));
+    let palette_idx = tux::config::KEYMAP_ACTIONS
+        .iter()
+        .position(|a| *a == "palette")
+        .unwrap();
+    move_keymap_editor_to(&mut h, palette_idx);
+    h.key(KeyCode::Enter);
+    h.ctrl('k');
+    assert_eq!(h.app.keymap.token("palette"), "C-k");
+    assert!(!h.app.keymap_editor.as_ref().unwrap().capturing);
+
+    let help_idx = tux::config::KEYMAP_ACTIONS
+        .iter()
+        .position(|a| *a == "help")
+        .unwrap();
+    move_keymap_editor_to(&mut h, help_idx);
+    h.key(KeyCode::Enter);
+    h.key(KeyCode::Delete);
+    assert_eq!(h.app.keymap.token("help"), "Delete");
+
+    let idx_idx = tux::config::KEYMAP_ACTIONS
+        .iter()
+        .position(|a| *a == "select_index")
+        .unwrap();
+    move_keymap_editor_to(&mut h, idx_idx);
+    h.key(KeyCode::Enter);
+    h.key(KeyCode::Char('!'));
+    assert_eq!(h.app.keymap.token("select_index"), "!-)");
+
+    let copy_idx = tux::config::KEYMAP_ACTIONS
+        .iter()
+        .position(|a| *a == "copy")
+        .unwrap();
+    move_keymap_editor_to(&mut h, copy_idx);
+    h.key(KeyCode::Enter);
+    h.alt('y');
+    assert_eq!(h.app.keymap.token("copy"), "M-y");
+    h.key(KeyCode::Esc);
+    assert!(h.app.keymap_editor.is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn backend_recording_seam_captures_app_commands() {
+    let (app, rx) = recording_fixture_app();
+    let mut h = Harness::new(app, rx, 100, 30);
+    h.key(KeyCode::Char('2'));
+    h.key(KeyCode::Char('s'));
+    {
+        let rec = h.app.backend.recorded();
+        assert!(
+            rec.iter().any(|r| r.contains("StartService")),
+            "expected StartService in {rec:?}"
+        );
+    }
+    h.key(KeyCode::Char('1'));
+    h.key(KeyCode::Char('x'));
+    {
+        let rec = h.app.backend.recorded();
+        assert!(
+            rec.iter().any(|r| r.contains("send_key:%0:C-c")),
+            "expected Ctrl+C send_key in {rec:?}"
+        );
+    }
+    h.key(KeyCode::Enter);
+    assert!(h.app.interactive);
+    h.paste("hello world");
+    {
+        let rec = h.app.backend.recorded();
+        assert!(
+            rec.iter()
+                .any(|r| r.contains("send_literal:%0:hello world")),
+            "expected pasted literal in {rec:?}"
+        );
+    }
+    h.key(KeyCode::Esc);
+    h.key(KeyCode::Char('X'));
+    h.key(KeyCode::Char('y'));
+    {
+        let rec = h.app.backend.recorded();
+        assert!(
+            rec.iter().any(|r| r.contains("KillSession")),
+            "expected KillSession in {rec:?}"
+        );
+    }
+    assert!(h.app.quit);
+}
+
+#[test]
+fn overlay_and_mode_boundaries_are_complete() {
+    let (app, rx) = fixture_app();
+    let mut h = Harness::new(app, rx, 100, 30);
+
+    h.key(KeyCode::Char('i'));
+    assert!(h.app.details_open);
+    h.key(KeyCode::Char('k'));
+    assert_eq!(h.app.details_scroll, 0);
+    h.key(KeyCode::Char('j'));
+    assert_eq!(h.app.details_scroll, 1);
+    h.key(KeyCode::End);
+    h.key(KeyCode::Home);
+    assert_eq!(h.app.details_scroll, 0);
+    h.key(KeyCode::Char('i'));
+    assert!(!h.app.details_open);
+
+    h.key(KeyCode::Char('m'));
+    assert!(h.app.messages_open);
+    h.expect_text("no messages yet");
+    h.key(KeyCode::Char('j'));
+    h.key(KeyCode::Char('k'));
+    h.key(KeyCode::Char('m'));
+    assert!(!h.app.messages_open);
+
+    h.key(KeyCode::Char('S'));
+    assert!(h.app.global_search.is_some());
+    h.key(KeyCode::Enter);
+    assert!(
+        h.app.global_search.is_some(),
+        "empty query Enter does nothing"
+    );
+    h.text("zzz");
+    h.expect_text("no matches");
+    h.key(KeyCode::Enter);
+    assert!(
+        h.app.global_search.is_some(),
+        "no hit Enter keeps search open"
+    );
+    h.key(KeyCode::Esc);
+    assert!(h.app.global_search.is_none());
+    h.key(KeyCode::Char('S'));
+    assert_eq!(h.app.global_search.as_ref().unwrap().query, "");
+    h.key(KeyCode::Esc);
+    assert!(h.app.global_search.is_none());
+
+    h.key(KeyCode::Char('g'));
+    assert_eq!(h.app.overview, Some(0));
+    h.key(KeyCode::Char('k'));
+    assert_eq!(h.app.overview, Some(0));
+    h.key(KeyCode::Char('j'));
+    h.key(KeyCode::End);
+    assert_eq!(h.app.overview, Some(2));
+    h.key(KeyCode::Char('l'));
+    assert_eq!(h.app.overview, Some(2));
+    h.key(KeyCode::Home);
+    assert_eq!(h.app.overview, Some(0));
+    h.key(KeyCode::Esc);
+    assert!(h.app.overview.is_none());
+
+    h.app.theme = tux::config::Theme::Auto;
+    h.key(KeyCode::Char('t'));
+    assert!(h.app.theme_picker.is_some());
+    h.key(KeyCode::Right);
+    h.key(KeyCode::Esc);
+    assert_eq!(h.app.theme, tux::config::Theme::Auto);
+    h.key(KeyCode::Char('t'));
+    h.key(KeyCode::Left);
+    assert_eq!(h.app.theme, tux::config::Theme::Catppuccin);
+    h.key(KeyCode::Right);
+    h.key(KeyCode::Esc);
+
+    h.key(KeyCode::Char('K'));
+    assert!(h.app.keymap_editor.is_some());
+    h.key(KeyCode::Char('k'));
+    assert_eq!(h.app.keymap_editor.as_ref().unwrap().selected, 0);
+    h.key(KeyCode::Enter);
+    assert!(h.app.keymap_editor.as_ref().unwrap().capturing);
+    h.key(KeyCode::Esc);
+    assert!(!h.app.keymap_editor.as_ref().unwrap().capturing);
+    h.key(KeyCode::Char('j'));
+    assert_eq!(h.app.keymap_editor.as_ref().unwrap().selected, 1);
+    h.key(KeyCode::Esc);
+    assert!(h.app.keymap_editor.is_none());
+
+    let (app, rx) = fixture_app();
+    let mut h = Harness::new(app, rx, 100, 30);
+    h.ctrl('p');
+    h.text("stop all");
+    h.key(KeyCode::Enter);
+    assert_eq!(h.app.mode, Mode::ConfirmBulk);
+    h.key(KeyCode::Char('n'));
+    assert_eq!(h.app.mode, Mode::Normal);
+    assert_eq!(h.app.services[0].op, Op::None);
+    for s in &mut h.app.services {
+        s.state = ServiceState::Idle;
+        s.ids = None;
+    }
+    h.ctrl('p');
+    h.text("stop all");
+    h.key(KeyCode::Enter);
+    assert_eq!(h.app.mode, Mode::Normal);
+    h.expect_text("stop all: 0 services");
+}
+
+#[test]
+fn editor_and_env_editor_boundaries_cover_save_and_cancel_errors() {
+    let dir = std::env::temp_dir().join(format!(
+        "tux-plan-editor-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let cfg_path = dir.join("tux.json");
+    std::fs::write(
+        &cfg_path,
+        r#"{"session":"ed","services":[{"name":"alpha","cwd":"/tmp","cmd":"sleep 30","env":{"A":"1"}}]}"#,
+    )
+    .unwrap();
+    let (app, rx) = app_from_path(&cfg_path);
+    let mut h = Harness::new(app, rx, 100, 30);
+
+    h.key(KeyCode::Char('e'));
+    assert!(h.app.service_editor.is_some());
+    h.key(KeyCode::Down);
+    assert_eq!(h.app.service_editor.as_ref().unwrap().selected, 1);
+    h.key(KeyCode::Up);
+    h.key(KeyCode::Enter);
+    assert!(h.app.service_editor.as_ref().unwrap().editing);
+    h.key(KeyCode::Esc);
+    assert!(!h.app.service_editor.as_ref().unwrap().editing);
+    h.key(KeyCode::Enter);
+    h.app.service_editor.as_mut().unwrap().buffer.clear();
+    h.key(KeyCode::Enter);
+    h.ctrl('s');
+    assert!(h.app.service_editor.is_some());
+    assert!(h.app.service_editor.as_ref().unwrap().error.is_some());
+    h.key(KeyCode::Enter);
+    h.key(KeyCode::Char('x'));
+    assert!(h.app.service_editor.as_ref().unwrap().error.is_none());
+    h.key(KeyCode::Esc);
+    h.key(KeyCode::Esc);
+    assert!(h.app.service_editor.is_none());
+
+    h.key(KeyCode::Char('e'));
+    h.ctrl('e');
+    assert!(h.app.env_editor.is_some());
+    assert!(h.app.env_editor.as_ref().unwrap().inline_available);
+    assert_eq!(h.app.env_editor.as_ref().unwrap().entries().len(), 1);
+    h.key(KeyCode::Char('a'));
+    h.text("B=2");
+    h.key(KeyCode::Enter);
+    assert_eq!(h.app.env_editor.as_ref().unwrap().entries().len(), 2);
+    h.key(KeyCode::Tab);
+    assert_eq!(
+        h.app.env_editor.as_ref().unwrap().target,
+        tux::editor::EnvTarget::File
+    );
+    assert_eq!(h.app.env_editor.as_ref().unwrap().entries().len(), 0);
+    h.key(KeyCode::Tab);
+    assert_eq!(
+        h.app.env_editor.as_ref().unwrap().target,
+        tux::editor::EnvTarget::Inline
+    );
+    assert_eq!(h.app.env_editor.as_ref().unwrap().entries().len(), 2);
+    h.key(KeyCode::Char('d'));
+    assert_eq!(h.app.env_editor.as_ref().unwrap().entries().len(), 1);
+    h.key(KeyCode::Char('d'));
+    assert_eq!(h.app.env_editor.as_ref().unwrap().entries().len(), 0);
+    h.key(KeyCode::Char('a'));
+    h.text("bad key");
+    h.key(KeyCode::Enter);
+    assert!(h.app.env_editor.as_ref().unwrap().error.is_some());
+    h.key(KeyCode::Esc);
+    assert!(h.app.env_editor.as_ref().unwrap().error.is_none());
+    h.ctrl('s');
+    assert!(h.app.env_editor.is_none());
+    assert!(h.app.status_msg.as_ref().unwrap().0.contains("env saved"));
+    h.key(KeyCode::Esc);
+    assert!(h.app.service_editor.is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn snapshot_reload_theme_override_and_reorder_failure_paths() {
+    let (dir, cfg_path) = temp_road_config("persist");
+    let (app, rx) = app_from_path(&cfg_path);
+    let mut h = Harness::new(app, rx, 100, 30);
+    h.key(KeyCode::Char('t'));
+    h.key(KeyCode::Right);
+    h.key(KeyCode::Enter);
+    assert!(h.app.theme_override);
+    let chosen = h.app.theme;
+    h.key(KeyCode::Char('R'));
+    assert_eq!(h.app.theme, chosen, "reload preserves theme override");
+    std::fs::write(&cfg_path, "{not json").unwrap();
+    h.key(KeyCode::Char('R'));
+    assert_eq!(h.app.services.len(), 2);
+    assert!(h
+        .app
+        .status_msg
+        .as_ref()
+        .unwrap()
+        .0
+        .contains("reload failed"));
+    let good = r#"{"session":"road","theme":"auto","services":[{"name":"gamma","cwd":"/tmp","cmd":"sleep 30"}]}"#;
+    std::fs::write(&cfg_path, good).unwrap();
+    let first = h.app.services[0].cfg.name.clone();
+    h.key(KeyCode::Char(']'));
+    assert_ne!(h.app.services[0].cfg.name, first);
+    assert!(h
+        .app
+        .status_msg
+        .as_ref()
+        .unwrap()
+        .0
+        .contains("reorder failed"));
+    let disk = std::fs::read_to_string(&cfg_path).unwrap();
+    assert!(
+        disk.contains("\"name\":\"gamma\"") || disk.contains("\"name\": \"gamma\""),
+        "on-disk config unchanged: {disk}"
+    );
+    let snap_path = tux::snapshot::path_for(&cfg_path);
+    let _ = std::fs::remove_file(&snap_path);
+    h.app.restore_snapshot();
+    assert!(h
+        .app
+        .status_msg
+        .as_ref()
+        .unwrap()
+        .0
+        .contains("no snapshot saved"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn mouse_headers_popups_split_zoom_and_wheel() {
+    let (app, rx) = fixture_app();
+    let mut h = Harness::new(app, rx, 120, 30);
+    h.app.active_profile = Some("dev".into());
+    h.app.services[0].cfg.groups = vec!["backend".into()];
+    h.app.services[1].cfg.groups = vec!["backend".into()];
+    h.app.services[2].cfg.groups = vec!["ops".into()];
+    h.tick();
+    h.mouse(MouseEventKind::Down(MouseButton::Left), 5, 4);
+    assert!(h.app.collapsed_groups.contains("backend"));
+    assert_eq!(h.app.selected, 2);
+    h.mouse(MouseEventKind::Down(MouseButton::Left), 5, 4);
+    assert!(!h.app.collapsed_groups.contains("backend"));
+    h.mouse(MouseEventKind::Down(MouseButton::Left), 5, 5);
+    assert_eq!(h.app.selected, 0);
+
+    h.key(KeyCode::Char('z'));
+    assert!(h.app.zoom);
+    h.mouse(MouseEventKind::Down(MouseButton::Left), 2, 5);
+    assert_eq!(h.app.focus, Focus::Preview);
+    h.mouse(MouseEventKind::ScrollUp, 5, 10);
+    assert!(h.app.services[0].preview.scroll_from_bottom > 0);
+    h.key(KeyCode::Char('z'));
+
+    h.key(KeyCode::Char('\\'));
+    assert!(h.app.split);
+    h.key(KeyCode::End);
+    let (x, y) = preview_cell_for(&h, 29, 0);
+    h.mouse(MouseEventKind::Down(MouseButton::Left), x, y);
+    assert_eq!(h.app.focus, Focus::Preview);
+    h.key(KeyCode::Esc);
+    h.ctrl('p');
+    let before = h.app.palette_selected;
+    h.mouse(MouseEventKind::Down(MouseButton::Left), 5, 5);
+    assert_eq!(h.app.palette_selected, before);
+    assert!(h.app.palette_open);
+}
+
+#[test]
+fn severity_and_theme_matrix_cell_assertions() {
+    let dir = std::env::temp_dir().join(format!(
+        "tux-plan-theme-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let theme_path = dir.join("theme.json");
+    std::fs::write(&theme_path, r#"{"cyan":"magenta","yellow":"lightyellow"}"#).unwrap();
+    let cfg_path = dir.join("tux.json");
+    std::fs::write(
+        &cfg_path,
+        r#"{"session":"tm","theme_file":"theme.json","severity":[{"level":"error","pattern":"ERROR"},{"level":"warn","pattern":"warn"},{"level":"info","pattern":"info"}],"services":[{"name":"alpha","cwd":"/tmp","cmd":"sleep 30"}]}"#,
+    )
+    .unwrap();
+    let (app, rx) = app_from_path(&cfg_path);
+    let mut h = Harness::new(app, rx, 100, 30);
+    h.app.services[0].state = ServiceState::Running("node".into());
+    let lines = [
+        "info line".to_string(),
+        "warn line".to_string(),
+        "ERROR line".to_string(),
+        "plain line".to_string(),
+    ];
+    let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+    h.msg(capture("%0", &refs));
+    h.check_invariants();
+    check_screen_style_policy(&h);
+    for theme in [
+        tux::config::Theme::Auto,
+        tux::config::Theme::Dark,
+        tux::config::Theme::Light,
+        tux::config::Theme::Mono,
+    ] {
+        h.app.theme = theme;
+        h.tick();
+        check_screen_style_policy(&h);
+        let buf = h.term.backend().buffer();
+        if theme == tux::config::Theme::Mono {
+            assert!(
+                !(0..100).any(|x| (0..30).any(|y| buf[(x, y)].style().fg == Some(Color::Cyan))),
+                "mono must clear colour slots"
+            );
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------- Plan Phase 2/3: visual snapshot suite, geometry and fuzz ----------
+
+#[test]
+fn visual_service_state_matrix_snapshots() {
+    let (app, rx) = fixture_app();
+    let mut h = Harness::new(app, rx, 120, 30);
+    h.app.services[0].cfg.port = Some(8080);
+    h.app.services[0].port_ready = Some(true);
+    h.app.services[0].usage = Some(tux::backend::PaneUsage {
+        cpu_pct: 12.4,
+        rss_kb: 86_016,
+    });
+    h.app.services[0].cfg.cwd = PathBuf::from("/work/projects/telemed/backend/api");
+    h.app.services[0].cfg.cmd =
+        "npm run dev -- --watch --port 8080 --verbose --mode development".into();
+    h.app.services[0].cfg.url = Some("http://localhost:8080".into());
+    h.app.services[1].unseen = 3;
+    h.tick();
+    h.check_invariants();
+    h.snap("viz_running_ready");
+
+    h.app.services[0].port_ready = Some(false);
+    h.tick();
+    h.snap("viz_running_waiting");
+
+    h.key(KeyCode::Char('2'));
+    h.check_invariants();
+    h.snap("viz_idle");
+
+    h.key(KeyCode::Char('1'));
+    h.app.services[0].op = Op::Stopping {
+        since: h.now,
+        restart: false,
+    };
+    h.tick();
+    h.snap("viz_stopping");
+    h.advance(Duration::from_secs(4));
+    h.tick();
+    h.snap("viz_stopping_slow");
+
+    h.app.services[0].op = Op::None;
+    h.app.services[0].state = ServiceState::Crashed(2);
+    h.tick();
+    h.snap("viz_crashed");
+    h.app.services[0].state = ServiceState::Missing;
+    h.tick();
+    h.snap("viz_missing");
+    h.app.services[0].state = ServiceState::Unknown;
+    h.tick();
+    h.snap("viz_unknown");
+    h.check_invariants();
+}
+
+#[test]
+fn visual_focus_modes_search_filter_selection_snapshots() {
+    let (app, rx) = fixture_app();
+    let mut h = Harness::new(app, rx, 120, 30);
+    h.app.services[0].cfg.groups = vec!["backend".into()];
+    h.app.services[1].cfg.groups = vec!["backend".into()];
+    h.app.services[2].cfg.groups = vec!["ops".into()];
+    h.tick();
+    h.snap("viz_grouped_rail");
+    h.key(KeyCode::Char('c'));
+    h.check_invariants();
+    h.snap("viz_group_collapsed");
+    h.mouse(MouseEventKind::Down(MouseButton::Left), 5, 4);
+    assert!(!h.app.collapsed_groups.contains("backend"));
+    h.key(KeyCode::Char('1'));
+    h.key(KeyCode::Tab);
+    h.snap("viz_preview_focus");
+    h.key(KeyCode::Enter);
+    h.app.services[0].cursor = Some((29, 6));
+    h.tick();
+    h.check_invariants();
+    h.snap("viz_interactive_typing");
+    h.key(KeyCode::Esc);
+    h.key(KeyCode::Char('/'));
+    h.text("line 2");
+    h.snap("viz_search_editing");
+    h.key(KeyCode::Enter);
+    h.snap("viz_search_applied");
+    h.key(KeyCode::Esc);
+    h.key(KeyCode::Char('/'));
+    h.text("zzz");
+    h.key(KeyCode::Enter);
+    h.snap("viz_search_no_matches");
+    h.key(KeyCode::Esc);
+    h.key(KeyCode::Char('h'));
+    h.key(KeyCode::Char('/'));
+    h.text("a");
+    h.snap("viz_filter_editing");
+    h.key(KeyCode::Esc);
+    h.key(KeyCode::Char('v'));
+    h.key(KeyCode::Char('j'));
+    h.check_invariants();
+    h.snap("viz_selection_active");
+}
+
+#[test]
+fn visual_overlay_snapshots_primary() {
+    let (app, rx) = fixture_app();
+    let mut h = Harness::new(app, rx, 120, 30);
+    h.app.services[1].cfg.groups = vec!["backend".into()];
+    h.app.services[1].cfg.depends_on = vec!["gamma".into(), "nope".into()];
+    h.app.services[1].cfg.env = vec![("DATABASE_URL".into(), "postgres://localhost/app".into())];
+    h.app.services[1].cfg.port = Some(9000);
+    h.app.services[1].cfg.url = Some("http://localhost:9000".into());
+    h.key(KeyCode::Char('2'));
+    h.key(KeyCode::Char('i'));
+    h.check_invariants();
+    h.snap("viz_details_full");
+    h.key(KeyCode::End);
+    h.snap("viz_details_scrolled");
+    h.key(KeyCode::Esc);
+
+    h.app.open_workspace_picker(vec![
+        WorkspaceEntry {
+            path: PathBuf::from("/work/alpha/tux.json"),
+            session: "alpha".into(),
+            services: 2,
+        },
+        WorkspaceEntry {
+            path: PathBuf::from("/work/beta/tux.json"),
+            session: "beta".into(),
+            services: 4,
+        },
+    ]);
+    h.tick();
+    h.snap("viz_workspace_picker");
+    h.key(KeyCode::Esc);
+
+    h.key(KeyCode::Char('X'));
+    h.check_invariants();
+    h.snap("viz_confirm_kill");
+    h.key(KeyCode::Esc);
+
+    h.key(KeyCode::Char('1'));
+    h.ctrl('p');
+    h.text("stop all");
+    h.key(KeyCode::Enter);
+    h.check_invariants();
+    h.snap("viz_confirm_bulk_stop_all");
+    h.key(KeyCode::Esc);
+
+    h.app.services[1].state = ServiceState::Running("node".into());
+    h.tick();
+    h.ctrl('p');
+    h.text("restart group backend");
+    h.key(KeyCode::Enter);
+    h.check_invariants();
+    h.snap("viz_confirm_bulk_restart_group");
+    h.key(KeyCode::Esc);
+
+    let mut cfg = fixture_config();
+    cfg.services = (1..=12).map(|i| svc(&format!("svc-{i:02}"))).collect();
+    let (tx, rx) = mpsc::channel();
+    let app = App::new(
+        &cfg,
+        vec![None; 12],
+        Backend::new(Some("tux-plan-overflow-no-server".into())),
+        tx,
+        None,
+    );
+    let mut h = Harness::new(app, rx, 120, 30);
+    h.ctrl('p');
+    h.text("stop all");
+    h.key(KeyCode::Enter);
+    h.check_invariants();
+    h.snap("viz_confirm_bulk_overflow");
+}
+
+#[test]
+fn visual_overlay_snapshots_secondary() {
+    let (app, rx) = fixture_app();
+    let mut h = Harness::new(app, rx, 120, 30);
+
+    h.key(KeyCode::Char('?'));
+    h.snap("viz_help_empty");
+    h.text("page");
+    h.snap("viz_help_query");
+    h.key(KeyCode::Esc);
+    h.key(KeyCode::Char('?'));
+    h.key(KeyCode::End);
+    h.snap("viz_help_scrolled");
+    h.key(KeyCode::Esc);
+
+    h.ctrl('p');
+    h.snap("viz_palette_unfiltered");
+    h.text("theme");
+    h.snap("viz_palette_filtered");
+    h.key(KeyCode::Esc);
+
+    h.key(KeyCode::Char('m'));
+    h.snap("viz_messages_empty");
+    h.key(KeyCode::Esc);
+    h.msg(PollMsg::CaptureError("preview capture failed: boom".into()));
+    for i in 1..=8 {
+        h.app.queue_msg(format!("service-{i}: start sent"));
+    }
+    h.advance(Duration::from_secs(4));
+    h.tick();
+    h.key(KeyCode::Char('m'));
+    h.snap("viz_messages_many_pinned");
+    h.key(KeyCode::Char('j'));
+    h.snap("viz_messages_scrolled");
+    h.key(KeyCode::Esc);
+    h.key(KeyCode::Esc);
+
+    h.key(KeyCode::Char('S'));
+    h.snap("viz_global_search_empty");
+    h.text("zzz");
+    h.snap("viz_global_search_no_hits");
+    h.key(KeyCode::Esc);
+    h.msg(capture("%0", &["boot", "needle in alpha", "done"]));
+    h.msg(capture("%1", &["start", "needle in beta", "end"]));
+    h.key(KeyCode::Char('S'));
+    h.text("needle");
+    h.snap("viz_global_search_hits");
+    h.key(KeyCode::Down);
+    h.snap("viz_global_search_selected");
+    h.key(KeyCode::Esc);
+
+    h.key(KeyCode::Char('t'));
+    h.key(KeyCode::Right);
+    h.snap("viz_theme_picker");
+    h.key(KeyCode::Esc);
+
+    h.key(KeyCode::Char('K'));
+    h.snap("viz_keymap_editor_list");
+    h.key(KeyCode::Enter);
+    h.snap("viz_keymap_editor_capturing");
+    h.key(KeyCode::Char('j'));
+    h.snap("viz_keymap_editor_conflict");
+    h.key(KeyCode::Esc);
+    h.key(KeyCode::Esc);
+    assert!(h.app.keymap_editor.is_none());
+}
+
+#[test]
+fn visual_overlay_snapshots_editors_split_overview() {
+    let (app, rx) = fixture_app();
+    let mut h = Harness::new(app, rx, 120, 30);
+    h.key(KeyCode::Char('e'));
+    h.check_invariants();
+    h.snap("viz_service_editor_clean");
+    h.key(KeyCode::Enter);
+    h.snap("viz_service_editor_editing");
+    h.ctrl('u');
+    h.key(KeyCode::Enter);
+    h.ctrl('s');
+    h.check_invariants();
+    h.snap("viz_service_editor_inline_error");
+    h.key(KeyCode::Esc);
+    assert!(h.app.service_editor.is_none());
+
+    let session = EditSession {
+        target: EditTarget::Config,
+        live_path: PathBuf::from("/work/app/tux.json"),
+        temp_path: PathBuf::from("/work/app/.tux.json.tmp"),
+        original: None,
+        original_permissions: None,
+    };
+    h.app.edit_failure = Some(EditFailure {
+        session,
+        error: "line 3: expected value".into(),
+    });
+    h.tick();
+    h.snap("viz_edit_failure");
+    h.key(KeyCode::Char('d'));
+    assert!(h.app.edit_failure.is_none());
+
+    h.app.env_editor = Some(tux::editor::EnvEditor {
+        service_index: 0,
+        service_name: "alpha".into(),
+        is_new: false,
+        file_path: PathBuf::from("/work/alpha/.env"),
+        file_exists: true,
+        file_entries: vec![
+            tux::editor::EnvVar {
+                key: "DATABASE_URL".into(),
+                value: "postgres://localhost/app".into(),
+            },
+            tux::editor::EnvVar {
+                key: "RUST_LOG".into(),
+                value: "info,tux=debug".into(),
+            },
+        ],
+        file_dirty: false,
+        inline_available: true,
+        inline_entries: vec![tux::editor::EnvVar {
+            key: "API_KEY".into(),
+            value: "secret".into(),
+        }],
+        inline_dirty: false,
+        target: tux::editor::EnvTarget::File,
+        selected: 0,
+        editing: false,
+        adding: false,
+        buffer: String::new(),
+        error: None,
+    });
+    h.tick();
+    h.snap("viz_env_editor_file");
+    h.key(KeyCode::Tab);
+    h.snap("viz_env_editor_inline");
+    h.key(KeyCode::Char('a'));
+    h.text("bad key");
+    h.key(KeyCode::Enter);
+    h.check_invariants();
+    h.snap("viz_env_editor_error");
+    h.key(KeyCode::Esc);
+    h.key(KeyCode::Esc);
+    assert!(h.app.env_editor.is_none());
+
+    let (app, rx) = fixture_app();
+    let mut h = Harness::new(app, rx, 140, 30);
+    h.key(KeyCode::Char('\\'));
+    h.check_invariants();
+    h.snap("viz_split_stage_wide");
+
+    let (app, rx) = fixture_app();
+    let mut h = Harness::new(app, rx, 100, 30);
+    h.app.services[0].cfg.port = Some(8080);
+    h.app.services[0].port_ready = Some(true);
+    h.app.services[1].unseen = 2;
+    h.app.services[2].state = ServiceState::Crashed(3);
+    h.key(KeyCode::Char('g'));
+    h.check_invariants();
+    h.snap("viz_overview_one_column");
+
+    let (app, rx) = fixture_app();
+    let mut h = Harness::new(app, rx, 160, 30);
+    h.app.services[0].cfg.port = Some(8080);
+    h.app.services[0].port_ready = Some(true);
+    h.app.services[1].unseen = 2;
+    h.app.services[2].state = ServiceState::Crashed(3);
+    h.key(KeyCode::Char('g'));
+    h.key(KeyCode::Right);
+    h.check_invariants();
+    h.snap("viz_overview_two_columns");
+}
+
+#[test]
+fn visual_narrow_and_short_size_snapshots() {
+    let (app, rx) = fixture_app();
+    let mut h = Harness::new(app, rx, 60, 20);
+    h.check_invariants();
+    h.snap("viz_narrow_60x20_overlay");
+    h.key(KeyCode::Tab);
+    h.snap("viz_narrow_60x20_preview");
+    h.resize(40, 10);
+    h.check_invariants();
+    h.snap("viz_narrow_40x10_preview");
+    h.resize(30, 8);
+    h.check_invariants();
+    h.key(KeyCode::Tab);
+    h.snap("viz_narrow_30x8_overlay");
+
+    let (app, rx) = fixture_app();
+    let mut h = Harness::new(app, rx, 80, 24);
+    h.resize(80, 14);
+    h.key(KeyCode::Tab);
+    h.check_invariants();
+    h.snap("viz_short_80x14_preview");
+    h.resize(80, 10);
+    h.check_invariants();
+    h.snap("viz_short_80x10_preview");
+    h.resize(80, 16);
+    h.snap("viz_short_80x16_preview");
+}
+
+#[test]
+fn visual_severity_theme_and_status_snapshots() {
+    let dir = std::env::temp_dir().join("tux-plan-viz-theme");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("theme.json"), r#"{"cyan":"magenta"}"#).unwrap();
+    let cfg_path = dir.join("tux.json");
+    std::fs::write(
+        &cfg_path,
+        r#"{"session":"viz","theme_file":"theme.json","severity":[{"level":"error","pattern":"ERROR"},{"level":"warn","pattern":"warn"},{"level":"info","pattern":"info"}],"services":[{"name":"alpha","cwd":"/tmp","cmd":"sleep 30"}]}"#,
+    )
+    .unwrap();
+    let cfg = tux::config::load(&cfg_path).unwrap();
+    let (tx, rx) = mpsc::channel();
+    let app = App::new(
+        &cfg,
+        vec![Some(("@0".into(), "%0".into()))],
+        Backend::recording(),
+        tx,
+        None,
+    );
+    let mut h = Harness::new(app, rx, 100, 30);
+    h.app.services[0].state = ServiceState::Running("node".into());
+    let lines = [
+        "info ready".to_string(),
+        "warn slow request".to_string(),
+        "ERROR 500 failed".to_string(),
+        "plain output".to_string(),
+    ];
+    let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+    h.msg(capture("%0", &refs));
+    h.tick_after(Duration::from_secs(4));
+    h.check_invariants();
+    h.snap("viz_severity_theme_file");
+    h.app.set_msg("preview capture failed: boom");
+    h.app.queue_msg("alpha: start sent");
+    h.tick();
+    h.snap("viz_pinned_status");
+    h.key(KeyCode::Esc);
+    h.tick();
+    h.snap("viz_status_dismissed");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn color_policy_and_theme_style_cell_matrix() {
+    let (app, rx) = fixture_app();
+    let mut h = Harness::new(app, rx, 120, 30);
+    h.app.services[1].unseen = 1;
+    h.app.services[0].cfg.port = Some(8080);
+    h.app.services[0].port_ready = Some(true);
+    h.tick();
+    check_screen_style_policy(&h);
+
+    h.app.theme = tux::config::Theme::Auto;
+    h.tick();
+    assert_eq!(h.cell(0, 1).style().fg, Some(Color::Cyan));
+    h.key(KeyCode::Tab);
+    assert_eq!(h.cell(0, 1).style().fg, Some(Color::DarkGray));
+    assert_eq!(
+        h.cell(ui::sidebar_width(120).saturating_add(1), 1)
+            .style()
+            .fg,
+        Some(Color::Cyan)
+    );
+    h.key(KeyCode::Enter);
+    assert_eq!(
+        h.cell(ui::sidebar_width(120).saturating_add(1), 1)
+            .style()
+            .fg,
+        Some(Color::Yellow)
+    );
+    h.key(KeyCode::Esc);
+
+    let has_yellow = (0..120).any(|x| {
+        (0..30).any(|y| h.term.backend().buffer()[(x, y)].style().fg == Some(Color::Yellow))
+    });
+    assert!(has_yellow, "unseen marker should tint a rail cell yellow");
+
+    h.app.theme = tux::config::Theme::Dark;
+    h.tick();
+    check_screen_style_policy(&h);
+    let has_lightcyan = (0..120).any(|x| {
+        (0..30).any(|y| h.term.backend().buffer()[(x, y)].style().fg == Some(Color::LightCyan))
+    });
+    assert!(has_lightcyan, "dark theme maps cyan to lightcyan");
+    h.app.theme = tux::config::Theme::Light;
+    h.tick();
+    check_screen_style_policy(&h);
+    let has_blue = (0..120).any(|x| {
+        (0..30).any(|y| h.term.backend().buffer()[(x, y)].style().fg == Some(Color::Blue))
+    });
+    assert!(has_blue, "light theme maps cyan to blue");
+    h.app.theme = tux::config::Theme::Mono;
+    h.tick();
+    check_screen_style_policy(&h);
+    let any_named = (0..120).any(|x| {
+        (0..30).any(|y| {
+            let fg = h.term.backend().buffer()[(x, y)].style().fg;
+            fg.is_some_and(|c| c != Color::Reset)
+        })
+    });
+    assert!(!any_named, "mono theme collapses every fg to Reset");
+}
+
+#[test]
+fn visual_extra_edge_state_snapshots() {
+    let (app, rx) = fixture_app();
+    let mut h = Harness::new(app, rx, 120, 30);
+    h.key(KeyCode::Char('/'));
+    h.text("zzz");
+    h.key(KeyCode::Enter);
+    h.snap("viz_filter_no_matches");
+    h.key(KeyCode::Esc);
+
+    h.key(KeyCode::Char('e'));
+    {
+        let ed = h.app.service_editor.as_mut().unwrap();
+        ed.fields[0].value = "very-long-service-name-for-visual-truncation-check".into();
+        ed.fields[1].value =
+            "npm run dev -- --watch --port 8080 --verbose --mode development --inspect".into();
+        ed.fields[2].value = "/work/projects/telemed/backend/api/service".into();
+    }
+    h.tick();
+    h.snap("viz_service_editor_long_values");
+    h.key(KeyCode::Esc);
+
+    let (app, rx) = fixture_app();
+    let mut h = Harness::new(app, rx, 60, 20);
+    h.key(KeyCode::Char('X'));
+    h.check_invariants();
+    h.snap("viz_confirm_kill_narrow");
+    h.key(KeyCode::Esc);
+
+    let (app, rx) = fixture_app();
+    let mut h = Harness::new(app, rx, 80, 24);
+    h.key(KeyCode::Char('/'));
+    h.text("a");
+    h.key(KeyCode::Enter);
+    h.snap("viz_filter_applied");
+}
+
+#[test]
+fn geometry_roundtrip_layout_matches_rendered_cells() {
+    let sizes = [
+        (140, 30),
+        (120, 30),
+        (80, 24),
+        (60, 20),
+        (40, 10),
+        (20, 6),
+        (10, 3),
+    ];
+    for (w, hgt) in sizes {
+        for zoom in [false, true] {
+            for split in [false, true] {
+                let (app, rx) = fixture_app();
+                let mut h = Harness::new(app, rx, w, hgt);
+                h.app.services[0].preview = Preview {
+                    text: Text::from(
+                        (0..40)
+                            .map(|i| {
+                                let ch = char::from_digit((i % 10) as u32, 10).unwrap();
+                                Line::from(format!("{i:02}-{}", ch.to_string().repeat(80)))
+                            })
+                            .collect::<Vec<_>>(),
+                    ),
+                    lines: 40,
+                    scroll_from_bottom: 0,
+                    follow: true,
+                    new_lines: 0,
+                };
+                h.app.zoom = zoom;
+                h.app.split = split;
+                h.app.focus = Focus::Preview;
+                h.app.set_terminal_size(w, hgt);
+                h.tick();
+                let lines = h.app.services[0].preview.lines;
+                let scroll = h.app.services[0].preview.scroll_from_bottom;
+                for y in 0..hgt {
+                    for x in 0..w {
+                        if let Some((line, col)) = ui::preview_text_position_layout(
+                            (w, hgt),
+                            lines,
+                            scroll,
+                            x,
+                            y,
+                            zoom,
+                            split,
+                        ) {
+                            let expect = format!(
+                                "{line:02}-{}",
+                                char::from_digit((line % 10) as u32, 10)
+                                    .unwrap()
+                                    .to_string()
+                                    .repeat(80)
+                            );
+                            let symbol = h.term.backend().buffer()[(x, y)].symbol();
+                            if col < 3 + 80 {
+                                let ch = expect.chars().nth(col).unwrap();
+                                assert_eq!(
+                                    symbol,
+                                    ch.to_string(),
+                                    "size {w}x{hgt} zoom={zoom} split={split} cell ({x},{y}) should show line {line} col {col}"
+                                );
+                            } else {
+                                assert_eq!(
+                                    symbol, " ",
+                                    "size {w}x{hgt} zoom={zoom} split={split} past text end ({x},{y})"
+                                );
+                            }
+                        }
+                    }
+                }
+                h.check_invariants();
+            }
+        }
+    }
+}
+
+#[test]
+fn rail_hit_at_matches_rendered_rows_and_overlay_isolation() {
+    let (app, rx) = fixture_app();
+    let mut h = Harness::new(app, rx, 120, 30);
+    h.app.services[0].cfg.groups = vec!["backend".into()];
+    h.app.services[1].cfg.groups = vec!["backend".into()];
+    h.app.services[2].cfg.groups = vec!["ops".into()];
+    h.tick();
+    let (w, hgt) = (120, 30);
+    let mut saw_header = false;
+    let mut saw_service = false;
+    for row in 0..hgt {
+        for col in [0, 5, ui::sidebar_width(w).saturating_sub(1)] {
+            match ui::rail_hit_at((w, hgt), col, row, &h.app) {
+                Some(ui::RailHit::Group(g)) => {
+                    saw_header = true;
+                    let line: String = (0..w)
+                        .map(|x| h.term.backend().buffer()[(x, row)].symbol())
+                        .collect();
+                    assert!(line.contains(&g), "{line}");
+                }
+                Some(ui::RailHit::Service(idx)) => {
+                    saw_service = true;
+                    let line: String = (0..w)
+                        .map(|x| h.term.backend().buffer()[(x, row)].symbol())
+                        .collect();
+                    assert!(
+                        line.contains(&h.app.services[idx].cfg.name),
+                        "row {row} maps to {}: {line}",
+                        h.app.services[idx].cfg.name
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(saw_header && saw_service);
+    h.app.zoom = true;
+    assert_eq!(ui::rail_hit_at((w, hgt), 5, 5, &h.app), None);
+    h.app.zoom = false;
+
+    let baseline = h.screen();
+    for open in [
+        KeyCode::Char('?'),
+        KeyCode::Char('i'),
+        KeyCode::Char('m'),
+        KeyCode::Char('S'),
+        KeyCode::Char('g'),
+        KeyCode::Char('t'),
+        KeyCode::Char('K'),
+    ] {
+        h.key(open);
+        assert_ne!(
+            h.screen(),
+            baseline,
+            "overlay {open:?} should change the screen"
+        );
+        h.key(KeyCode::Esc);
+        assert_eq!(h.screen(), baseline, "overlay {open:?} left stale cells");
+    }
+    h.ctrl('p');
+    assert!(h.app.palette_open);
+    h.key(KeyCode::Esc);
+    assert_eq!(h.screen(), baseline, "palette left stale cells");
+}
+
+#[test]
+fn size_matrix_renders_all_overlays_without_panic() {
+    let sizes = [
+        (80, 24),
+        (120, 30),
+        (160, 40),
+        (71, 24),
+        (72, 24),
+        (59, 20),
+        (60, 20),
+        (80, 14),
+        (80, 16),
+        (80, 10),
+        (40, 10),
+        (30, 8),
+        (20, 6),
+        (10, 3),
+        (1, 1),
+        (0, 0),
+    ];
+    for (w, hgt) in sizes {
+        let (app, rx) = fixture_app();
+        let mut h = Harness::new(app, rx, w, hgt);
+        h.check_invariants();
+        for key in [
+            KeyCode::Char('?'),
+            KeyCode::Esc,
+            KeyCode::Char('i'),
+            KeyCode::Esc,
+            KeyCode::Char('m'),
+            KeyCode::Esc,
+            KeyCode::Char('S'),
+            KeyCode::Esc,
+            KeyCode::Char('g'),
+            KeyCode::Esc,
+            KeyCode::Char('t'),
+            KeyCode::Esc,
+            KeyCode::Char('K'),
+            KeyCode::Esc,
+            KeyCode::Char('e'),
+            KeyCode::Esc,
+            KeyCode::Char('X'),
+            KeyCode::Esc,
+        ] {
+            h.key(key);
+            h.check_invariants();
+            check_screen_style_policy(&h);
+        }
+        h.key(KeyCode::Char('i'));
+        h.resize(w / 2, hgt / 2);
+        h.check_invariants();
+        h.key(KeyCode::Esc);
+        h.ctrl('p');
+        h.resize(w.saturating_sub(1), hgt.saturating_sub(1));
+        h.check_invariants();
+        h.key(KeyCode::Esc);
+    }
+}
+
+#[test]
+fn unicode_truncation_and_tiny_layout_invariants() {
+    let (app, rx) = fixture_app();
+    let mut h = Harness::new(app, rx, 80, 24);
+    h.app.services[0].cfg.name = "сервис-日本語-🚀-very-long-name".into();
+    h.app.services[0].cfg.cmd =
+        "echo 日本語🚀 combining e\u{0301} and a very long command tail".into();
+    h.app.services[0].cfg.cwd = PathBuf::from("/work/日本語/проект/service");
+    h.app.services[0].preview = Preview {
+        text: Text::from(vec![
+            Line::from("日本語のログ行 🚀 combining e\u{0301} end"),
+            Line::from("plain ascii line"),
+            Line::from("emoji 👨‍👩‍👧‍👦 family"),
+        ]),
+        lines: 3,
+        scroll_from_bottom: 0,
+        follow: true,
+        new_lines: 0,
+    };
+    for (w, hgt) in [(80, 24), (60, 20), (30, 8), (10, 3), (1, 1)] {
+        h.resize(w, hgt);
+        h.check_invariants();
+        h.key(KeyCode::Char('i'));
+        h.check_invariants();
+        h.key(KeyCode::Esc);
+        h.key(KeyCode::Char('g'));
+        h.check_invariants();
+        h.key(KeyCode::Esc);
+    }
+}
+
+#[test]
+fn deterministic_fuzz_1000_cycles_keeps_invariants() {
+    let (app, rx) = fixture_app();
+    let mut h = Harness::new(app, rx, 80, 24);
+    let fuzz_cfg = std::env::temp_dir().join(format!(
+        "tux-fuzz-{}-{}.json",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    h.app.config_path = fuzz_cfg.clone();
+    let mut seed: u64 = 0xfeed_beef_cafe_1234;
+    let mut next = || {
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (seed >> 33) as u32
+    };
+    let all_bindings: Vec<KeyCode> = [
+        "q", "s", "x", "r", "X", "R", "W", "?", "/", "y", "v", "o", "i", "m", "z", "t", "S", "K",
+        "c", "e", "E", "n", "N", "\\", "g", "[", "]", ">", "<", "j", "k", "h", "l", "1", "2", "3",
+        "9",
+    ]
+    .iter()
+    .map(|s| KeyCode::Char(s.chars().next().unwrap()))
+    .chain([
+        KeyCode::Tab,
+        KeyCode::BackTab,
+        KeyCode::Enter,
+        KeyCode::Esc,
+        KeyCode::Up,
+        KeyCode::Down,
+        KeyCode::PageUp,
+        KeyCode::PageDown,
+        KeyCode::Home,
+        KeyCode::End,
+        KeyCode::Backspace,
+    ])
+    .collect();
+    for cycle in 0..1200 {
+        match next() % 12 {
+            0..=5 => {
+                let code = all_bindings[(next() as usize) % all_bindings.len()];
+                let mods = match next() % 8 {
+                    0 => KeyModifiers::CONTROL,
+                    1 => KeyModifiers::ALT,
+                    _ => KeyModifiers::NONE,
+                };
+                h.send(Ev::Key(code, mods));
+            }
+            6 => {
+                let w = (next() % 200) as u16;
+                let hi = (next() % 60) as u16;
+                h.resize(w, hi);
+            }
+            7 => {
+                let kind = match next() % 6 {
+                    0 => MouseEventKind::Down(MouseButton::Left),
+                    1 => MouseEventKind::Down(MouseButton::Right),
+                    2 => MouseEventKind::ScrollUp,
+                    3 => MouseEventKind::ScrollDown,
+                    4 => MouseEventKind::Moved,
+                    _ => MouseEventKind::Drag(MouseButton::Left),
+                };
+                h.mouse(kind, (next() % 100) as u16, (next() % 40) as u16);
+            }
+            8 => {
+                let lines: Vec<String> = (0..((next() % 12) + 1))
+                    .map(|i| {
+                        format!(
+                            "line {i} ERROR warn info {}",
+                            "x".repeat((next() % 30) as usize)
+                        )
+                    })
+                    .collect();
+                let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+                let pane = if next() % 2 == 0 { "%0" } else { "%1" };
+                h.msg(capture(pane, &refs));
+            }
+            9 => {
+                if next() % 2 == 0 {
+                    h.msg(PollMsg::Panes(vec![
+                        obs("alpha", "@0", "%0", next() % 2 == 0),
+                        obs("beta", "@1", "%1", next() % 2 == 0),
+                    ]));
+                } else {
+                    h.msg(PollMsg::Panes(vec![]));
+                }
+            }
+            10 => {
+                h.paste("paste 日本語\nsecond line");
+            }
+            _ => {
+                h.advance(Duration::from_millis(750));
+                h.tick();
+            }
+        }
+        h.check_invariants();
+        if cycle % 100 == 0 {
+            check_screen_style_policy(&h);
+        }
+    }
+    let _ = std::fs::remove_file(tux::snapshot::path_for(&fuzz_cfg));
 }

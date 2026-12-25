@@ -1,0 +1,20 @@
+---
+source: tests/tui.rs
+expression: text
+---
+" tux │ demo   ● 1 running  ○ 1 idle  ✕ 1 missing                         ? help "
+"┌───────────────────────────┐┌─────────────────────────────────────────────────┐"
+"│ services   tab → services ││                                                 │"
+"│───────────────────────────││ 01/03  ● running [node]                     tmp │"
+"│▌01 ● alpha         [node] ││ alpha                                           │"
+"│ 02 ○ beta           [zsh] ││  cmd  npm run dev                               │"
+"│ 03 ✕ gamma         [gone] ││                                                 │"
+"│                           ││ ┌ ● live output ──────── 30 lines · following ┐ │"
+"│                           ││ │ line 28                                   ▲ │ │"
+"│                           ││ │ line 29                                   █ │ │"
+"│                           ││ │ line 30                                   ▼ │ │"
+"│                           ││ └─────────────────────────────────────────────┘ │"
+"│                           ││ enter types into output · r restart · x stop    │"
+"│ tux.json · 3 services     ││                                                 │"
+"└───────────────────────────┘└─────────────────────────────────────────────────┘"
+" j/k scroll  / search  v select lines  enter type  ? help  q quit  session demo "

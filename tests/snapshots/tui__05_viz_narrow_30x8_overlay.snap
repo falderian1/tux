@@ -1,0 +1,12 @@
+---
+source: tests/tui.rs
+expression: text
+---
+" tux │ demo            ? help "
+"┌────────────────────────────┐"
+"│╔═════════════════════╗     │"
+"│║ services  Esc close ║]  a │"
+"│║─────────────────────║     │"
+"│║ 01 ● alpha   [node] ║     │"
+"└╚═════════════════════╝─────┘"
+" ? help  q quit     session … "

@@ -1,0 +1,24 @@
+---
+source: tests/tui.rs
+expression: text
+---
+" tux │ demo   ● 1 running  ○ 1 idle  ✕ 1 missing     ? help "
+"┌──────────────────────────────────────────────────────────┐"
+"│                                                          │"
+"│ 01/03  ● running [node]                              tmp │"
+"│ alpha                                                    │"
+"│  cmd  npm run dev                                        │"
+"│                                                          │"
+"│ ┌ ● live output ───────────────── 30 lines · following ┐ │"
+"│ │ line 24                                            ▲ │ │"
+"│ │ line 25                                            ░ │ │"
+"│ │ line 26                                            ░ │ │"
+"│ │ line 27                                            ░ │ │"
+"│ │ line 28                                            █ │ │"
+"│ │ line 29                                            ░ │ │"
+"│ │ line 30                                            ▼ │ │"
+"│ └──────────────────────────────────────────────────────┘ │"
+"│ enter types into output · r restart · x stop             │"
+"│                                                          │"
+"└──────────────────────────────────────────────────────────┘"
+" tab list  j/k scroll  ? help  q quit          session demo "

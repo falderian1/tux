@@ -34,8 +34,8 @@ This is the UI/UX follow-up to the product roadmap (already marked DONE). Not co
   service editor (`e`), env editor (`Ctrl+E`), `$EDITOR` handoff (`E`, `Ctrl+O`),
   workspace picker (`W`), config reload (`R`), open URL (`o`), theme cycle, snapshot
   save/restore, kill confirm, desktop notifications, groups, depends_on, profiles.
-- Persistence: snapshot holds workspace, selected, focus, search, scroll
-  (snapshot.rs:5-17).
+- Persistence: snapshot holds workspace, selected, focus, search, filter, scroll,
+  theme, zoom and split (`src/snapshot.rs`).
 
 ## Horizon 0.2 — tune the daily screen (S, no backend work) — DONE
 
@@ -76,7 +76,10 @@ and restores on the second `z`. Mouse hit-testing respects zoom.
 `t` opens a theme picker (`←/→` or `h/l` live preview, Enter saves, Esc reverts).
 The chosen theme is stored in the snapshot (`theme` field), restored on startup,
 and `theme_override` stops `reload_config` from resetting a user choice; the palette
-"cycle theme" also marks the override.
+"cycle theme" also marks the override. Built-in themes: `auto`, `dark`, `light`,
+`mono`, plus ten premade ANSI palettes — `ocean`, `forest`, `sunset`, `rose`, `nord`,
+`dracula`, `gruvbox`, `solarized`, `monokai`, `catppuccin`; the picker scrolls to keep
+the selection visible and `theme_file` overrides still apply after the palette remap.
 
 ## Horizon 0.3 — flow between services (M) — DONE
 

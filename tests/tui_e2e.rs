@@ -1392,3 +1392,144 @@ fn live_tui_palette_bulk_actions_and_theme() {
         Duration::from_secs(5),
     );
 }
+
+#[test]
+fn live_tui_split_zoom_and_resize_geometry() {
+    if !tmux_available() {
+        eprintln!("skipping: tmux not available");
+        return;
+    }
+    let env = E2e::new("splitzoom");
+    env.start();
+    env.wait_for(
+        "initial frame",
+        |s| s.contains("alpha") && s.contains("beta") && s.contains("tab → output"),
+        Duration::from_secs(8),
+    );
+
+    env.send_text("\\");
+    env.wait_for(
+        "split stage on",
+        |s| s.contains("split stage on"),
+        Duration::from_secs(5),
+    );
+    env.wait_for(
+        "right pane shows beta",
+        |s| s.contains("┌ ○ beta") && (s.contains("live output") || s.contains("● output")),
+        Duration::from_secs(5),
+    );
+
+    env.send_keys(&["z"]);
+    env.wait_for(
+        "zoom on",
+        |s| s.contains("output zoomed"),
+        Duration::from_secs(5),
+    );
+    let out = env.driver_tmux(&["resize-window", "-t", &env.driver, "-x", "140", "-y", "30"]);
+    assert!(out.status.success(), "resize wide failed");
+    env.wait_for(
+        "wide zoomed split still renders",
+        |s| s.contains("tux") && s.lines().count() >= 20,
+        Duration::from_secs(5),
+    );
+    let out = env.driver_tmux(&["resize-window", "-t", &env.driver, "-x", "70", "-y", "20"]);
+    assert!(out.status.success(), "resize narrow failed");
+    env.wait_for(
+        "narrow zoomed split renders",
+        |s| s.contains("tux") && s.contains("session"),
+        Duration::from_secs(5),
+    );
+
+    env.send_keys(&["z"]);
+    env.wait_for(
+        "zoom off",
+        |s| s.contains("rail restored"),
+        Duration::from_secs(5),
+    );
+    env.send_text("\\");
+    env.wait_for(
+        "split stage off",
+        |s| s.contains("split stage off"),
+        Duration::from_secs(5),
+    );
+    env.send_keys(&["q"]);
+    env.wait_until(
+        "tux exit after split/zoom",
+        || !env.has_driver_session(),
+        Duration::from_secs(5),
+    );
+    assert!(
+        env.has_session(&env.service_session),
+        "quit must leave services running"
+    );
+}
+
+#[test]
+fn live_tui_interactive_bracketed_paste() {
+    if !tmux_available() {
+        eprintln!("skipping: tmux not available");
+        return;
+    }
+    let env = E2e::new("paste");
+    env.write_config("sh", false);
+    env.start();
+    env.wait_for(
+        "initial frame",
+        |s| s.contains("alpha") && s.contains("tab → output"),
+        Duration::from_secs(8),
+    );
+    env.wait_until(
+        "alpha autostart output",
+        || env.exact_line_count("alpha", "alpha-ready") >= 1,
+        Duration::from_secs(8),
+    );
+    env.send_keys(&["j", "s"]);
+    env.wait_for(
+        "beta shell running",
+        |s| s.contains("02/02") && s.contains("● running [sh]"),
+        Duration::from_secs(8),
+    );
+    env.send_keys(&["Tab", "Enter"]);
+    env.wait_for(
+        "interactive preview",
+        |s| s.contains("interactive preview: keys go to pane"),
+        Duration::from_secs(5),
+    );
+
+    // Bracketed paste bytes from the terminal must arrive as one paste event.
+    let paste = "\x1b[200~echo PASTE_OK\n\x1b[201~";
+    let out = env.driver_tmux(&["send-keys", "-t", &env.driver, "-l", "--", paste]);
+    assert!(
+        out.status.success(),
+        "send paste bytes failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    env.wait_until(
+        "pasted command executed in pane",
+        || {
+            env.service_output("beta")
+                .lines()
+                .any(|l| l.trim() == "PASTE_OK")
+        },
+        Duration::from_secs(8),
+    );
+    env.wait_for(
+        "interactive stays open after paste",
+        |s| s.contains("live output interactive"),
+        Duration::from_secs(5),
+    );
+
+    env.send_keys(&["C-c"]);
+    env.send_keys(&["Escape"]);
+    env.wait_for(
+        "interactive closed after paste",
+        |s| s.contains("interactive preview closed"),
+        Duration::from_secs(5),
+    );
+    env.send_keys(&["q"]);
+    env.wait_until(
+        "tux exit after paste test",
+        || !env.has_driver_session(),
+        Duration::from_secs(5),
+    );
+}
