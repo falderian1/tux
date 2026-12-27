@@ -22,6 +22,20 @@ pub struct Snapshot {
     pub zoom: bool,
     #[serde(default)]
     pub split: bool,
+    #[serde(default)]
+    pub profile: String,
+    #[serde(default)]
+    pub wrap: bool,
+    #[serde(default)]
+    pub split_neighbor: String,
+    #[serde(default)]
+    pub overview_filter: usize,
+    #[serde(default)]
+    pub overview_sort: usize,
+    #[serde(default)]
+    pub task_selected: String,
+    #[serde(default)]
+    pub log_filter: String,
 }
 
 /// State path for a workspace snapshot. Temp configs keep their snapshot next
@@ -82,6 +96,13 @@ mod tests {
             theme: "dark".into(),
             zoom: true,
             split: true,
+            profile: "backend".into(),
+            wrap: true,
+            split_neighbor: "api".into(),
+            overview_filter: 2,
+            overview_sort: 1,
+            task_selected: "migrate".into(),
+            log_filter: "error".into(),
         };
         snap.scroll.insert("core".into(), 12);
         save(&path, &snap).unwrap();
@@ -98,5 +119,12 @@ mod tests {
         assert!(snap.filter.is_empty());
         assert!(!snap.zoom);
         assert!(!snap.split);
+        assert!(snap.profile.is_empty());
+        assert!(!snap.wrap);
+        assert!(snap.split_neighbor.is_empty());
+        assert_eq!(snap.overview_filter, 0);
+        assert_eq!(snap.overview_sort, 0);
+        assert!(snap.task_selected.is_empty());
+        assert!(snap.log_filter.is_empty());
     }
 }

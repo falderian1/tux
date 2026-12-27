@@ -299,6 +299,7 @@ fn svc(name: &str) -> ServiceCfg {
         name: name.into(),
         cwd: PathBuf::from("/tmp"),
         cmd: "npm run dev".into(),
+        description: None,
         autostart: false,
         stop_timeout_secs: 2,
         env: Vec::new(),
@@ -307,6 +308,15 @@ fn svc(name: &str) -> ServiceCfg {
         depends_on: Vec::new(),
         port: None,
         url: None,
+        restart: tux::config::RestartPolicy::No,
+        restart_delay_ms: 1000,
+        restart_max: 5,
+        restart_reset_secs: 30,
+        health_path: None,
+        health_timeout_ms: tux::config::DEFAULT_HEALTH_TIMEOUT_MS,
+        health_expect: None,
+        wait_for_ready: false,
+        ready_timeout_secs: 30,
     }
 }
 
@@ -319,11 +329,14 @@ fn fixture_config() -> Config {
         stop_timeout_secs: 2,
         preview_lines: 500,
         log_dir: None,
+        log_max_bytes: 0,
+        log_max_files: 3,
         theme: Default::default(),
         theme_overrides: Default::default(),
         severity: Vec::new(),
         notify: false,
         profiles: Default::default(),
+        default_profile: None,
         keymap: Default::default(),
         active_profile: None,
         services: vec![svc("alpha"), svc("beta"), svc("gamma")],
@@ -1086,6 +1099,30 @@ fn sidebar_filter_fuzzy_jumps_cancels_and_restores() {
     assert!(h.app.filter_editing);
     h.key(KeyCode::Esc);
     assert!(!h.app.filter_editing);
+}
+
+#[test]
+fn sidebar_filter_group_and_state_tokens() {
+    let (mut app, _rx) = fixture_app();
+    app.services[0].cfg.groups = vec!["backend".into()];
+    app.services[1].cfg.groups = vec!["frontend".into()];
+    app.services[2].cfg.groups = vec!["backend".into(), "ops".into()];
+    app.filter_query = "group:backend".into();
+    assert_eq!(app.visible_service_indices(), vec![0, 2]);
+    app.filter_query = "state:running".into();
+    assert_eq!(app.visible_service_indices(), vec![0]);
+    app.filter_query = "state:idle".into();
+    assert_eq!(app.visible_service_indices(), vec![1]);
+    app.filter_query = "group:backend state:missing".into();
+    assert_eq!(app.visible_service_indices(), vec![2]);
+    app.filter_query = "state:missing ga".into();
+    assert_eq!(app.visible_service_indices(), vec![2]);
+    app.filter_query = "group:ops".into();
+    assert_eq!(app.visible_service_indices(), vec![2]);
+    app.filter_query = "group:BACKEND".into();
+    assert_eq!(app.visible_service_indices(), vec![0, 2]);
+    app.filter_query = "group:frontend state:running".into();
+    assert!(app.visible_service_indices().is_empty());
 }
 
 fn preview_cell_for(h: &Harness, line: usize, col: usize) -> (u16, u16) {
@@ -2885,6 +2922,50 @@ fn details_overlay_profile_badge_and_all_blockers() {
 }
 
 #[test]
+fn details_shows_restart_policy_attempts_and_pending() {
+    let (mut app, rx) = fixture_app();
+    app.services[1].cfg.restart = tux::config::RestartPolicy::OnFailure;
+    app.services[1].cfg.restart_delay_ms = 250;
+    app.services[1].cfg.restart_reset_secs = 45;
+    app.services[1].cfg.restart_max = 3;
+    app.services[1].restart_attempts = 2;
+    app.services[1].restart_pending =
+        Some(std::time::Instant::now() + std::time::Duration::from_secs(5));
+    app.services[0].cfg.port = Some(18081);
+    app.services[0].port_ready = Some(false);
+    app.services[0].running_since =
+        Some(std::time::Instant::now() - std::time::Duration::from_secs(65));
+    app.services[1].cfg.port = Some(18080);
+    app.services[1].cfg.health_path = Some("/ready".into());
+    app.services[1].cfg.health_timeout_ms = 1800;
+    app.services[1].cfg.health_expect = Some("status=up".into());
+    app.services[1].cfg.wait_for_ready = true;
+    app.services[1].cfg.ready_timeout_secs = 20;
+    app.services[1].cfg.depends_on = vec!["alpha".into()];
+    app.pending_starts.push(tux::app::PendingStart {
+        service: "beta".into(),
+        waiting_on: "alpha".into(),
+        deadline: std::time::Instant::now() + std::time::Duration::from_secs(20),
+        seen_running: false,
+    });
+    let mut h = Harness::new(app, rx, 120, 50);
+    h.tick();
+    h.key(KeyCode::Char('i'));
+    h.expect_text("uptime").expect_text("1m 5s");
+    h.key(KeyCode::Esc);
+    h.key(KeyCode::Char('2'));
+    h.tick();
+    h.key(KeyCode::Char('i'));
+    h.expect_text("on-failure · delay 250ms · reset 45s")
+        .expect_text("attempts 2/3")
+        .expect_text("pending")
+        .expect_text("GET /ready · 1800ms")
+        .expect_text("expect \"status=up\"")
+        .expect_text("waiting for alpha · timeout 20s");
+    h.key(KeyCode::Esc);
+}
+
+#[test]
 fn messages_overlay_keeps_pinned_errors_until_dismissed() {
     let (app, rx) = fixture_app();
     let mut h = Harness::new(app, rx, 100, 30);
@@ -3164,6 +3245,114 @@ fn overview_grid_navigates_and_selects_service() {
     h.key(KeyCode::Enter);
     assert!(h.app.overview.is_none());
     assert_eq!(h.app.selected, 1);
+}
+
+#[test]
+fn dependency_graph_overlay_orders_navigates_jumps_and_helps() {
+    let (app, rx) = fixture_app();
+    let mut h = Harness::new(app, rx, 100, 30);
+    h.app.services[0].cfg.depends_on = vec!["gamma".into()];
+    h.app.services[1].cfg.depends_on = vec!["alpha".into()];
+    h.app.services[2].cfg.groups = vec!["backend".into()];
+    h.app.services[2].cfg.port = Some(8080);
+    h.app.services[2].port_ready = Some(true);
+    h.app.services[2].state = ServiceState::Running("api".into());
+    h.app.services[2].last_command = "api".into();
+    h.app.services[2].unseen = 2;
+    h.tick();
+    h.key(KeyCode::Char('G'));
+    assert!(h.app.graph_open);
+    assert_eq!(h.app.graph_order(), vec![2, 0, 1]);
+    assert_eq!(h.app.graph_rows(), vec![(2, 0), (0, 1), (1, 2)]);
+    h.expect_text("dependency graph (3 services)")
+        .expect_text(":8080 ready")
+        .expect_text("groups: backend")
+        .expect_text("deps: gamma")
+        .expect_text("deps: alpha")
+        .expect_text("└─");
+    h.snap("viz_dependency_graph");
+    assert_eq!(h.app.graph_selected, 1);
+    h.key(KeyCode::Char('j'));
+    assert_eq!(h.app.graph_selected, 2);
+    h.key(KeyCode::Char('k'));
+    assert_eq!(h.app.graph_selected, 1);
+    h.key(KeyCode::End);
+    assert_eq!(h.app.graph_selected, 2);
+    h.key(KeyCode::PageUp);
+    assert_eq!(h.app.graph_selected, 0);
+    h.key(KeyCode::Char('?'));
+    assert!(h.app.help_open);
+    assert_eq!(h.app.help_context.as_deref(), Some("graph"));
+    h.expect_text("This screen: dependency graph");
+    h.key(KeyCode::Esc);
+    assert!(!h.app.help_open);
+    assert!(h.app.graph_open);
+    h.key(KeyCode::End);
+    h.key(KeyCode::Enter);
+    assert!(!h.app.graph_open);
+    assert_eq!(h.app.selected, 1);
+    h.key(KeyCode::Char('G'));
+    assert!(h.app.graph_open);
+    h.key(KeyCode::Char('q'));
+    assert!(!h.app.graph_open);
+}
+
+#[test]
+fn dependency_aware_tui_start_and_stop_actions() {
+    let (app, rx) = recording_fixture_app();
+    let mut h = Harness::new(app, rx, 100, 30);
+    for svc in &mut h.app.services {
+        svc.state = ServiceState::Idle;
+    }
+    h.app.services[1].cfg.depends_on = vec!["alpha".into()];
+    h.app.services[2].cfg.depends_on = vec!["beta".into()];
+    h.app.services[2].ids = Some(("@2".into(), "%2".into()));
+    h.app.selected = 2;
+
+    h.key(KeyCode::Char('A'));
+    assert_eq!(
+        h.app.status_msg.as_ref().map(|(m, _)| m.as_str()),
+        Some("start gamma + deps: alpha, beta, gamma")
+    );
+    let starts = h
+        .app
+        .backend
+        .recorded()
+        .iter()
+        .filter(|r| r.contains("StartService"))
+        .count();
+    assert_eq!(starts, 3);
+    h.expect_text("start gamma + deps: alpha, beta, gamma");
+
+    for svc in &mut h.app.services {
+        svc.state = ServiceState::Running("node".into());
+    }
+    h.app.selected = 0;
+    h.key(KeyCode::Char('D'));
+    assert_eq!(
+        h.app.status_msg.as_ref().map(|(m, _)| m.as_str()),
+        Some("stop alpha + dependents: 3 services (alpha, beta, gamma)")
+    );
+    let rec = h.app.backend.recorded();
+    let gamma = rec
+        .iter()
+        .position(|r| r.contains("send_key:%2:C-c"))
+        .expect("gamma ctrl-c");
+    let beta = rec
+        .iter()
+        .position(|r| r.contains("send_key:%1:C-c"))
+        .expect("beta ctrl-c");
+    let alpha = rec
+        .iter()
+        .position(|r| r.contains("send_key:%0:C-c"))
+        .expect("alpha ctrl-c");
+    assert!(gamma < beta && beta < alpha, "{rec:?}");
+
+    h.key(KeyCode::Char('?'));
+    assert!(h.app.help_open);
+    assert!(h.app.help_context.is_none());
+    h.key(KeyCode::Esc);
+    assert!(!h.app.help_open);
 }
 
 #[test]
@@ -3483,7 +3672,7 @@ fn app_fingerprint(app: &App) -> String {
         .collect::<Vec<_>>()
         .join("|");
     format!(
-        "sel={}|focus={:?}|mode={:?}|quit={}|help={}:{}:{}|search={}:{}:{:?}|filter={}:{}|inter={}|palette={}:{}:{}|theme={:?}:{}:{:?}|zoom={}|split={}|ov={:?}|collapsed={:?}|details={}:{}|messages={}:{}|gs={:?}|km={:?}|se={}|se_edit={:?}|env={}|env_state={:?}|edit_req={}|edit_fail={}|copy={:?}|open={:?}|notify={:?}|ws={:?}:{}|wreq={}|pending={:?}|status={:?}:{}|hist={}|pin={}|sel_kb={}|selection={:?}|search_line={:?}|services={}|rec={:?}|misc={}|theme_override={}",
+        "sel={}|focus={:?}|mode={:?}|quit={}|help={}:{}:{}|search={}:{}:{:?}|filter={}:{}|inter={}|palette={}:{}:{}|theme={:?}:{}:{:?}|zoom={}|split={}|ov={:?}|graph={}:{}|collapsed={:?}|details={}:{}|messages={}:{}|gs={:?}|km={:?}|se={}|se_edit={:?}|env={}|env_state={:?}|edit_req={}|edit_fail={}|copy={:?}|open={:?}|notify={:?}|ws={:?}:{}|wreq={}|pending={:?}|status={:?}:{}|hist={}|pin={}|sel_kb={}|selection={:?}|search_line={:?}|services={}|rec={:?}|misc={}|theme_override={}",
         app.selected,
         app.focus,
         app.mode,
@@ -3506,6 +3695,8 @@ fn app_fingerprint(app: &App) -> String {
         app.zoom,
         app.split,
         app.overview,
+        app.graph_open,
+        app.graph_selected,
         app.collapsed_groups,
         app.details_open,
         app.details_scroll,
@@ -3577,12 +3768,12 @@ fn setup_action_context(action: &str, h: &mut Harness) {
             h.app.clear_selection();
             h.app.status_pinned = false;
         }
-        "start" => h.app.selected = 1,
+        "start" | "start_deps" => h.app.selected = 1,
         "collapse" => h.app.services[0].cfg.groups = vec!["backend".into()],
         "move_up" => h.app.selected = 1,
         "move_down" => h.app.selected = 0,
         "editor_edit" | "editor_cancel" | "editor_env" | "editor_raw" | "editor_new"
-        | "editor_save" => h.app.open_service_editor(),
+        | "editor_save" | "editor_delete" | "editor_duplicate" => h.app.open_service_editor(),
         "env_edit" | "env_cancel" | "env_add" | "env_delete" | "env_source" | "env_save"
         | "env_raw" => {
             h.app.open_service_editor();
@@ -4517,6 +4708,8 @@ fn visual_overlay_snapshots_editors_split_overview() {
     h.check_invariants();
     h.snap("viz_service_editor_inline_error");
     h.key(KeyCode::Esc);
+    assert!(h.app.service_editor.is_some());
+    h.key(KeyCode::Esc);
     assert!(h.app.service_editor.is_none());
 
     let session = EditSession {
@@ -4564,6 +4757,7 @@ fn visual_overlay_snapshots_editors_split_overview() {
         adding: false,
         buffer: String::new(),
         error: None,
+        confirm_discard: false,
     });
     h.tick();
     h.snap("viz_env_editor_file");
@@ -5116,4 +5310,682 @@ fn deterministic_fuzz_1000_cycles_keeps_invariants() {
         }
     }
     let _ = std::fs::remove_file(tux::snapshot::path_for(&fuzz_cfg));
+}
+
+fn temp_config_json(tag: &str, json: &str) -> (PathBuf, PathBuf) {
+    let dir = std::env::temp_dir().join(format!(
+        "tux-new-{tag}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let cfg_path = dir.join("tux.json");
+    std::fs::write(&cfg_path, json).unwrap();
+    (dir, cfg_path)
+}
+
+#[test]
+fn service_editor_guards_delete_and_duplicate() {
+    let (dir, cfg_path) = temp_road_config("svc-ops");
+    let (app, rx) = app_from_path(&cfg_path);
+    let mut h = Harness::new(app, rx, 100, 30);
+
+    h.key(KeyCode::Char('e'));
+    assert!(h.app.service_editor.is_some());
+    h.key(KeyCode::Enter);
+    h.key(KeyCode::Char('x'));
+    h.key(KeyCode::Enter);
+    h.key(KeyCode::Esc);
+    assert!(h.app.service_editor.is_some());
+    h.expect_text("Unsaved changes");
+    h.key(KeyCode::Esc);
+    assert!(h.app.service_editor.is_none());
+
+    h.key(KeyCode::Char('e'));
+    h.ctrl('d');
+    assert!(h.app.service_editor.is_none());
+    let saved = tux::config::load(&cfg_path).unwrap();
+    let names: Vec<String> = saved.services.iter().map(|s| s.name.clone()).collect();
+    assert_eq!(names, vec!["alpha", "beta", "alpha-copy"]);
+    assert!(h
+        .app
+        .status_msg
+        .as_ref()
+        .is_some_and(|(m, _)| m.contains("duplicated service as alpha-copy")));
+
+    let (app, rx) = app_from_path(&cfg_path);
+    let mut h = Harness::new(app, rx, 100, 30);
+    h.key(KeyCode::Char('3'));
+    h.key(KeyCode::Char('e'));
+    h.key(KeyCode::Delete);
+    assert!(h.app.service_editor.as_ref().unwrap().confirm_delete);
+    h.key(KeyCode::Delete);
+    assert!(h.app.service_editor.is_none());
+    assert!(h
+        .app
+        .status_msg
+        .as_ref()
+        .is_some_and(|(m, _)| m.contains("service deleted: alpha-copy")));
+    let saved = tux::config::load(&cfg_path).unwrap();
+    let names: Vec<String> = saved.services.iter().map(|s| s.name.clone()).collect();
+    assert_eq!(names, vec!["alpha", "beta"]);
+
+    h.key(KeyCode::Char('2'));
+    h.key(KeyCode::Char('e'));
+    h.key(KeyCode::Delete);
+    h.key(KeyCode::Delete);
+    let saved = tux::config::load(&cfg_path).unwrap();
+    assert_eq!(saved.services.len(), 1);
+    assert_eq!(saved.services[0].name, "alpha");
+
+    let saved_path = cfg_path.clone();
+    let (app, rx) = app_from_path(&saved_path);
+    let mut h = Harness::new(app, rx, 100, 30);
+    h.key(KeyCode::Char('e'));
+    h.key(KeyCode::Delete);
+    h.key(KeyCode::Delete);
+    assert_eq!(tux::config::load(&cfg_path).unwrap().services.len(), 1);
+    assert!(h
+        .app
+        .service_editor
+        .as_ref()
+        .unwrap()
+        .error
+        .as_deref()
+        .is_some_and(|e| e.contains("last service")));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn env_editor_guards_unsaved_changes() {
+    let (dir, cfg_path) = temp_config_json(
+        "env-guard",
+        r#"{"session":"ed","services":[{"name":"alpha","cwd":".","cmd":"sleep 30","env":{"A":"1"}}]}"#,
+    );
+    let cfg = tux::config::load(&cfg_path).unwrap();
+    let (tx, rx) = mpsc::channel();
+    let app = App::new(
+        &cfg,
+        vec![Some(("@0".into(), "%0".into()))],
+        Backend::new(Some("tux-edit-no-server".into())),
+        tx,
+        None,
+    );
+    let mut h = Harness::new(app, rx, 100, 30);
+    h.key(KeyCode::Char('e'));
+    h.ctrl('e');
+    assert!(h.app.env_editor.is_some());
+    h.key(KeyCode::Char('a'));
+    h.text("B=2");
+    h.key(KeyCode::Enter);
+    assert!(h.app.env_editor.as_ref().unwrap().is_dirty());
+    h.key(KeyCode::Esc);
+    assert!(h.app.env_editor.is_some());
+    h.expect_text("Unsaved changes");
+    h.key(KeyCode::Esc);
+    assert!(h.app.env_editor.is_none());
+    let saved = tux::config::load(&cfg_path).unwrap();
+    assert_eq!(saved.services[0].env, vec![("A".into(), "1".into())]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn profile_picker_filters_services_and_settings_edits_config() {
+    let (dir, cfg_path) = temp_config_json(
+        "profile-settings",
+        r#"{"session":"road","theme":"auto","profiles":{"backend":["beta"]},"services":[{"name":"alpha","cwd":"/tmp","cmd":"sleep 30"},{"name":"beta","cwd":"/tmp","cmd":"sleep 30"}]}"#,
+    );
+    let (app, rx) = app_from_path(&cfg_path);
+    let mut h = Harness::new(app, rx, 100, 30);
+    h.key(KeyCode::Char('P'));
+    assert!(h.app.profile_picker.is_some());
+    h.expect_text("profile")
+        .expect_text("all services")
+        .expect_text("backend");
+    h.key(KeyCode::Char('j'));
+    h.key(KeyCode::Enter);
+    assert!(h.app.profile_picker.is_none());
+    assert_eq!(h.app.active_profile.as_deref(), Some("backend"));
+    assert_eq!(h.app.visible_service_indices(), vec![1]);
+    assert!(!h.app.profile_matches(0));
+    assert!(h.app.profile_matches(1));
+    assert_eq!(h.app.selected, 1);
+
+    h.key(KeyCode::Char('P'));
+    h.key(KeyCode::Char('k'));
+    h.key(KeyCode::Enter);
+    assert!(h.app.active_profile.is_none());
+    assert_eq!(h.app.visible_service_indices(), vec![0, 1]);
+
+    h.key(KeyCode::Char(','));
+    assert!(h.app.settings_editor.is_some());
+    h.expect_text("settings")
+        .expect_text("preview_lines")
+        .expect_text("log_max_bytes")
+        .expect_text("log_max_files");
+    h.key(KeyCode::Char('j'));
+    h.key(KeyCode::Char('j'));
+    h.key(KeyCode::Enter);
+    h.ctrl('u');
+    h.text("777");
+    h.key(KeyCode::Enter);
+    assert!(h.app.settings_editor.as_ref().unwrap().dirty);
+    h.key(KeyCode::Esc);
+    assert!(h.app.settings_editor.is_some());
+    h.expect_text("Unsaved settings");
+    h.key(KeyCode::Esc);
+    assert!(h.app.settings_editor.is_none());
+    assert_eq!(tux::config::load(&cfg_path).unwrap().preview_lines, 500);
+
+    h.key(KeyCode::Char(','));
+    h.key(KeyCode::Char('j'));
+    h.key(KeyCode::Char('j'));
+    h.key(KeyCode::Enter);
+    h.ctrl('u');
+    h.text("321");
+    h.key(KeyCode::Enter);
+    h.ctrl('s');
+    assert!(h.app.settings_editor.is_none());
+    assert_eq!(tux::config::load(&cfg_path).unwrap().preview_lines, 321);
+
+    h.key(KeyCode::Char(','));
+    for _ in 0..8 {
+        h.key(KeyCode::Char('j'));
+    }
+    h.key(KeyCode::Enter);
+    h.ctrl('u');
+    h.text("backend");
+    h.key(KeyCode::Enter);
+    h.ctrl('s');
+    assert!(h.app.settings_editor.is_none());
+    assert_eq!(
+        tux::config::load(&cfg_path)
+            .unwrap()
+            .default_profile
+            .as_deref(),
+        Some("backend")
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn palette_copies_service_name_command_and_cwd() {
+    let (app, rx) = fixture_app();
+    let mut h = Harness::new(app, rx, 120, 30);
+    for (query, expected) in [
+        ("copy service name", "alpha"),
+        ("copy service command", "npm run dev"),
+        ("copy service cwd", "/tmp"),
+    ] {
+        h.ctrl('p');
+        for c in query.chars() {
+            h.key(KeyCode::Char(c));
+        }
+        h.key(KeyCode::Enter);
+        assert_eq!(h.app.copy_request.take().as_deref(), Some(expected));
+    }
+}
+
+#[test]
+fn descriptions_and_task_metadata_show_in_details_and_task_manager() {
+    let (dir, cfg_path) = temp_config_json(
+        "desc-tui",
+        r#"{"session":"road","services":[{"name":"alpha","cwd":"/tmp","cmd":"sleep 30","description":"Backend API"}],"tasks":[{"name":"migrate","cmd":"echo hi","description":"Apply schema","timeout_secs":30,"retries":2,"env":{"MODE":"fast"}}]}"#,
+    );
+    let (app, rx) = app_from_path(&cfg_path);
+    let mut h = Harness::new(app, rx, 120, 40);
+    h.key(KeyCode::Char('i'));
+    h.expect_text("description").expect_text("Backend API");
+    h.key(KeyCode::Esc);
+    h.key(KeyCode::Char('T'));
+    h.expect_text("Apply schema")
+        .expect_text("timeout: 30s")
+        .expect_text("retries: 2")
+        .expect_text("env: MODE");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn task_manager_edits_runs_cancels_and_confirms_delete() {
+    let (dir, cfg_path) = temp_config_json(
+        "tasks",
+        r#"{"session":"road","services":[{"name":"alpha","cwd":"/tmp","cmd":"sleep 30"},{"name":"beta","cwd":"/tmp","cmd":"sleep 30"}],"tasks":[{"name":"hello","cmd":"echo hi"}]}"#,
+    );
+    let (app, rx) = app_from_path(&cfg_path);
+    let mut h = Harness::new(app, rx, 100, 30);
+    h.key(KeyCode::Char('T'));
+    assert!(h.app.task_manager_open);
+    h.expect_text("tasks").expect_text("hello");
+
+    h.key(KeyCode::Char('n'));
+    assert!(h.app.task_editor.is_some());
+    h.expect_text("new task");
+    h.key(KeyCode::Enter);
+    h.text("dirty");
+    h.key(KeyCode::Enter);
+    h.key(KeyCode::Esc);
+    assert!(h.app.task_editor.is_some());
+    h.expect_text("Unsaved task");
+    h.key(KeyCode::Esc);
+    assert!(h.app.task_editor.is_none());
+
+    h.key(KeyCode::Char('n'));
+    h.key(KeyCode::Enter);
+    h.text("build");
+    h.key(KeyCode::Enter);
+    h.key(KeyCode::Char('j'));
+    h.key(KeyCode::Enter);
+    h.text("echo built");
+    h.key(KeyCode::Enter);
+    h.ctrl('s');
+    assert!(h.app.task_editor.is_none());
+    let saved = tux::config::load(&cfg_path).unwrap();
+    assert_eq!(saved.tasks.len(), 2);
+    assert_eq!(saved.tasks[1].name, "build");
+    assert_eq!(h.app.task_manager_selected, 0);
+
+    h.key(KeyCode::Enter);
+    let task = h.app.task_request.take().expect("task queued");
+    assert_eq!(task.name, "hello");
+    h.app.task_started(&task);
+    h.app.task_output("hello", "first output".into());
+    h.tick();
+    h.expect_text("● running").expect_text("first output");
+
+    h.key(KeyCode::Enter);
+    assert!(h.app.task_request.is_none());
+    assert!(h
+        .app
+        .status_msg
+        .as_ref()
+        .is_some_and(|(m, _)| m.contains("already running")));
+    h.key(KeyCode::Char('x'));
+    assert_eq!(h.app.task_cancel_request.take().as_deref(), Some("hello"));
+    h.app.task_finished("hello", 0, true);
+    h.tick();
+    h.expect_text("◐ cancelled");
+
+    h.app.task_started(&task);
+    h.app.task_finished("hello", 7, false);
+    h.tick();
+    h.expect_text("exit 7");
+
+    h.app.task_started(&task);
+    h.app.task_timed_out("hello", 3);
+    h.tick();
+    h.expect_text("timed out after 3s").expect_text("exit 124");
+
+    h.app.notify = true;
+    h.app.notify_request = None;
+    h.app.task_started(&task);
+    h.app.task_finished("hello", 0, false);
+    let (title, body) = h
+        .app
+        .notify_request
+        .take()
+        .expect("completion notification");
+    assert_eq!(title, "task hello completed");
+    assert_eq!(body, "exit code 0");
+    h.app.task_started(&task);
+    h.app.task_finished("hello", 9, false);
+    let (title, body) = h.app.notify_request.take().expect("failure notification");
+    assert_eq!(title, "task hello failed");
+    assert_eq!(body, "exit code 9");
+    h.app.task_started(&task);
+    h.app.task_timed_out("hello", 3);
+    let (title, body) = h.app.notify_request.take().expect("timeout notification");
+    assert_eq!(title, "task hello timed out");
+    assert_eq!(body, "after 3s");
+    h.app.task_failed(&task, "spawn broke".into());
+    let (title, body) = h
+        .app
+        .notify_request
+        .take()
+        .expect("startup failure notification");
+    assert_eq!(title, "task hello failed");
+    assert_eq!(body, "spawn broke");
+    h.app.task_started(&task);
+    h.app.notify_request = None;
+    h.app.task_finished("hello", 0, true);
+    assert!(
+        h.app.notify_request.is_none(),
+        "cancelled tasks stay silent"
+    );
+
+    h.key(KeyCode::Char('d'));
+    assert_eq!(h.app.task_delete_confirm.as_deref(), Some("hello"));
+    h.key(KeyCode::Esc);
+    assert!(h.app.task_delete_confirm.is_none());
+    assert!(h.app.task_manager_open, "Esc cancels delete, not manager");
+    h.key(KeyCode::Char('d'));
+    h.key(KeyCode::Char('d'));
+    let saved = tux::config::load(&cfg_path).unwrap();
+    assert_eq!(saved.tasks.len(), 1);
+    assert_eq!(saved.tasks[0].name, "build");
+    h.key(KeyCode::Esc);
+    assert!(!h.app.task_manager_open);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn output_wrap_pan_filter_and_split_focus_work() {
+    let (app, rx) = fixture_app();
+    let mut h = Harness::new(app, rx, 120, 30);
+    let long = "0123456789".repeat(20);
+    h.msg(capture("%0", &[long.as_str()]));
+    h.key(KeyCode::Char('}'));
+    assert!(h.app.hscroll > 0);
+    h.key(KeyCode::Char('{'));
+    assert_eq!(h.app.hscroll, 0);
+    h.key(KeyCode::Char('~'));
+    assert!(h.app.wrap_logs);
+    h.key(KeyCode::Char('}'));
+    assert_eq!(h.app.hscroll, 0);
+    h.expect_text("line wrap is on");
+    h.key(KeyCode::Char('~'));
+    assert!(!h.app.wrap_logs);
+
+    h.key(KeyCode::Char('f'));
+    assert!(h.app.log_filter_editing);
+    h.text("2345");
+    h.key(KeyCode::Enter);
+    assert_eq!(h.app.log_filter_query, "2345");
+    assert!(!h.app.log_filter_editing);
+    h.key(KeyCode::Esc);
+    assert!(h.app.log_filter_query.is_empty());
+
+    h.key(KeyCode::Char('\\'));
+    assert!(h.app.split);
+    h.key(KeyCode::Char('|'));
+    assert_eq!(h.app.split_neighbor, Some(2));
+    assert_eq!(h.app.active_preview_index(), 0);
+    h.key(KeyCode::Tab);
+    assert!(h.app.split_focus_right);
+    assert_eq!(h.app.active_preview_index(), 2);
+    h.key(KeyCode::Char('|'));
+    assert_eq!(h.app.split_neighbor, Some(1));
+    h.key(KeyCode::Tab);
+    assert!(!h.app.split_focus_right);
+    assert_eq!(h.app.active_preview_index(), 0);
+}
+
+#[test]
+fn overview_filters_sorts_uses_grid_and_opens_details() {
+    let (app, rx) = fixture_app();
+    let mut h = Harness::new(app, rx, 120, 30);
+    assert_eq!(ui::overview_columns(120), 1);
+    assert_eq!(ui::overview_columns(166), 2);
+    h.key(KeyCode::Char('g'));
+    assert_eq!(h.app.overview, Some(0));
+    h.key(KeyCode::Down);
+    assert_eq!(h.app.overview, Some(1));
+
+    h.resize(166, 30);
+    h.key(KeyCode::Esc);
+    h.key(KeyCode::Char('g'));
+    assert_eq!(h.app.overview, Some(0));
+    h.key(KeyCode::Down);
+    assert_eq!(h.app.overview, Some(2), "two-column grid moves two rows");
+
+    h.key(KeyCode::Char('f'));
+    assert_eq!(h.app.overview_filter, 1);
+    assert_eq!(h.app.overview_indices(), vec![0]);
+    assert_eq!(h.app.overview, Some(0));
+    h.key(KeyCode::Char('f'));
+    assert_eq!(h.app.overview_indices(), vec![2]);
+    assert_eq!(h.app.overview, Some(2));
+    h.key(KeyCode::Char('f'));
+    assert_eq!(h.app.overview_indices(), vec![1]);
+    h.key(KeyCode::Char('f'));
+    assert_eq!(h.app.overview_filter, 0);
+
+    h.key(KeyCode::Char('o'));
+    assert_eq!(h.app.overview_sort, 1);
+    assert_eq!(h.app.overview_indices(), vec![0, 1, 2]);
+    h.key(KeyCode::Char('o'));
+    assert_eq!(h.app.overview_sort, 2);
+    assert_eq!(h.app.overview_indices(), vec![0, 2, 1]);
+    h.key(KeyCode::Char('i'));
+    assert!(h.app.details_open);
+    assert!(h.app.overview.is_none());
+    assert_eq!(h.app.selected, 0);
+    h.key(KeyCode::Char('?'));
+    assert!(h.app.help_open);
+    assert_eq!(h.app.help_context.as_deref(), Some("details"));
+    h.expect_text("This screen: service details");
+    h.key(KeyCode::Esc);
+    assert!(!h.app.help_open);
+    assert!(h.app.details_open, "context help closes back to details");
+    h.key(KeyCode::Esc);
+    assert!(!h.app.details_open);
+}
+
+#[test]
+fn workspace_picker_filters_with_letters_and_delete_removes() {
+    let (app, rx) = fixture_app();
+    let mut h = Harness::new(app, rx, 100, 30);
+    let entries = vec![
+        WorkspaceEntry {
+            path: PathBuf::from("/tmp/ws/delta/tux.json"),
+            session: "delta".into(),
+            services: 2,
+        },
+        WorkspaceEntry {
+            path: PathBuf::from("/tmp/ws/zeta/tux.json"),
+            session: "zeta".into(),
+            services: 1,
+        },
+    ];
+    h.app.open_workspace_picker(entries);
+    h.tick();
+    h.key(KeyCode::Char('d'));
+    assert_eq!(h.app.workspace_picker.as_ref().unwrap().query, "d");
+    assert_eq!(h.app.workspace_picker.as_ref().unwrap().entries.len(), 2);
+    assert_eq!(
+        h.app.workspace_picker.as_ref().unwrap().visible_indices(),
+        vec![0]
+    );
+    h.ctrl('u');
+    assert_eq!(h.app.workspace_picker.as_ref().unwrap().entries.len(), 2);
+    h.key(KeyCode::Char('j'));
+    h.key(KeyCode::Delete);
+    let picker = h.app.workspace_picker.as_ref().unwrap();
+    assert_eq!(picker.entries.len(), 1);
+    assert_eq!(picker.entries[0].session, "delta");
+    assert!(h
+        .app
+        .status_msg
+        .as_ref()
+        .is_some_and(|(m, _)| m.contains("removed workspace")));
+    h.key(KeyCode::Char('d'));
+    h.key(KeyCode::Esc);
+    assert_eq!(h.app.workspace_picker.as_ref().unwrap().query, "");
+    h.key(KeyCode::Esc);
+    assert!(h.app.workspace_picker.is_none());
+}
+
+#[test]
+fn keymap_editor_filters_by_action_and_scope() {
+    let (app, rx) = fixture_app();
+    let mut h = Harness::new(app, rx, 100, 30);
+    h.key(KeyCode::Char('K'));
+    assert!(h.app.keymap_editor.is_some());
+    h.key(KeyCode::Char('/'));
+    h.text("editor");
+    let ed = h.app.keymap_editor.as_ref().unwrap();
+    assert_eq!(ed.query, "editor");
+    let visible = ed.visible_actions();
+    assert!(!visible.is_empty());
+    assert!(visible.iter().all(|&i| {
+        let action = tux::config::KEYMAP_ACTIONS[i];
+        action.contains("editor") || tux::config::key_scope(action) == tux::config::KeyScope::Editor
+    }));
+    h.key(KeyCode::Enter);
+    assert!(!h.app.keymap_editor.as_ref().unwrap().filter_editing);
+    h.expect_text("SERVICE EDITOR");
+    h.key(KeyCode::Esc);
+    assert!(h.app.keymap_editor.is_none());
+}
+
+#[test]
+fn message_history_shows_metadata_filters_copies_and_clears() {
+    let (app, rx) = fixture_app();
+    let mut h = Harness::new(app, rx, 100, 30);
+    h.app.set_msg("alpha: started ok");
+    h.advance(Duration::from_secs(2));
+    h.app.set_msg("beta: crashed boom");
+    h.key(KeyCode::Char('m'));
+    assert!(h.app.messages_open);
+    h.expect_text("alpha")
+        .expect_text("beta")
+        .expect_text("tux");
+    h.key(KeyCode::Char('/'));
+    h.text("alpha");
+    h.key(KeyCode::Enter);
+    h.expect_text("1 match");
+    h.key(KeyCode::Char('y'));
+    let copied = h.app.copy_request.take().expect("copied messages");
+    assert!(copied.contains("started ok"), "{copied}");
+    assert!(!copied.contains("crashed boom"), "{copied}");
+    h.key(KeyCode::Char('c'));
+    assert!(h.app.msg_history.is_empty());
+    h.expect_text("no messages yet");
+    h.key(KeyCode::Esc);
+    assert!(!h.app.messages_open);
+}
+
+#[test]
+fn overlay_mouse_scrolls_and_clicks_profile_rows() {
+    let (dir, cfg_path) = temp_config_json(
+        "mouse-profile",
+        r#"{"session":"road","profiles":{"backend":["beta"]},"services":[{"name":"alpha","cwd":"/tmp","cmd":"sleep 30"},{"name":"beta","cwd":"/tmp","cmd":"sleep 30"}]}"#,
+    );
+    let (app, rx) = app_from_path(&cfg_path);
+    let mut h = Harness::new(app, rx, 100, 30);
+    h.key(KeyCode::Char('?'));
+    assert!(h.app.help_open);
+    h.mouse(MouseEventKind::ScrollDown, 10, 10);
+    assert_eq!(h.app.help_scroll, 3);
+    h.mouse(MouseEventKind::ScrollUp, 10, 10);
+    assert_eq!(h.app.help_scroll, 0);
+    // Help popup scrollbar sits at column 78, rows 8..24; lower half pages down.
+    h.mouse(MouseEventKind::Down(MouseButton::Left), 78, 16);
+    assert_eq!(h.app.help_scroll, 24, "scrollbar click pages by 8 steps");
+    h.key(KeyCode::Esc);
+    assert!(!h.app.help_open);
+
+    h.key(KeyCode::Char('P'));
+    assert!(h.app.profile_picker.is_some());
+    let row = h
+        .screen()
+        .lines()
+        .position(|line| line.contains("backend"))
+        .expect("backend row visible") as u16;
+    h.mouse(MouseEventKind::Down(MouseButton::Left), 30, row);
+    assert_eq!(h.app.profile_picker.as_ref().unwrap().selected, 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn task_dependencies_render_in_editor_and_manager_and_form_plan() {
+    let (dir, cfg_path) = temp_config_json(
+        "task-deps",
+        r#"{"session":"road","services":[{"name":"alpha","cwd":"/tmp","cmd":"sleep 30"},{"name":"beta","cwd":"/tmp","cmd":"sleep 30"}],"tasks":[{"name":"base","cmd":"echo base"},{"name":"target","cmd":"echo target","depends_on":["base"]}]}"#,
+    );
+    let (app, rx) = app_from_path(&cfg_path);
+    let mut h = Harness::new(app, rx, 100, 30);
+    let plan: Vec<String> = h
+        .app
+        .task_run_plan("target")
+        .into_iter()
+        .map(|t| t.name)
+        .collect();
+    assert_eq!(plan, vec!["base", "target"]);
+    h.key(KeyCode::Char('T'));
+    h.key(KeyCode::Char('j'));
+    h.tick();
+    h.expect_text("deps: base");
+    h.key(KeyCode::Char('e'));
+    assert!(h.app.task_editor.is_some());
+    h.expect_text("depends_on").expect_text("base");
+    h.key(KeyCode::Esc);
+    h.key(KeyCode::Esc);
+    assert!(h.app.task_editor.is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn unicode_width_helpers_account_for_wide_chars() {
+    assert_eq!(ui::display_width("abc"), 3);
+    assert_eq!(ui::display_width("日本語"), 6);
+    assert_eq!(ui::display_width("a日b"), 4);
+}
+
+#[test]
+fn snapshot_persists_profile_wrap_filter_and_task_selection() {
+    let (dir, cfg_path) = temp_config_json(
+        "snapshot-phase",
+        r#"{"session":"road","profiles":{"backend":["beta"]},"services":[{"name":"alpha","cwd":"/tmp","cmd":"sleep 30"},{"name":"beta","cwd":"/tmp","cmd":"sleep 30"}],"tasks":[{"name":"hello","cmd":"echo hi"},{"name":"build","cmd":"echo build"}]}"#,
+    );
+    let (app, rx) = app_from_path(&cfg_path);
+    let mut h = Harness::new(app, rx, 120, 30);
+    h.key(KeyCode::Char('P'));
+    h.key(KeyCode::Char('j'));
+    h.key(KeyCode::Enter);
+    assert_eq!(h.app.active_profile.as_deref(), Some("backend"));
+    h.key(KeyCode::Char('~'));
+    assert!(h.app.wrap_logs);
+    h.key(KeyCode::Char('\\'));
+    assert!(h.app.split);
+    h.key(KeyCode::Char('|'));
+    assert_eq!(h.app.split_neighbor, Some(0));
+    h.app.services[1].state = ServiceState::Running("node".into());
+    h.key(KeyCode::Char('g'));
+    h.key(KeyCode::Char('f'));
+    h.key(KeyCode::Char('o'));
+    h.key(KeyCode::Esc);
+    h.key(KeyCode::Char('f'));
+    h.text("line");
+    h.key(KeyCode::Enter);
+    assert_eq!(h.app.log_filter_query, "line");
+    h.key(KeyCode::Char('T'));
+    h.key(KeyCode::Char('j'));
+    h.key(KeyCode::Esc);
+    assert_eq!(h.app.task_manager_selected, 1);
+    h.app.save_snapshot();
+
+    let snap_path = tux::snapshot::path_for(&cfg_path);
+    let saved = tux::snapshot::load(&snap_path).expect("snapshot written");
+    assert_eq!(saved.profile, "backend");
+    assert!(saved.wrap);
+    assert_eq!(saved.split_neighbor, "alpha");
+    assert_eq!(saved.overview_filter, 1);
+    assert_eq!(saved.overview_sort, 1);
+    assert_eq!(saved.task_selected, "build");
+    assert_eq!(saved.log_filter, "line");
+
+    h.app.active_profile = None;
+    h.app.wrap_logs = false;
+    h.app.split = false;
+    h.app.split_neighbor = None;
+    h.app.overview_filter = 0;
+    h.app.overview_sort = 0;
+    h.app.task_manager_selected = 0;
+    h.app.log_filter_query.clear();
+    h.app.selected = 0;
+    h.app.restore_snapshot();
+    assert_eq!(h.app.active_profile.as_deref(), Some("backend"));
+    assert_eq!(h.app.selected, 1);
+    assert!(h.app.wrap_logs);
+    assert!(h.app.split);
+    assert_eq!(h.app.split_neighbor, Some(0));
+    assert_eq!(h.app.overview_filter, 1);
+    assert_eq!(h.app.overview_sort, 1);
+    assert_eq!(h.app.task_manager_selected, 1);
+    assert_eq!(h.app.log_filter_query, "line");
+    h.check_invariants();
+    let _ = std::fs::remove_dir_all(&dir);
 }

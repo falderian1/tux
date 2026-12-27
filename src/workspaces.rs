@@ -97,8 +97,47 @@ pub fn entries_from(registry: &Path) -> Vec<WorkspaceEntry> {
         .collect()
 }
 
+pub fn unregister(path: &Path) -> std::io::Result<bool> {
+    unregister_in(&default_registry_path(), path)
+}
+
+pub fn unregister_in(registry: &Path, path: &Path) -> std::io::Result<bool> {
+    let canon = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let value = canon.to_string_lossy().into_owned();
+    let mut lines = read_lines(registry);
+    let before = lines.len();
+    lines.retain(|line| line != &value);
+    if lines.len() == before {
+        return Ok(false);
+    }
+    write_registry(registry, &lines)?;
+    Ok(true)
+}
+
 pub fn registered_entries() -> Vec<WorkspaceEntry> {
     entries_from(&default_registry_path())
+}
+
+/// Drop registry entries whose files are missing, unreadable or invalid configs.
+/// Returns the raw entries that were removed.
+pub fn prune_in(registry: &Path) -> std::io::Result<Vec<String>> {
+    let lines = read_lines(registry);
+    let mut seen = HashSet::new();
+    let mut kept = Vec::new();
+    let mut removed = Vec::new();
+    for line in lines {
+        let path = PathBuf::from(&line);
+        let canon = path.canonicalize().unwrap_or(path);
+        if canon.is_file() && config::load(&canon).is_ok() && seen.insert(canon.clone()) {
+            kept.push(canon.to_string_lossy().into_owned());
+        } else {
+            removed.push(line);
+        }
+    }
+    if !removed.is_empty() {
+        write_registry(registry, &kept)?;
+    }
+    Ok(removed)
 }
 
 /// Remove every registered workspace entry.
@@ -155,6 +194,33 @@ mod tests {
         assert_eq!(entries[0].services, 1);
         assert_eq!(entries[1].session, "beta");
         assert_eq!(entries[1].services, 2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prune_in_removes_missing_invalid_and_duplicate_entries() {
+        let dir = tmp("prune");
+        let registry = dir.join("workspaces");
+        let valid = dir.join("valid.json");
+        let invalid = dir.join("invalid.json");
+        let missing = dir.join("missing.json");
+        fs::write(
+            &valid,
+            r#"{"session":"alpha","services":[{"name":"a","cmd":"sleep 1"}]}"#,
+        )
+        .unwrap();
+        fs::write(&invalid, r#"{"session":"beta"}"#).unwrap();
+        register_in(&registry, &valid).unwrap();
+        let mut lines = read_lines(&registry);
+        let canon_valid = valid.canonicalize().unwrap().to_string_lossy().into_owned();
+        lines.push(canon_valid.clone());
+        lines.push(invalid.to_string_lossy().into_owned());
+        lines.push(missing.to_string_lossy().into_owned());
+        write_registry(&registry, &lines).unwrap();
+        let removed = prune_in(&registry).unwrap();
+        assert_eq!(removed.len(), 3, "{removed:?}");
+        assert_eq!(read_lines(&registry), vec![canon_valid]);
+        assert_eq!(entries_from(&registry).len(), 1);
         let _ = fs::remove_dir_all(&dir);
     }
 

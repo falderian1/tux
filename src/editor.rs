@@ -20,20 +20,33 @@ pub struct ServiceEditor {
     pub editing: bool,
     pub buffer: String,
     pub error: Option<String>,
+    pub dirty: bool,
+    pub confirm_discard: bool,
+    pub confirm_delete: bool,
 }
 
 pub fn field_help(label: &str) -> &'static str {
     match label {
         "name" => "unique name: letters, digits, . _ - (max 32 chars)",
+        "description" => "optional description shown in details (max 160 chars)",
         "cmd" => "shell command run inside cwd (single line)",
         "cwd" => "working directory; relative resolves from tux.json",
         "shell" => "optional shell override, e.g. bash or zsh",
         "env_file" => "optional .env path; defaults to .env in cwd",
         "autostart" => "true or false: start with the tux session",
         "timeout" => "seconds after Ctrl+C before force kill",
+        "restart" => "restart policy: no, on-failure, or always",
+        "restart_delay_ms" => "initial restart delay in ms (0-60000, doubles on retry)",
+        "restart_max" => "max automatic restarts per run (1-100)",
+        "restart_reset_secs" => "reset restart attempts after N running seconds (1-3600)",
         "groups" => "comma-separated group names",
         "depends_on" => "comma-separated services that start first",
         "port" => "optional localhost port probed for readiness",
+        "health_path" => "optional HTTP path probed on port (e.g. /health, needs port)",
+        "health_timeout_ms" => "health probe timeout in milliseconds (50-30000)",
+        "health_expect" => "optional response substring required from HTTP health probe",
+        "wait_for_ready" => "true or false: wait for dependencies with ports before start",
+        "ready_timeout_secs" => "seconds to wait for dependency readiness (1-600)",
         "url" => "optional URL opened with o",
         _ => "",
     }
@@ -102,7 +115,13 @@ impl ServiceEditor {
 
     pub fn commit_buffer(&mut self) {
         if let Some(field) = self.fields.get_mut(self.selected) {
-            field.value = self.buffer.trim().to_string();
+            let next = self.buffer.trim().to_string();
+            if field.value != next {
+                self.dirty = true;
+                self.confirm_discard = false;
+                self.confirm_delete = false;
+            }
+            field.value = next;
         }
         self.editing = false;
         self.error = None;
@@ -139,6 +158,13 @@ pub struct EnvEditor {
     pub adding: bool,
     pub buffer: String,
     pub error: Option<String>,
+    pub confirm_discard: bool,
+}
+
+impl EnvEditor {
+    pub fn is_dirty(&self) -> bool {
+        self.file_dirty || self.inline_dirty
+    }
 }
 
 fn encode_env_value(value: &str) -> String {
@@ -440,6 +466,7 @@ pub fn load_env_editor(
         adding: false,
         buffer: String::new(),
         error: None,
+        confirm_discard: false,
     })
 }
 
@@ -618,6 +645,22 @@ pub fn blank_fields() -> Vec<EditField> {
             value: String::new(),
         },
         EditField {
+            label: "restart",
+            value: "no".into(),
+        },
+        EditField {
+            label: "restart_delay_ms",
+            value: config::DEFAULT_RESTART_DELAY_MS.to_string(),
+        },
+        EditField {
+            label: "restart_max",
+            value: config::DEFAULT_RESTART_MAX.to_string(),
+        },
+        EditField {
+            label: "restart_reset_secs",
+            value: config::DEFAULT_RESTART_RESET_SECS.to_string(),
+        },
+        EditField {
             label: "groups",
             value: String::new(),
         },
@@ -630,7 +673,31 @@ pub fn blank_fields() -> Vec<EditField> {
             value: String::new(),
         },
         EditField {
+            label: "health_path",
+            value: String::new(),
+        },
+        EditField {
+            label: "health_timeout_ms",
+            value: config::DEFAULT_HEALTH_TIMEOUT_MS.to_string(),
+        },
+        EditField {
+            label: "health_expect",
+            value: String::new(),
+        },
+        EditField {
+            label: "wait_for_ready",
+            value: "false".into(),
+        },
+        EditField {
+            label: "ready_timeout_secs",
+            value: config::DEFAULT_READY_TIMEOUT_SECS.to_string(),
+        },
+        EditField {
             label: "url",
+            value: String::new(),
+        },
+        EditField {
+            label: "description",
             value: String::new(),
         },
     ]
@@ -681,6 +748,25 @@ pub fn load_fields(path: &Path, index: usize, fallback: &ServiceCfg) -> Vec<Edit
             value: value("stop_timeout_secs", &fallback.stop_timeout_secs.to_string()),
         },
         EditField {
+            label: "restart",
+            value: value("restart", fallback.restart.label()),
+        },
+        EditField {
+            label: "restart_delay_ms",
+            value: value("restart_delay_ms", &fallback.restart_delay_ms.to_string()),
+        },
+        EditField {
+            label: "restart_max",
+            value: value("restart_max", &fallback.restart_max.to_string()),
+        },
+        EditField {
+            label: "restart_reset_secs",
+            value: value(
+                "restart_reset_secs",
+                &fallback.restart_reset_secs.to_string(),
+            ),
+        },
+        EditField {
             label: "groups",
             value: list_value(&obj, "groups", &fallback.groups),
         },
@@ -696,8 +782,54 @@ pub fn load_fields(path: &Path, index: usize, fallback: &ServiceCfg) -> Vec<Edit
             ),
         },
         EditField {
+            label: "health_path",
+            value: string_value(
+                &obj,
+                "health_path",
+                fallback.health_path.as_deref().unwrap_or(""),
+            ),
+        },
+        EditField {
+            label: "health_timeout_ms",
+            value: value("health_timeout_ms", &fallback.health_timeout_ms.to_string()),
+        },
+        EditField {
+            label: "health_expect",
+            value: string_value(
+                &obj,
+                "health_expect",
+                fallback.health_expect.as_deref().unwrap_or(""),
+            ),
+        },
+        EditField {
+            label: "wait_for_ready",
+            value: value(
+                "wait_for_ready",
+                if fallback.wait_for_ready {
+                    "true"
+                } else {
+                    "false"
+                },
+            ),
+        },
+        EditField {
+            label: "ready_timeout_secs",
+            value: value(
+                "ready_timeout_secs",
+                &fallback.ready_timeout_secs.to_string(),
+            ),
+        },
+        EditField {
             label: "url",
             value: string_value(&obj, "url", fallback.url.as_deref().unwrap_or("")),
+        },
+        EditField {
+            label: "description",
+            value: string_value(
+                &obj,
+                "description",
+                fallback.description.as_deref().unwrap_or(""),
+            ),
         },
     ]
 }
@@ -713,15 +845,19 @@ fn parse_list(raw: &str) -> Vec<String> {
     out
 }
 
-fn parse_bool(raw: &str) -> Result<bool> {
+fn parse_flag(raw: &str, label: &str) -> Result<bool> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "true" | "yes" | "1" | "on" => Ok(true),
         "false" | "no" | "0" | "off" | "" => Ok(false),
-        other => bail!("autostart must be true or false, got {other:?}"),
+        other => bail!("{label} must be true or false, got {other:?}"),
     }
 }
 
-pub fn save_fields(path: &Path, index: usize, is_new: bool, fields: &[EditField]) -> Result<()> {
+fn parse_bool(raw: &str) -> Result<bool> {
+    parse_flag(raw, "autostart")
+}
+
+fn apply_service_fields(svc: &mut Map<String, Value>, fields: &[EditField]) -> Result<()> {
     let field = |label: &str| -> String {
         fields
             .iter()
@@ -729,25 +865,6 @@ pub fn save_fields(path: &Path, index: usize, is_new: bool, fields: &[EditField]
             .map(|f| f.value.trim().to_string())
             .unwrap_or_default()
     };
-    let text =
-        std::fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?;
-    let mut root: Value = serde_json::from_str(&text)
-        .with_context(|| format!("invalid JSON in {}", path.display()))?;
-    let services = root
-        .get_mut("services")
-        .and_then(Value::as_array_mut)
-        .context("services array missing")?;
-    let mut svc: Map<String, Value> = if is_new {
-        Map::new()
-    } else {
-        services
-            .get(index)
-            .context("service index out of range")?
-            .as_object()
-            .cloned()
-            .context("service entry is not an object")?
-    };
-
     let name = field("name");
     let cmd = field("cmd");
     if name.is_empty() {
@@ -756,7 +873,7 @@ pub fn save_fields(path: &Path, index: usize, is_new: bool, fields: &[EditField]
     if cmd.is_empty() {
         bail!("cmd must not be empty");
     }
-    svc.insert("name".into(), Value::String(name.clone()));
+    svc.insert("name".into(), Value::String(name));
     svc.insert("cmd".into(), Value::String(cmd));
 
     for (label, key) in [
@@ -785,6 +902,56 @@ pub fn save_fields(path: &Path, index: usize, is_new: bool, fields: &[EditField]
             .with_context(|| format!("invalid timeout {timeout:?}"))?;
         svc.insert("stop_timeout_secs".into(), Value::from(secs));
     }
+    let restart_raw = field("restart");
+    if restart_raw.is_empty() || restart_raw.eq_ignore_ascii_case("no") {
+        svc.remove("restart");
+    } else {
+        let policy = config::RestartPolicy::parse(&restart_raw)
+            .with_context(|| format!("invalid restart policy {restart_raw:?}"))?;
+        svc.insert("restart".into(), Value::String(policy.label().into()));
+    }
+    let delay = field("restart_delay_ms");
+    if delay.is_empty() {
+        svc.remove("restart_delay_ms");
+    } else {
+        let ms: u64 = delay
+            .parse()
+            .with_context(|| format!("invalid restart_delay_ms {delay:?}"))?;
+        if ms > config::MAX_RESTART_DELAY_MS {
+            bail!(
+                "restart_delay_ms must be 0-{}",
+                config::MAX_RESTART_DELAY_MS
+            );
+        }
+        svc.insert("restart_delay_ms".into(), Value::from(ms));
+    }
+    let max = field("restart_max");
+    if max.is_empty() {
+        svc.remove("restart_max");
+    } else {
+        let count: u32 = max
+            .parse()
+            .with_context(|| format!("invalid restart_max {max:?}"))?;
+        if !(1..=config::MAX_RESTART_MAX).contains(&count) {
+            bail!("restart_max must be 1-{}", config::MAX_RESTART_MAX);
+        }
+        svc.insert("restart_max".into(), Value::from(count));
+    }
+    let reset = field("restart_reset_secs");
+    if reset.is_empty() {
+        svc.remove("restart_reset_secs");
+    } else {
+        let secs: u64 = reset
+            .parse()
+            .with_context(|| format!("invalid restart_reset_secs {reset:?}"))?;
+        if !(1..=config::MAX_RESTART_RESET_SECS).contains(&secs) {
+            bail!(
+                "restart_reset_secs must be 1-{}",
+                config::MAX_RESTART_RESET_SECS
+            );
+        }
+        svc.insert("restart_reset_secs".into(), Value::from(secs));
+    }
     for (label, key) in [("groups", "groups"), ("depends_on", "depends_on")] {
         let items = parse_list(&field(label));
         if items.is_empty() {
@@ -808,12 +975,677 @@ pub fn save_fields(path: &Path, index: usize, is_new: bool, fields: &[EditField]
         }
         svc.insert("port".into(), Value::from(parsed));
     }
+    let health_path = field("health_path");
+    if health_path.is_empty() {
+        svc.remove("health_path");
+    } else {
+        if !health_path.starts_with('/')
+            || health_path.len() > 128
+            || health_path
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control())
+        {
+            bail!("health_path must start with / (max 128 chars)");
+        }
+        if field("port").is_empty() {
+            bail!("health_path requires port");
+        }
+        svc.insert("health_path".into(), Value::String(health_path));
+    }
+    let health_timeout = field("health_timeout_ms");
+    if health_timeout.is_empty() {
+        svc.remove("health_timeout_ms");
+    } else {
+        let ms: u64 = health_timeout
+            .parse()
+            .with_context(|| format!("invalid health_timeout_ms {health_timeout:?}"))?;
+        if !(config::MIN_HEALTH_TIMEOUT_MS..=config::MAX_HEALTH_TIMEOUT_MS).contains(&ms) {
+            bail!(
+                "health_timeout_ms must be {}-{}",
+                config::MIN_HEALTH_TIMEOUT_MS,
+                config::MAX_HEALTH_TIMEOUT_MS
+            );
+        }
+        svc.insert("health_timeout_ms".into(), Value::from(ms));
+    }
+    let health_expect = field("health_expect");
+    if health_expect.is_empty() {
+        svc.remove("health_expect");
+    } else {
+        if health_expect.chars().count() > config::MAX_HEALTH_EXPECT_CHARS
+            || health_expect.chars().any(|c| c.is_control())
+        {
+            bail!(
+                "health_expect must be 1-{} chars without control characters",
+                config::MAX_HEALTH_EXPECT_CHARS
+            );
+        }
+        if field("health_path").is_empty() {
+            bail!("health_expect requires health_path");
+        }
+        svc.insert("health_expect".into(), Value::String(health_expect));
+    }
+    if parse_flag(&field("wait_for_ready"), "wait_for_ready")? {
+        svc.insert("wait_for_ready".into(), Value::Bool(true));
+    } else {
+        svc.remove("wait_for_ready");
+    }
+    let ready_timeout = field("ready_timeout_secs");
+    if ready_timeout.is_empty() {
+        svc.remove("ready_timeout_secs");
+    } else {
+        let secs: u64 = ready_timeout
+            .parse()
+            .with_context(|| format!("invalid ready_timeout_secs {ready_timeout:?}"))?;
+        if !(1..=config::MAX_READY_TIMEOUT_SECS).contains(&secs) {
+            bail!(
+                "ready_timeout_secs must be 1-{}",
+                config::MAX_READY_TIMEOUT_SECS
+            );
+        }
+        svc.insert("ready_timeout_secs".into(), Value::from(secs));
+    }
+    match config::normalize_description(&field("description")) {
+        Ok(Some(description)) => {
+            svc.insert("description".into(), Value::String(description));
+        }
+        Ok(None) => {
+            svc.remove("description");
+        }
+        Err(e) => bail!("{e}"),
+    }
+    Ok(())
+}
+
+pub fn save_fields(path: &Path, index: usize, is_new: bool, fields: &[EditField]) -> Result<()> {
+    let text =
+        std::fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?;
+    let mut root: Value = serde_json::from_str(&text)
+        .with_context(|| format!("invalid JSON in {}", path.display()))?;
+    let services = root
+        .get_mut("services")
+        .and_then(Value::as_array_mut)
+        .context("services array missing")?;
+    let mut svc: Map<String, Value> = if is_new {
+        Map::new()
+    } else {
+        services
+            .get(index)
+            .context("service index out of range")?
+            .as_object()
+            .cloned()
+            .context("service entry is not an object")?
+    };
+    apply_service_fields(&mut svc, fields)?;
     if is_new {
         services.push(Value::Object(svc));
     } else {
         *services
             .get_mut(index)
             .context("service index out of range")? = Value::Object(svc);
+    }
+    save_root_validated(path, &root)
+}
+
+pub fn delete_service(path: &Path, index: usize) -> Result<()> {
+    let text =
+        std::fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?;
+    let mut root: Value = serde_json::from_str(&text)
+        .with_context(|| format!("invalid JSON in {}", path.display()))?;
+    let services = root
+        .get_mut("services")
+        .and_then(Value::as_array_mut)
+        .context("services array missing")?;
+    if services.len() <= 1 {
+        bail!("cannot delete the last service");
+    }
+    if index >= services.len() {
+        bail!("service index out of range");
+    }
+    services.remove(index);
+    save_root_validated(path, &root)
+}
+
+pub fn duplicate_service(path: &Path, index: usize, fields: &[EditField]) -> Result<String> {
+    let text =
+        std::fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?;
+    let mut root: Value = serde_json::from_str(&text)
+        .with_context(|| format!("invalid JSON in {}", path.display()))?;
+    let services = root
+        .get_mut("services")
+        .and_then(Value::as_array_mut)
+        .context("services array missing")?;
+    let mut copy = services
+        .get(index)
+        .context("service index out of range")?
+        .as_object()
+        .cloned()
+        .context("service entry is not an object")?;
+    apply_service_fields(&mut copy, fields)?;
+    let base = copy
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or("service")
+        .to_string();
+    let existing: HashSet<String> = services
+        .iter()
+        .filter_map(|s| s.get("name").and_then(Value::as_str).map(str::to_string))
+        .collect();
+    let mut candidate = format!("{base}-copy");
+    let mut n = 2;
+    while existing.contains(&candidate) {
+        candidate = format!("{base}-copy-{n}");
+        n += 1;
+    }
+    copy.insert("name".into(), Value::String(candidate.clone()));
+    services.push(Value::Object(copy));
+    save_root_validated(path, &root)?;
+    Ok(candidate)
+}
+
+#[derive(Debug, Clone)]
+pub struct TaskEditor {
+    pub index: usize,
+    pub is_new: bool,
+    pub fields: Vec<EditField>,
+    pub selected: usize,
+    pub editing: bool,
+    pub buffer: String,
+    pub error: Option<String>,
+    pub dirty: bool,
+    pub confirm_discard: bool,
+}
+
+impl TaskEditor {
+    pub fn commit_buffer(&mut self) {
+        if let Some(field) = self.fields.get_mut(self.selected) {
+            let next = self.buffer.trim().to_string();
+            if field.value != next {
+                self.dirty = true;
+                self.confirm_discard = false;
+            }
+            field.value = next;
+        }
+        self.editing = false;
+        self.error = None;
+    }
+}
+
+pub fn task_field_help(label: &str) -> &'static str {
+    match label {
+        "name" => "unique task name: letters, digits, . _ - (max 32 chars)",
+        "description" => "optional description shown in task details (max 160 chars)",
+        "cmd" => "shell command run by sh -c",
+        "cwd" => "working directory; relative resolves from tux.json",
+        "depends_on" => "comma-separated task names that must succeed first",
+        "timeout_secs" => "optional timeout in seconds (1-86400); blank disables",
+        "retries" => "optional retry count after failure or timeout (0-10)",
+        "env" => "comma-separated KEY=VALUE pairs overriding the task environment",
+        _ => "",
+    }
+}
+
+pub fn load_task_fields(
+    path: &Path,
+    index: usize,
+    fallback: &crate::config::TaskCfg,
+) -> Vec<EditField> {
+    let text = std::fs::read_to_string(path).ok();
+    let root: Value = text
+        .as_deref()
+        .and_then(|t| serde_json::from_str(t).ok())
+        .unwrap_or(Value::Null);
+    let obj = root
+        .get("tasks")
+        .and_then(Value::as_array)
+        .and_then(|a| a.get(index))
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let val = |key: &str, fallback: &str| {
+        obj.get(key)
+            .map(|v| match v {
+                Value::String(s) => s.clone(),
+                other => other.to_string(),
+            })
+            .unwrap_or_else(|| fallback.to_string())
+    };
+    let depends_on = obj
+        .get("depends_on")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
+        .unwrap_or_else(|| fallback.depends_on.join(", "));
+    let env = obj
+        .get("env")
+        .and_then(Value::as_object)
+        .map(|m| {
+            m.iter()
+                .filter_map(|(k, v)| v.as_str().map(|v| format!("{k}={v}")))
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
+        .unwrap_or_else(|| {
+            fallback
+                .env
+                .iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        });
+    vec![
+        EditField {
+            label: "name",
+            value: val("name", &fallback.name),
+        },
+        EditField {
+            label: "cmd",
+            value: val("cmd", &fallback.cmd),
+        },
+        EditField {
+            label: "cwd",
+            value: val("cwd", &fallback.cwd.to_string_lossy()),
+        },
+        EditField {
+            label: "depends_on",
+            value: depends_on,
+        },
+        EditField {
+            label: "timeout_secs",
+            value: obj
+                .get("timeout_secs")
+                .and_then(Value::as_u64)
+                .map(|v| v.to_string())
+                .unwrap_or_default(),
+        },
+        EditField {
+            label: "retries",
+            value: obj
+                .get("retries")
+                .and_then(Value::as_u64)
+                .map(|v| v.to_string())
+                .unwrap_or_default(),
+        },
+        EditField {
+            label: "env",
+            value: env,
+        },
+        EditField {
+            label: "description",
+            value: val("description", fallback.description.as_deref().unwrap_or("")),
+        },
+    ]
+}
+
+pub fn blank_task_fields() -> Vec<EditField> {
+    vec![
+        EditField {
+            label: "name",
+            value: String::new(),
+        },
+        EditField {
+            label: "cmd",
+            value: String::new(),
+        },
+        EditField {
+            label: "cwd",
+            value: String::new(),
+        },
+        EditField {
+            label: "depends_on",
+            value: String::new(),
+        },
+        EditField {
+            label: "timeout_secs",
+            value: String::new(),
+        },
+        EditField {
+            label: "retries",
+            value: String::new(),
+        },
+        EditField {
+            label: "env",
+            value: String::new(),
+        },
+        EditField {
+            label: "description",
+            value: String::new(),
+        },
+    ]
+}
+
+pub fn save_task_fields(
+    path: &Path,
+    index: usize,
+    is_new: bool,
+    fields: &[EditField],
+) -> Result<()> {
+    let text =
+        std::fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?;
+    let mut root: Value = serde_json::from_str(&text)
+        .with_context(|| format!("invalid JSON in {}", path.display()))?;
+    let obj = root
+        .as_object_mut()
+        .context("config root is not an object")?;
+    let tasks = obj
+        .entry("tasks")
+        .or_insert_with(|| Value::Array(Vec::new()))
+        .as_array_mut()
+        .context("tasks is not an array")?;
+    let field = |label: &str| -> String {
+        fields
+            .iter()
+            .find(|f| f.label == label)
+            .map(|f| f.value.trim().to_string())
+            .unwrap_or_default()
+    };
+    let name = field("name");
+    let cmd = field("cmd");
+    if name.is_empty() {
+        bail!("task name must not be empty");
+    }
+    if cmd.is_empty() {
+        bail!("task cmd must not be empty");
+    }
+    if cmd.contains('\n') || cmd.contains('\r') {
+        bail!("task cmd must be single-line");
+    }
+    let cwd = field("cwd");
+    let existing: HashSet<String> = tasks
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| is_new || *i != index)
+        .filter_map(|(_, t)| t.get("name").and_then(Value::as_str).map(str::to_string))
+        .collect();
+    if existing.contains(&name) {
+        bail!("duplicate task name {name:?}");
+    }
+    let mut map = Map::new();
+    map.insert("name".into(), Value::String(name));
+    map.insert("cmd".into(), Value::String(cmd));
+    if !cwd.is_empty() {
+        map.insert("cwd".into(), Value::String(cwd));
+    }
+    let mut deps: Vec<String> = Vec::new();
+    for dep in field("depends_on").split(',') {
+        let dep = dep.trim();
+        if !dep.is_empty() && !deps.iter().any(|d| d == dep) {
+            deps.push(dep.to_string());
+        }
+    }
+    if !deps.is_empty() {
+        map.insert(
+            "depends_on".into(),
+            Value::Array(deps.into_iter().map(Value::String).collect()),
+        );
+    }
+    let timeout = field("timeout_secs");
+    if !timeout.is_empty() {
+        let secs: u64 = timeout
+            .parse()
+            .with_context(|| format!("invalid timeout_secs {timeout:?}"))?;
+        if !(1..=config::MAX_TASK_TIMEOUT_SECS).contains(&secs) {
+            bail!("timeout_secs must be 1-{}", config::MAX_TASK_TIMEOUT_SECS);
+        }
+        map.insert("timeout_secs".into(), Value::from(secs));
+    }
+    let retries = field("retries");
+    if !retries.is_empty() {
+        let retries: u32 = retries
+            .parse()
+            .with_context(|| format!("invalid retries {retries:?}"))?;
+        if retries > config::MAX_TASK_RETRIES {
+            bail!("retries must be 0-{}", config::MAX_TASK_RETRIES);
+        }
+        if retries > 0 {
+            map.insert("retries".into(), Value::from(retries));
+        }
+    }
+    let env_raw = field("env");
+    if !env_raw.is_empty() {
+        let mut env_map = Map::new();
+        for pair in env_raw.split(',') {
+            let pair = pair.trim();
+            if pair.is_empty() {
+                continue;
+            }
+            let (key, value) = pair
+                .split_once('=')
+                .with_context(|| format!("invalid env entry {pair:?} (expected KEY=VALUE)"))?;
+            let key = key.trim();
+            let value = value.trim();
+            let valid_key = key
+                .chars()
+                .next()
+                .map(|c| c.is_ascii_alphabetic() || c == '_')
+                .unwrap_or(false)
+                && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+            if !valid_key {
+                bail!("invalid env variable name {key:?}");
+            }
+            if value.contains('\0') {
+                bail!("env {key} value must not contain NUL");
+            }
+            env_map.insert(key.into(), Value::String(value.into()));
+        }
+        if !env_map.is_empty() {
+            map.insert("env".into(), Value::Object(env_map));
+        }
+    }
+    match config::normalize_description(&field("description")) {
+        Ok(Some(description)) => {
+            map.insert("description".into(), Value::String(description));
+        }
+        Ok(None) => {}
+        Err(e) => bail!("{e}"),
+    }
+    if is_new {
+        tasks.push(Value::Object(map));
+    } else {
+        *tasks.get_mut(index).context("task index out of range")? = Value::Object(map);
+    }
+    save_root_validated(path, &root)
+}
+
+pub fn delete_task(path: &Path, index: usize) -> Result<()> {
+    let text =
+        std::fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?;
+    let mut root: Value = serde_json::from_str(&text)
+        .with_context(|| format!("invalid JSON in {}", path.display()))?;
+    let tasks = root
+        .get_mut("tasks")
+        .and_then(Value::as_array_mut)
+        .context("tasks array missing")?;
+    if index >= tasks.len() {
+        bail!("task index out of range");
+    }
+    tasks.remove(index);
+    if tasks.is_empty() {
+        if let Some(obj) = root.as_object_mut() {
+            obj.remove("tasks");
+        }
+    }
+    save_root_validated(path, &root)
+}
+
+#[derive(Debug, Clone)]
+pub struct SettingsEditor {
+    pub fields: Vec<EditField>,
+    pub selected: usize,
+    pub editing: bool,
+    pub buffer: String,
+    pub error: Option<String>,
+    pub dirty: bool,
+    pub confirm_discard: bool,
+}
+
+pub fn settings_field_help(label: &str) -> &'static str {
+    match label {
+        "detach_key" => "tmux detach key, e.g. C-q or M-x",
+        "timeout" => "graceful stop timeout in seconds",
+        "preview_lines" => "scrollback lines captured per service",
+        "log_dir" => "optional directory for persistent service logs (empty = off)",
+        "log_max_bytes" => "rotate log at this size in bytes (0 = disabled, min 1024)",
+        "log_max_files" => "number of rotated log backups to keep (1-20)",
+        "theme_file" => "optional JSON file mapping named ANSI slots (empty = off)",
+        "notify" => "true or false: desktop / terminal notifications",
+        "default_profile" => "optional default profile name (must be defined in profiles)",
+        _ => "",
+    }
+}
+
+pub fn load_settings_fields(path: &Path) -> Vec<EditField> {
+    let text = std::fs::read_to_string(path).ok();
+    let root: Value = text
+        .as_deref()
+        .and_then(|t| serde_json::from_str(t).ok())
+        .unwrap_or(Value::Null);
+    let obj = root.as_object().cloned().unwrap_or_default();
+    let val = |key: &str, fallback: &str| {
+        obj.get(key)
+            .map(|v| match v {
+                Value::String(s) => s.clone(),
+                other => other.to_string(),
+            })
+            .unwrap_or_else(|| fallback.to_string())
+    };
+    vec![
+        EditField {
+            label: "detach_key",
+            value: val("detach_key", "C-q"),
+        },
+        EditField {
+            label: "timeout",
+            value: val("stop_timeout_secs", "15"),
+        },
+        EditField {
+            label: "preview_lines",
+            value: val("preview_lines", "500"),
+        },
+        EditField {
+            label: "log_dir",
+            value: val("log_dir", ""),
+        },
+        EditField {
+            label: "log_max_bytes",
+            value: val("log_max_bytes", "0"),
+        },
+        EditField {
+            label: "log_max_files",
+            value: val("log_max_files", "3"),
+        },
+        EditField {
+            label: "theme_file",
+            value: val("theme_file", ""),
+        },
+        EditField {
+            label: "notify",
+            value: val("notify", "false"),
+        },
+        EditField {
+            label: "default_profile",
+            value: val("default_profile", ""),
+        },
+    ]
+}
+
+impl SettingsEditor {
+    pub fn commit_buffer(&mut self) {
+        if let Some(field) = self.fields.get_mut(self.selected) {
+            let next = self.buffer.trim().to_string();
+            if field.value != next {
+                self.dirty = true;
+                self.confirm_discard = false;
+            }
+            field.value = next;
+        }
+        self.editing = false;
+        self.error = None;
+    }
+}
+
+pub fn save_settings_fields(path: &Path, fields: &[EditField]) -> Result<()> {
+    let text =
+        std::fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?;
+    let mut root: Value = serde_json::from_str(&text)
+        .with_context(|| format!("invalid JSON in {}", path.display()))?;
+    let obj = root
+        .as_object_mut()
+        .context("config root is not an object")?;
+    let field = |label: &str| -> String {
+        fields
+            .iter()
+            .find(|f| f.label == label)
+            .map(|f| f.value.trim().to_string())
+            .unwrap_or_default()
+    };
+    let detach_key = field("detach_key");
+    if detach_key.is_empty() {
+        bail!("detach_key must not be empty");
+    }
+    obj.insert("detach_key".into(), Value::String(detach_key));
+    for (label, key) in [
+        ("timeout", "stop_timeout_secs"),
+        ("preview_lines", "preview_lines"),
+    ] {
+        let raw = field(label);
+        if raw.is_empty() {
+            obj.remove(key);
+        } else {
+            let parsed: usize = raw
+                .parse()
+                .with_context(|| format!("invalid {label} {raw:?}"))?;
+            if parsed == 0 {
+                bail!("{label} must be greater than zero");
+            }
+            obj.insert(key.into(), Value::from(parsed as u64));
+        }
+    }
+    for (label, key) in [("log_dir", "log_dir"), ("theme_file", "theme_file")] {
+        let raw = field(label);
+        if raw.is_empty() {
+            obj.remove(key);
+        } else {
+            obj.insert(key.into(), Value::String(raw));
+        }
+    }
+    for (label, key) in [
+        ("log_max_bytes", "log_max_bytes"),
+        ("log_max_files", "log_max_files"),
+    ] {
+        let raw = field(label);
+        if raw.is_empty() {
+            obj.remove(key);
+        } else {
+            let parsed: u64 = raw
+                .parse()
+                .with_context(|| format!("invalid {label} {raw:?}"))?;
+            if key == "log_max_bytes" {
+                if parsed != 0
+                    && !(config::MIN_LOG_MAX_BYTES..=config::MAX_LOG_MAX_BYTES).contains(&parsed)
+                {
+                    bail!(
+                        "log_max_bytes must be 0 or {}-{}",
+                        config::MIN_LOG_MAX_BYTES,
+                        config::MAX_LOG_MAX_BYTES
+                    );
+                }
+            } else if !(1..=u64::from(config::MAX_LOG_MAX_FILES)).contains(&parsed) {
+                bail!("log_max_files must be 1-{}", config::MAX_LOG_MAX_FILES);
+            }
+            obj.insert(key.into(), Value::from(parsed));
+        }
+    }
+    obj.insert("notify".into(), Value::Bool(parse_bool(&field("notify"))?));
+    let default_profile = field("default_profile");
+    if default_profile.is_empty() {
+        obj.remove("default_profile");
+    } else {
+        obj.insert("default_profile".into(), Value::String(default_profile));
     }
     save_root_validated(path, &root)
 }
@@ -859,6 +1691,10 @@ mod tests {
                 "port" => field.value = "18080".into(),
                 "url" => field.value = "http://localhost:18080".into(),
                 "shell" => field.value = "sh".into(),
+                "restart" => field.value = "on-failure".into(),
+                "restart_delay_ms" => field.value = "250".into(),
+                "restart_max" => field.value = "3".into(),
+                "restart_reset_secs" => field.value = "45".into(),
                 _ => {}
             }
         }
@@ -878,6 +1714,48 @@ mod tests {
         assert_eq!(svc.port, Some(18080));
         assert_eq!(svc.url.as_deref(), Some("http://localhost:18080"));
         assert_eq!(svc.shell.as_deref(), Some("sh"));
+        assert_eq!(svc.restart, config::RestartPolicy::OnFailure);
+        assert_eq!(svc.restart_delay_ms, 250);
+        assert_eq!(svc.restart_max, 3);
+        assert_eq!(svc.restart_reset_secs, 45);
+
+        // Invalid restart values are rejected without touching the file.
+        let before = fs::read_to_string(&cfg_path).unwrap();
+        for field in &mut fields {
+            if field.label == "restart" {
+                field.value = "always".into();
+            }
+            if field.label == "restart_delay_ms" {
+                field.value = "60001".into();
+            }
+        }
+        assert!(save_fields(&cfg_path, 0, false, &fields).is_err());
+        assert_eq!(fs::read_to_string(&cfg_path).unwrap(), before);
+        for field in &mut fields {
+            if field.label == "restart_delay_ms" {
+                field.value = "0".into();
+            }
+            if field.label == "restart_max" {
+                field.value = "0".into();
+            }
+            if field.label == "restart_reset_secs" {
+                field.value = "0".into();
+            }
+        }
+        assert!(save_fields(&cfg_path, 0, false, &fields).is_err());
+        assert_eq!(fs::read_to_string(&cfg_path).unwrap(), before);
+        for field in &mut fields {
+            if field.label == "restart_max" {
+                field.value = "5".into();
+            }
+            if field.label == "restart_reset_secs" {
+                field.value = "45".into();
+            }
+        }
+        save_fields(&cfg_path, 0, false, &fields).unwrap();
+        let saved = config::load(&cfg_path).unwrap();
+        assert_eq!(saved.services[0].restart, config::RestartPolicy::Always);
+        assert_eq!(saved.services[0].restart_delay_ms, 0);
 
         // Invalid value leaves the file untouched.
         let before = fs::read_to_string(&cfg_path).unwrap();
@@ -1102,6 +1980,305 @@ mod tests {
         let raw = fs::read_to_string(&cfg_path).unwrap();
         assert!(raw.contains("\"quit\": \"Q\""), "{raw}");
         assert!(raw.contains("\"groups\""), "{raw}");
+        let _ = fs::remove_dir_all(&d);
+    }
+    #[test]
+    fn saves_and_validates_readiness_fields() {
+        let d = tmpdir("readiness");
+        fs::create_dir_all(d.join("svc")).unwrap();
+        let cfg_path = d.join("tux.json");
+        fs::write(
+            &cfg_path,
+            r#"{"session":"demo","services":[{"name":"a","cwd":"./svc","cmd":"sleep 30"},{"name":"b","cwd":"./svc","cmd":"sleep 30"}]}"#,
+        )
+        .unwrap();
+        let cfg = config::load(&cfg_path).unwrap();
+        let mut fields = load_fields(&cfg_path, 0, &cfg.services[0]);
+        let labels: Vec<&str> = fields.iter().map(|f| f.label).collect();
+        assert!(labels.contains(&"health_path"));
+        assert!(labels.contains(&"health_timeout_ms"));
+        assert!(labels.contains(&"health_expect"));
+        assert!(labels.contains(&"wait_for_ready"));
+        assert!(labels.contains(&"ready_timeout_secs"));
+        for field in &mut fields {
+            match field.label {
+                "port" => field.value = "8080".into(),
+                "health_path" => field.value = "/healthz".into(),
+                "health_timeout_ms" => field.value = "1200".into(),
+                "health_expect" => field.value = "status=ok".into(),
+                "wait_for_ready" => field.value = "true".into(),
+                "ready_timeout_secs" => field.value = "45".into(),
+                _ => {}
+            }
+        }
+        save_fields(&cfg_path, 0, false, &fields).unwrap();
+        let saved = config::load(&cfg_path).unwrap();
+        assert_eq!(saved.services[0].health_path.as_deref(), Some("/healthz"));
+        assert_eq!(saved.services[0].health_timeout_ms, 1200);
+        assert_eq!(
+            saved.services[0].health_expect.as_deref(),
+            Some("status=ok")
+        );
+        assert!(saved.services[0].wait_for_ready);
+        assert_eq!(saved.services[0].ready_timeout_secs, 45);
+
+        let before = fs::read_to_string(&cfg_path).unwrap();
+        for (label, bad) in [
+            ("health_path", "healthz"),
+            ("health_path", "/has space"),
+            ("health_timeout_ms", "49"),
+            ("health_timeout_ms", "30001"),
+            ("health_timeout_ms", "nope"),
+            ("wait_for_ready", "maybe"),
+            ("ready_timeout_secs", "0"),
+            ("ready_timeout_secs", "601"),
+        ] {
+            let mut bad_fields = fields.clone();
+            for field in &mut bad_fields {
+                if field.label == label {
+                    field.value = bad.into();
+                }
+            }
+            assert!(
+                save_fields(&cfg_path, 0, false, &bad_fields).is_err(),
+                "{label}={bad} should fail"
+            );
+            assert_eq!(fs::read_to_string(&cfg_path).unwrap(), before);
+        }
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn task_fields_roundtrip_timeout() {
+        let d = tmpdir("task-timeout");
+        let cfg_path = d.join("tux.json");
+        fs::write(
+            &cfg_path,
+            r#"{"session":"demo","tasks":[{"name":"slow","cmd":"sleep 30"}],"services":[{"name":"a","cmd":"sleep 30"}]}"#,
+        )
+        .unwrap();
+        let cfg = config::load(&cfg_path).unwrap();
+        let mut fields = load_task_fields(&cfg_path, 0, &cfg.tasks[0]);
+        assert!(fields.iter().any(|f| f.label == "timeout_secs"));
+        for field in &mut fields {
+            if field.label == "timeout_secs" {
+                field.value = "12".into();
+            }
+        }
+        save_task_fields(&cfg_path, 0, false, &fields).unwrap();
+        let saved = config::load(&cfg_path).unwrap();
+        assert_eq!(saved.tasks[0].timeout_secs, Some(12));
+        let before = fs::read_to_string(&cfg_path).unwrap();
+        for bad in ["0", "86401", "nope"] {
+            let mut bad_fields = fields.clone();
+            for field in &mut bad_fields {
+                if field.label == "timeout_secs" {
+                    field.value = bad.into();
+                }
+            }
+            assert!(save_task_fields(&cfg_path, 0, false, &bad_fields).is_err());
+            assert_eq!(fs::read_to_string(&cfg_path).unwrap(), before);
+        }
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn task_fields_roundtrip_env_and_retries() {
+        let d = tmpdir("task-env-retries");
+        let cfg_path = d.join("tux.json");
+        fs::write(
+            &cfg_path,
+            r#"{"session":"demo","tasks":[{"name":"t","cmd":"true"}],"services":[{"name":"a","cmd":"sleep 30"}]}"#,
+        )
+        .unwrap();
+        let cfg = config::load(&cfg_path).unwrap();
+        let mut fields = load_task_fields(&cfg_path, 0, &cfg.tasks[0]);
+        assert!(fields.iter().any(|f| f.label == "retries"));
+        assert!(fields.iter().any(|f| f.label == "env"));
+        for field in &mut fields {
+            if field.label == "retries" {
+                field.value = "2".into();
+            }
+            if field.label == "env" {
+                field.value = "MODE=fast, GREETING=hi".into();
+            }
+        }
+        save_task_fields(&cfg_path, 0, false, &fields).unwrap();
+        let saved = config::load(&cfg_path).unwrap();
+        assert_eq!(saved.tasks[0].retries, 2);
+        assert_eq!(
+            saved.tasks[0].env,
+            vec![
+                ("GREETING".to_string(), "hi".to_string()),
+                ("MODE".to_string(), "fast".to_string())
+            ]
+        );
+        let reloaded = load_task_fields(&cfg_path, 0, &saved.tasks[0]);
+        assert!(reloaded
+            .iter()
+            .any(|f| f.label == "env" && f.value.contains("GREETING=hi")));
+        let before = fs::read_to_string(&cfg_path).unwrap();
+        for (label, bad) in [
+            ("retries", "11"),
+            ("retries", "nope"),
+            ("env", "NOEQUALS"),
+            ("env", "1BAD=x"),
+        ] {
+            let mut bad_fields = fields.clone();
+            for field in &mut bad_fields {
+                if field.label == label {
+                    field.value = bad.into();
+                }
+            }
+            assert!(save_task_fields(&cfg_path, 0, false, &bad_fields).is_err());
+            assert_eq!(fs::read_to_string(&cfg_path).unwrap(), before);
+        }
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn service_and_task_fields_roundtrip_description() {
+        let d = tmpdir("desc-editor");
+        let cfg_path = d.join("tux.json");
+        fs::write(
+            &cfg_path,
+            r#"{"session":"demo","tasks":[{"name":"t","cmd":"true"}],"services":[{"name":"a","cmd":"sleep 30"}]}"#,
+        )
+        .unwrap();
+        let cfg = config::load(&cfg_path).unwrap();
+        let mut fields = load_fields(&cfg_path, 0, &cfg.services[0]);
+        assert!(fields.iter().any(|f| f.label == "description"));
+        assert!(field_help("description").contains("160"));
+        for field in &mut fields {
+            if field.label == "description" {
+                field.value = "  API service  ".into();
+            }
+        }
+        save_fields(&cfg_path, 0, false, &fields).unwrap();
+        let saved = config::load(&cfg_path).unwrap();
+        assert_eq!(
+            saved.services[0].description.as_deref(),
+            Some("API service")
+        );
+
+        let mut task_fields = load_task_fields(&cfg_path, 0, &saved.tasks[0]);
+        assert!(task_fields.iter().any(|f| f.label == "description"));
+        assert!(task_field_help("description").contains("160"));
+        for field in &mut task_fields {
+            if field.label == "description" {
+                field.value = "Run migrations".into();
+            }
+        }
+        save_task_fields(&cfg_path, 0, false, &task_fields).unwrap();
+        let saved = config::load(&cfg_path).unwrap();
+        assert_eq!(
+            saved.tasks[0].description.as_deref(),
+            Some("Run migrations")
+        );
+
+        let before = fs::read_to_string(&cfg_path).unwrap();
+        let long = "x".repeat(config::MAX_DESCRIPTION_CHARS + 1);
+        for bad in [long.as_str(), "bad\ndesc"] {
+            let mut bad_fields = fields.clone();
+            for field in &mut bad_fields {
+                if field.label == "description" {
+                    field.value = bad.into();
+                }
+            }
+            assert!(save_fields(&cfg_path, 0, false, &bad_fields).is_err());
+            assert_eq!(fs::read_to_string(&cfg_path).unwrap(), before);
+            let mut bad_task_fields = task_fields.clone();
+            for field in &mut bad_task_fields {
+                if field.label == "description" {
+                    field.value = bad.into();
+                }
+            }
+            assert!(save_task_fields(&cfg_path, 0, false, &bad_task_fields).is_err());
+            assert_eq!(fs::read_to_string(&cfg_path).unwrap(), before);
+        }
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn settings_editor_roundtrips_default_profile() {
+        let d = tmpdir("default-profile");
+        let cfg_path = d.join("tux.json");
+        fs::write(
+            &cfg_path,
+            r#"{"session":"demo","profiles":{"dev":["a"],"ops":["a"]},"services":[{"name":"a","cmd":"sleep 30"}]}"#,
+        )
+        .unwrap();
+        let mut fields = load_settings_fields(&cfg_path);
+        assert!(fields.iter().any(|f| f.label == "default_profile"));
+        assert!(settings_field_help("default_profile").contains("profile"));
+        for field in &mut fields {
+            if field.label == "default_profile" {
+                field.value = "dev".into();
+            }
+        }
+        save_settings_fields(&cfg_path, &fields).unwrap();
+        let saved = config::load(&cfg_path).unwrap();
+        assert_eq!(saved.default_profile.as_deref(), Some("dev"));
+
+        let before = fs::read_to_string(&cfg_path).unwrap();
+        let mut bad_fields = fields.clone();
+        for field in &mut bad_fields {
+            if field.label == "default_profile" {
+                field.value = "missing".into();
+            }
+        }
+        assert!(save_settings_fields(&cfg_path, &bad_fields).is_err());
+        assert_eq!(fs::read_to_string(&cfg_path).unwrap(), before);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn settings_editor_roundtrips_log_rotation_fields() {
+        let d = tmpdir("logrot-settings");
+        let cfg_path = d.join("tux.json");
+        fs::write(
+            &cfg_path,
+            r#"{"session":"demo","services":[{"name":"a","cmd":"sleep 30"}]}"#,
+        )
+        .unwrap();
+        let mut fields = load_settings_fields(&cfg_path);
+        let labels: Vec<&str> = fields.iter().map(|f| f.label).collect();
+        assert!(labels.contains(&"log_max_bytes"));
+        assert!(labels.contains(&"log_max_files"));
+        assert!(settings_field_help("log_max_bytes").contains("rotate"));
+        assert!(settings_field_help("log_max_files").contains("backups"));
+        for field in &mut fields {
+            match field.label {
+                "log_max_bytes" => field.value = "4096".into(),
+                "log_max_files" => field.value = "5".into(),
+                _ => {}
+            }
+        }
+        save_settings_fields(&cfg_path, &fields).unwrap();
+        let saved = config::load(&cfg_path).unwrap();
+        assert_eq!(saved.log_max_bytes, 4096);
+        assert_eq!(saved.log_max_files, 5);
+
+        let before = fs::read_to_string(&cfg_path).unwrap();
+        for (label, bad) in [
+            ("log_max_bytes", "500"),
+            ("log_max_bytes", "1000000001"),
+            ("log_max_files", "0"),
+            ("log_max_files", "21"),
+            ("log_max_files", "many"),
+        ] {
+            let mut bad_fields = fields.clone();
+            for field in &mut bad_fields {
+                if field.label == label {
+                    field.value = bad.into();
+                }
+            }
+            assert!(
+                save_settings_fields(&cfg_path, &bad_fields).is_err(),
+                "{label}={bad} should fail"
+            );
+            assert_eq!(fs::read_to_string(&cfg_path).unwrap(), before);
+        }
         let _ = fs::remove_dir_all(&d);
     }
 }

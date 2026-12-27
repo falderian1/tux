@@ -14,7 +14,7 @@ expression: text
 "│ 03 ✕ gamma            [gone] ││ │ line 02                                                                          │ │"
 "│                              ││ │ line 03                                                                          │ │"
 "│           ╔ workspaces ═══════════════════════════════════════════════════════════════════════ Esc close ╗         │ │"
-"│           ║ select a tux config · Enter open · j/k move                                                  ║         │ │"
+"│           ║ select a tux config · Enter open · Del remove · type to filter                               ║         │ │"
 "│           ║                                                                                              ║         │ │"
 "│           ║  1  /work/alpha/tux.json  alpha · 2 services                                                 ║         │ │"
 "│           ║  2  /work/beta/tux.json  beta · 4 services                                                   ║         │ │"

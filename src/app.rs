@@ -4,7 +4,7 @@ use crate::editor::{self, EnvEditor, ServiceEditor};
 use crate::external_editor::{
     self, EditFailure, EditOutcome, EditRequest, EditTarget, EnvRollback,
 };
-use crate::poller::{PollCmd, PollMsg};
+use crate::poller::{HealthTarget, PollCmd, PollMsg};
 use crate::snapshot;
 use crate::state::{
     advance, appended_lines, clamp_scroll, max_scroll, restart_key, scroll_down, scroll_home,
@@ -168,6 +168,47 @@ impl LogSelection {
     }
 }
 
+pub const RESTART_STABLE_AFTER: Duration = Duration::from_secs(30);
+
+pub fn restart_backoff_ms(base_ms: u64, attempt: u32) -> u64 {
+    if base_ms == 0 {
+        return 0;
+    }
+    let shift = attempt.saturating_sub(1).min(60);
+    base_ms
+        .saturating_mul(1u64 << shift)
+        .min(crate::config::MAX_RESTART_DELAY_MS)
+}
+
+fn should_auto_restart(
+    policy: crate::config::RestartPolicy,
+    old_state: &ServiceState,
+    new_state: &ServiceState,
+) -> bool {
+    use crate::config::RestartPolicy;
+    match policy {
+        RestartPolicy::No => false,
+        RestartPolicy::OnFailure => {
+            matches!(new_state, ServiceState::Crashed(_))
+                && !matches!(old_state, ServiceState::Crashed(_))
+        }
+        RestartPolicy::Always => {
+            (matches!(new_state, ServiceState::Crashed(_))
+                && !matches!(old_state, ServiceState::Crashed(_)))
+                || (matches!(old_state, ServiceState::Running(_))
+                    && matches!(new_state, ServiceState::Idle))
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct PendingStart {
+    pub service: String,
+    pub waiting_on: String,
+    pub deadline: Instant,
+    pub seen_running: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct Service {
     pub cfg: crate::config::ServiceCfg,
@@ -181,6 +222,9 @@ pub struct Service {
     pub port_ready: Option<bool>,
     pub last_command: String,
     pub unseen: usize,
+    pub restart_attempts: u32,
+    pub restart_pending: Option<Instant>,
+    pub running_since: Option<Instant>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -216,6 +260,69 @@ pub struct GlobalHit {
 pub struct KeymapEditor {
     pub selected: usize,
     pub capturing: bool,
+    pub query: String,
+    pub filter_editing: bool,
+}
+
+impl KeymapEditor {
+    pub fn visible_actions(&self) -> Vec<usize> {
+        let q = self.query.trim().to_lowercase();
+        crate::config::KEYMAP_ACTIONS
+            .iter()
+            .enumerate()
+            .filter_map(|(i, action)| {
+                let scope = crate::config::key_scope(action);
+                let scope_label = match scope {
+                    crate::config::KeyScope::Global => "global",
+                    crate::config::KeyScope::Editor => "editor",
+                    crate::config::KeyScope::Env => "env",
+                };
+                if q.is_empty() || action.to_lowercase().contains(&q) || scope_label.contains(&q) {
+                    Some(i)
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ProfilePicker {
+    pub names: Vec<String>,
+    pub selected: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MessageLevel {
+    Error,
+    Warn,
+    Info,
+}
+
+#[derive(Debug, Clone)]
+pub struct MessageMeta {
+    pub source: String,
+    pub level: MessageLevel,
+    pub at: Instant,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum TaskStatus {
+    Running,
+    Exited(i32),
+    Failed(String),
+    Cancelled,
+}
+
+#[derive(Debug, Clone)]
+pub struct TaskRun {
+    pub name: String,
+    pub cmd: String,
+    pub status: TaskStatus,
+    pub exit_code: Option<i32>,
+    pub output: Vec<String>,
+    pub started: Instant,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -227,6 +334,8 @@ pub enum Focus {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PaletteAction {
     StartAll,
+    StartDeps,
+    StopDependents,
     RestartAll,
     StopAll,
     KillAll,
@@ -253,9 +362,24 @@ pub enum PaletteAction {
     RebindKeys,
     ToggleSplit,
     ShowOverview,
+    ShowGraph,
     MoveServiceUp,
     MoveServiceDown,
     ToggleCollapse,
+    DeleteService,
+    DuplicateService,
+    ProfilePicker,
+    TaskManager,
+    SettingsEditor,
+    ToggleWrap,
+    FilterLogs,
+    PanLeft,
+    PanRight,
+    SplitNext,
+    CopyLogPath,
+    CopyServiceName,
+    CopyServiceCommand,
+    CopyServiceCwd,
     RunTask(String),
 }
 
@@ -280,6 +404,16 @@ fn base_palette_actions() -> Vec<PaletteItem> {
             "start all services",
             "start every idle / crashed / missing service",
             PaletteAction::StartAll,
+        ),
+        palette_item(
+            "start selected + dependencies",
+            "start transitive dependencies first, then selected (A)",
+            PaletteAction::StartDeps,
+        ),
+        palette_item(
+            "stop selected + dependents",
+            "stop transitive dependents first, then selected (D)",
+            PaletteAction::StopDependents,
         ),
         palette_item(
             "restart all services",
@@ -397,6 +531,11 @@ fn base_palette_actions() -> Vec<PaletteItem> {
             PaletteAction::ShowOverview,
         ),
         palette_item(
+            "dependency graph",
+            "topology view with readiness, ports and groups (G)",
+            PaletteAction::ShowGraph,
+        ),
+        palette_item(
             "move service up",
             "reorder the selected service and save tux.json ([)",
             PaletteAction::MoveServiceUp,
@@ -411,6 +550,76 @@ fn base_palette_actions() -> Vec<PaletteItem> {
             "fold or unfold the selected service group (c)",
             PaletteAction::ToggleCollapse,
         ),
+        palette_item(
+            "delete selected service",
+            "remove a service from tux.json (asks to confirm)",
+            PaletteAction::DeleteService,
+        ),
+        palette_item(
+            "duplicate selected service",
+            "copy a service entry and write tux.json",
+            PaletteAction::DuplicateService,
+        ),
+        palette_item(
+            "switch profile",
+            "pick a configured service profile (P)",
+            PaletteAction::ProfilePicker,
+        ),
+        palette_item(
+            "task manager",
+            "run, edit and inspect configured tasks (T)",
+            PaletteAction::TaskManager,
+        ),
+        palette_item(
+            "settings",
+            "edit top-level tux.json options (,)",
+            PaletteAction::SettingsEditor,
+        ),
+        palette_item(
+            "toggle line wrap",
+            "wrap long log lines instead of clipping them (~)",
+            PaletteAction::ToggleWrap,
+        ),
+        palette_item(
+            "filter output lines",
+            "show only matching output lines (f)",
+            PaletteAction::FilterLogs,
+        ),
+        palette_item(
+            "pan output left",
+            "scroll long lines left and right ({ / })",
+            PaletteAction::PanLeft,
+        ),
+        palette_item(
+            "pan output right",
+            "scroll long lines right (})",
+            PaletteAction::PanRight,
+        ),
+        palette_item(
+            "split: next service",
+            "choose the service shown beside the selected one (|)",
+            PaletteAction::SplitNext,
+        ),
+        palette_item(
+            "copy log file path",
+            "copy the configured persistent log path for the selected service",
+            PaletteAction::CopyLogPath,
+        ),
+        palette_item(
+            "copy service name",
+            "copy the selected service name to the clipboard",
+            PaletteAction::CopyServiceName,
+        ),
+        palette_item(
+            "copy service command",
+            "copy the selected service shell command to the clipboard",
+            PaletteAction::CopyServiceCommand,
+        ),
+        palette_item(
+            "copy service cwd",
+            "copy the selected service working directory to the clipboard",
+            PaletteAction::CopyServiceCwd,
+        ),
     ]
 }
 
@@ -418,6 +627,27 @@ fn base_palette_actions() -> Vec<PaletteItem> {
 pub struct WorkspacePicker {
     pub entries: Vec<WorkspaceEntry>,
     pub selected: usize,
+    pub query: String,
+}
+
+impl WorkspacePicker {
+    pub fn visible_indices(&self) -> Vec<usize> {
+        let q = self.query.trim().to_lowercase();
+        self.entries
+            .iter()
+            .enumerate()
+            .filter_map(|(i, e)| {
+                if q.is_empty()
+                    || e.path.to_string_lossy().to_lowercase().contains(&q)
+                    || e.session.to_lowercase().contains(&q)
+                {
+                    Some(i)
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
 }
 
 pub struct App {
@@ -454,28 +684,55 @@ pub struct App {
     pub copy_request: Option<String>,
     pub workspace_picker: Option<WorkspacePicker>,
     pub workspace_request: Option<PathBuf>,
+    pub profile_picker: Option<ProfilePicker>,
+    pub profiles: std::collections::BTreeMap<String, Vec<String>>,
+    pub settings_editor: Option<crate::editor::SettingsEditor>,
+    pub task_manager_open: bool,
+    pub task_manager_selected: usize,
+    pub task_editor: Option<crate::editor::TaskEditor>,
+    pub task_delete_confirm: Option<String>,
+    pub task_runs: Vec<TaskRun>,
+    pub task_cancel_request: Option<String>,
+    pub task_scroll: usize,
     pub config_path: PathBuf,
     pub tasks: Vec<TaskCfg>,
     pub log_dir: Option<PathBuf>,
+    pub log_max_bytes: u64,
+    pub log_max_files: u32,
     pub interactive: bool,
     pub term_size: (u16, u16),
     pub status_msg: Option<(String, Instant)>,
     queued_msgs: Vec<String>,
     pub msg_history: Vec<String>,
+    pub msg_meta: Vec<MessageMeta>,
+    pub messages_filter: String,
+    pub messages_editing: bool,
     pub status_pinned: bool,
     pub messages_open: bool,
     pub messages_scroll: usize,
     pub details_open: bool,
     pub details_scroll: usize,
     pub zoom: bool,
+    pub wrap_logs: bool,
+    pub hscroll: usize,
+    pub log_filter_query: String,
+    pub log_filter_editing: bool,
     pub theme_picker: Option<usize>,
     theme_before_picker: Option<Theme>,
     pub theme_override: bool,
     pub pending_bulk: Option<PendingBulk>,
+    pub pending_starts: Vec<PendingStart>,
     pub global_search: Option<GlobalSearch>,
     pub keymap_editor: Option<KeymapEditor>,
+    pub help_context: Option<String>,
     pub split: bool,
+    pub split_neighbor: Option<usize>,
+    pub split_focus_right: bool,
     pub overview: Option<usize>,
+    pub overview_filter: usize,
+    pub overview_sort: usize,
+    pub graph_open: bool,
+    pub graph_selected: usize,
     pub collapsed_groups: BTreeSet<String>,
     pub severity: Vec<SeverityRule>,
     pub theme_overrides: ThemeOverrides,
@@ -535,6 +792,9 @@ impl App {
                 port_ready: None,
                 last_command: String::new(),
                 unseen: 0,
+                restart_attempts: 0,
+                restart_pending: None,
+                running_since: None,
             })
             .collect();
         let mut app = Self {
@@ -572,27 +832,54 @@ impl App {
             copy_request: None,
             workspace_picker: None,
             workspace_request: None,
+            profile_picker: None,
+            profiles: cfg.profiles.clone(),
+            settings_editor: None,
+            task_manager_open: false,
+            task_manager_selected: 0,
+            task_editor: None,
+            task_delete_confirm: None,
+            task_runs: Vec::new(),
+            task_cancel_request: None,
+            task_scroll: 0,
             config_path: cfg.path.clone(),
             log_dir: cfg.log_dir.clone(),
+            log_max_bytes: cfg.log_max_bytes,
+            log_max_files: cfg.log_max_files,
             interactive: false,
             term_size: (0, 0),
             status_msg: initial_msg.map(|m| (m, Instant::now())),
             queued_msgs: Vec::new(),
             msg_history: Vec::new(),
+            msg_meta: Vec::new(),
+            messages_filter: String::new(),
+            messages_editing: false,
             status_pinned: false,
             messages_open: false,
             messages_scroll: 0,
             details_open: false,
             details_scroll: 0,
             zoom: false,
+            wrap_logs: false,
+            hscroll: 0,
+            log_filter_query: String::new(),
+            log_filter_editing: false,
             theme_picker: None,
             theme_before_picker: None,
             theme_override: false,
             pending_bulk: None,
+            pending_starts: Vec::new(),
             global_search: None,
             keymap_editor: None,
+            help_context: None,
             split: false,
+            split_neighbor: None,
+            split_focus_right: false,
             overview: None,
+            overview_filter: 0,
+            overview_sort: 0,
+            graph_open: false,
+            graph_selected: 0,
             collapsed_groups: BTreeSet::new(),
             severity: cfg.severity.clone(),
             theme_overrides: cfg.theme_overrides.clone(),
@@ -616,15 +903,23 @@ impl App {
     }
 
     fn send_health_config(&self, force: bool) {
-        let ports: Vec<(String, u16)> = self
+        let targets: Vec<HealthTarget> = self
             .services
             .iter()
-            .filter_map(|s| s.cfg.port.map(|port| (s.cfg.name.clone(), port)))
+            .filter_map(|s| {
+                s.cfg.port.map(|port| HealthTarget {
+                    service: s.cfg.name.clone(),
+                    port,
+                    path: s.cfg.health_path.clone(),
+                    timeout_ms: s.cfg.health_timeout_ms,
+                    expect: s.cfg.health_expect.clone(),
+                })
+            })
             .collect();
-        if ports.is_empty() && !force {
+        if targets.is_empty() && !force {
             return;
         }
-        let _ = self.tx.send(PollCmd::HealthConfig(ports));
+        let _ = self.tx.send(PollCmd::HealthConfig(targets));
     }
 
     fn snapshot_state(&self) -> snapshot::Snapshot {
@@ -653,6 +948,21 @@ impl App {
             theme: self.theme.label().to_string(),
             zoom: self.zoom,
             split: self.split,
+            profile: self.active_profile.clone().unwrap_or_default(),
+            wrap: self.wrap_logs,
+            split_neighbor: self
+                .split_neighbor
+                .and_then(|idx| self.services.get(idx))
+                .map(|s| s.cfg.name.clone())
+                .unwrap_or_default(),
+            overview_filter: self.overview_filter,
+            overview_sort: self.overview_sort,
+            task_selected: self
+                .tasks
+                .get(self.task_manager_selected)
+                .map(|t| t.name.clone())
+                .unwrap_or_default(),
+            log_filter: self.log_filter_query.clone(),
         }
     }
 
@@ -666,6 +976,13 @@ impl App {
     }
 
     fn apply_snapshot(&mut self, snap: &snapshot::Snapshot) {
+        self.active_profile = if snap.profile.is_empty() {
+            None
+        } else if self.profiles.contains_key(&snap.profile) {
+            Some(snap.profile.clone())
+        } else {
+            None
+        };
         if let Some(idx) = self
             .services
             .iter()
@@ -675,6 +992,25 @@ impl App {
         }
         self.zoom = snap.zoom;
         self.split = snap.split && self.services.len() >= 2;
+        self.split_neighbor = if self.split && !snap.split_neighbor.is_empty() {
+            self.services
+                .iter()
+                .position(|s| s.cfg.name == snap.split_neighbor)
+                .filter(|&idx| idx != self.selected)
+        } else {
+            None
+        };
+        self.wrap_logs = snap.wrap;
+        if self.wrap_logs {
+            self.hscroll = 0;
+        }
+        self.overview_filter = snap.overview_filter % 4;
+        self.overview_sort = snap.overview_sort % 3;
+        if let Some(idx) = self.tasks.iter().position(|t| t.name == snap.task_selected) {
+            self.task_manager_selected = idx;
+        }
+        self.log_filter_query = snap.log_filter.clone();
+        self.log_filter_editing = false;
         self.focus = if self.zoom || snap.focus == "preview" {
             Focus::Preview
         } else {
@@ -760,11 +1096,45 @@ impl App {
         &self.services[self.selected]
     }
 
+    pub fn message_meta_len(&self) -> usize {
+        self.msg_meta.len()
+    }
+
     fn record_msg(&mut self, msg: &str) {
         if self.msg_history.last().map(String::as_str) != Some(msg) {
             self.msg_history.push(msg.to_string());
+            let source = self
+                .services
+                .iter()
+                .map(|s| s.cfg.name.as_str())
+                .find(|name| {
+                    msg.starts_with(&format!("{name}:")) || msg.starts_with(&format!("{name} "))
+                })
+                .unwrap_or("tux")
+                .to_string();
+            let lower = msg.to_ascii_lowercase();
+            let level = if Self::looks_like_error(msg) {
+                MessageLevel::Error
+            } else if lower.contains("cancel")
+                || lower.contains("slow")
+                || lower.contains("waiting")
+                || lower.contains("blocked")
+                || lower.contains("unsaved")
+            {
+                MessageLevel::Warn
+            } else {
+                MessageLevel::Info
+            };
+            self.msg_meta.push(MessageMeta {
+                source,
+                level,
+                at: Instant::now(),
+            });
             if self.msg_history.len() > 100 {
                 self.msg_history.remove(0);
+                if !self.msg_meta.is_empty() {
+                    self.msg_meta.remove(0);
+                }
             }
         }
     }
@@ -848,6 +1218,9 @@ impl App {
             return;
         }
         self.selected = idx;
+        self.hscroll = 0;
+        self.split_focus_right = false;
+        self.split_neighbor = None;
         self.services[idx].unseen = 0;
         if !self.collapsed_groups.is_empty() {
             let group = self.services[idx]
@@ -898,8 +1271,18 @@ impl App {
             return;
         }
         self.split = !self.split;
+        self.split_focus_right = false;
         if self.split {
             self.focus = Focus::Preview;
+            if self.split_neighbor == Some(self.selected)
+                || self
+                    .split_neighbor
+                    .is_some_and(|i| i >= self.services.len())
+            {
+                self.split_neighbor = None;
+            }
+        } else {
+            self.split_neighbor = None;
         }
         self.apply_preview_layout();
         self.set_msg(if self.split {
@@ -911,41 +1294,1044 @@ impl App {
     }
 
     pub fn open_overview(&mut self) {
-        self.overview = Some(self.selected);
+        let visible = self.overview_indices();
+        let sel = if visible.contains(&self.selected) {
+            self.selected
+        } else {
+            visible.first().copied().unwrap_or(self.selected)
+        };
+        self.overview = Some(sel);
         self.dirty = true;
     }
 
-    fn handle_overview_key(&mut self, key: KeyEvent, ctrl: bool, alt: bool) {
+    /// Dependency-first service indices, stable by config order.
+    pub fn graph_order(&self) -> Vec<usize> {
+        let cfgs: Vec<crate::config::ServiceCfg> =
+            self.services.iter().map(|s| s.cfg.clone()).collect();
+        crate::config::service_topological_order(&cfgs)
+            .unwrap_or_else(|_| cfgs.iter().collect())
+            .into_iter()
+            .filter_map(|svc| self.services.iter().position(|s| s.cfg.name == svc.name))
+            .collect()
+    }
+
+    /// Graph rows as (service index, dependency depth), roots first.
+    pub fn graph_rows(&self) -> Vec<(usize, usize)> {
+        let mut depths: HashMap<String, usize> = HashMap::new();
+        let mut rows = Vec::new();
+        for idx in self.graph_order() {
+            let svc = &self.services[idx];
+            let depth = svc
+                .cfg
+                .depends_on
+                .iter()
+                .filter_map(|dep| depths.get(dep))
+                .max()
+                .map(|d| d + 1)
+                .unwrap_or(0);
+            depths.insert(svc.cfg.name.clone(), depth);
+            rows.push((idx, depth));
+        }
+        rows
+    }
+
+    pub fn open_graph(&mut self) {
+        let order = self.graph_order();
+        self.graph_selected = order.iter().position(|&i| i == self.selected).unwrap_or(0);
+        self.graph_open = true;
+        self.dirty = true;
+    }
+
+    fn handle_graph_key(&mut self, key: KeyEvent, ctrl: bool, alt: bool) {
         if ctrl || alt {
             return;
         }
-        let Some(mut sel) = self.overview else {
-            return;
-        };
-        let n = self.services.len();
-        if n == 0 {
-            self.overview = None;
+        let last = self.graph_order().len().saturating_sub(1);
+        if matches!(key.code, KeyCode::Esc | KeyCode::Char('q'))
+            || self.bound("graph", key.code, ctrl, alt)
+        {
+            self.graph_open = false;
             return;
         }
-        let cols = if self.term_size.0 >= 120 { 2 } else { 1 };
         match key.code {
-            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('g') => self.overview = None,
-            KeyCode::Up | KeyCode::Char('k') => sel = sel.saturating_sub(cols),
-            KeyCode::Down | KeyCode::Char('j') => sel = (sel + cols).min(n - 1),
-            KeyCode::Left | KeyCode::Char('h') => sel = sel.saturating_sub(1),
-            KeyCode::Right | KeyCode::Char('l') => sel = (sel + 1).min(n - 1),
-            KeyCode::Home => sel = 0,
-            KeyCode::End => sel = n - 1,
+            KeyCode::Char('j') | KeyCode::Down => {
+                self.graph_selected = (self.graph_selected + 1).min(last);
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                self.graph_selected = self.graph_selected.saturating_sub(1);
+            }
+            KeyCode::PageDown => {
+                self.graph_selected = (self.graph_selected + 8).min(last);
+            }
+            KeyCode::PageUp => {
+                self.graph_selected = self.graph_selected.saturating_sub(8);
+            }
+            KeyCode::Home => self.graph_selected = 0,
+            KeyCode::End => self.graph_selected = last,
             KeyCode::Enter => {
-                self.overview = None;
-                self.select(sel);
+                if let Some(idx) = self.graph_order().get(self.graph_selected).copied() {
+                    self.selected = idx;
+                    self.focus = Focus::Sidebar;
+                    self.split_focus_right = false;
+                }
+                self.graph_open = false;
             }
             _ => {}
         }
-        if self.overview.is_some() {
-            self.overview = Some(sel);
+    }
+
+    fn handle_overview_key(&mut self, key: KeyEvent, ctrl: bool, alt: bool, now: Instant) {
+        if ctrl || alt {
+            return;
+        }
+        let Some(sel) = self.overview else {
+            return;
+        };
+        let visible = self.overview_indices();
+        if visible.is_empty() {
+            if matches!(
+                key.code,
+                KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('g')
+            ) {
+                self.overview = None;
+            }
+            return;
+        }
+        let cols = crate::ui::overview_columns(self.term_size.0);
+        let mut pos = visible.iter().position(|&i| i == sel).unwrap_or(0);
+        let mut activate = false;
+        let mut open_details = false;
+        let mut changed_filter = false;
+        let mut changed_sort = false;
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('g') => self.overview = None,
+            KeyCode::Up | KeyCode::Char('k') => pos = pos.saturating_sub(cols),
+            KeyCode::Down | KeyCode::Char('j') => pos = (pos + cols).min(visible.len() - 1),
+            KeyCode::Left | KeyCode::Char('h') => pos = pos.saturating_sub(1),
+            KeyCode::Right | KeyCode::Char('l') => pos = (pos + 1).min(visible.len() - 1),
+            KeyCode::Home => pos = 0,
+            KeyCode::End => pos = visible.len() - 1,
+            KeyCode::Enter => {
+                activate = true;
+            }
+            KeyCode::Char('i') => {
+                open_details = true;
+            }
+            KeyCode::Char('f') => {
+                self.overview_filter = (self.overview_filter + 1) % 4;
+                changed_filter = true;
+            }
+            KeyCode::Char('o') => {
+                self.overview_sort = (self.overview_sort + 1) % 3;
+                changed_sort = true;
+            }
+            KeyCode::Char('s') => {
+                let idx = visible[pos];
+                match start_key(&self.services[idx].state) {
+                    Ok(actions) => {
+                        for a in actions {
+                            if matches!(a, Action::Start) {
+                                self.start_service(idx);
+                            }
+                        }
+                    }
+                    Err(msg) => self.set_msg(msg),
+                }
+            }
+            KeyCode::Char('x') => {
+                let idx = visible[pos];
+                match stop_key(&self.services[idx].state, self.services[idx].op, now) {
+                    Ok((op, actions)) => {
+                        self.services[idx].op = op;
+                        for a in actions {
+                            if matches!(a, Action::SendCtrlC) {
+                                self.send_ctrl_c(idx);
+                            }
+                        }
+                    }
+                    Err(msg) => self.set_msg(msg),
+                }
+            }
+            KeyCode::Char('r') => {
+                let idx = visible[pos];
+                let (op, actions) =
+                    restart_key(&self.services[idx].state, self.services[idx].op, now);
+                self.services[idx].op = op;
+                for a in actions {
+                    match a {
+                        Action::SendCtrlC => self.send_ctrl_c(idx),
+                        Action::Start => {
+                            self.start_service(idx);
+                        }
+                        Action::SlowNotice { .. } => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+        if changed_filter || changed_sort {
+            let visible = self.overview_indices();
+            if let Some(&first) = visible.first() {
+                self.overview = Some(first);
+            }
+        } else if activate || open_details {
+            let idx = visible[pos];
+            self.overview = None;
+            self.select(idx);
+            if open_details {
+                self.details_open = true;
+                self.details_scroll = 0;
+            }
+        } else if self.overview.is_some() {
+            self.overview = Some(visible[pos]);
         }
         self.dirty = true;
+    }
+
+    pub fn split_neighbor_index(&self) -> usize {
+        if self.services.len() < 2 {
+            return self.selected;
+        }
+        if let Some(idx) = self.split_neighbor {
+            if idx < self.services.len() && idx != self.selected {
+                return idx;
+            }
+        }
+        (self.selected + 1) % self.services.len()
+    }
+
+    pub fn active_preview_index(&self) -> usize {
+        if self.split && self.split_focus_right && self.services.len() > 1 {
+            self.split_neighbor_index()
+        } else {
+            self.selected
+        }
+    }
+
+    pub fn next_split_neighbor(&mut self) {
+        if self.services.len() < 2 {
+            self.set_msg("split stage needs two services");
+            return;
+        }
+        let current = self.split_neighbor_index();
+        let mut next = (current + 1) % self.services.len();
+        if next == self.selected {
+            next = (next + 1) % self.services.len();
+        }
+        self.split_neighbor = Some(next);
+        let name = self.services[next].cfg.name.clone();
+        self.set_msg(format!("split neighbour: {name}"));
+        self.dirty = true;
+    }
+
+    pub fn toggle_wrap(&mut self) {
+        self.wrap_logs = !self.wrap_logs;
+        if self.wrap_logs {
+            self.hscroll = 0;
+        }
+        self.set_msg(if self.wrap_logs {
+            "line wrap on".to_string()
+        } else {
+            format!(
+                "line wrap off · {}/{} pan long lines",
+                self.keymap.pan_left(),
+                self.keymap.pan_right()
+            )
+        });
+        self.dirty = true;
+    }
+
+    pub fn open_log_filter(&mut self) {
+        self.focus = Focus::Preview;
+        self.split_focus_right = false;
+        self.log_filter_editing = true;
+        self.set_msg("output filter · Enter apply · Esc clear");
+        self.dirty = true;
+    }
+
+    pub fn clear_log_filter(&mut self) {
+        self.log_filter_query.clear();
+        self.log_filter_editing = false;
+        self.services[self.selected].preview.scroll_from_bottom = 0;
+        self.services[self.selected].preview.follow = true;
+        self.dirty = true;
+    }
+
+    fn max_log_line_width(&self) -> usize {
+        self.services[self.active_preview_index()]
+            .preview
+            .text
+            .lines
+            .iter()
+            .map(|l| l.width())
+            .max()
+            .unwrap_or(0)
+    }
+
+    pub fn pan_output(&mut self, right: bool) {
+        if self.wrap_logs {
+            self.set_msg("line wrap is on · disable wrap to pan");
+            return;
+        }
+        let view = self.preview_size.0.max(1) as usize;
+        let max = self.max_log_line_width().saturating_sub(view);
+        if right {
+            self.hscroll = (self.hscroll + 4).min(max);
+        } else {
+            self.hscroll = self.hscroll.saturating_sub(4);
+        }
+        self.set_msg(format!("output column {}", self.hscroll));
+        self.dirty = true;
+    }
+
+    pub fn copy_service_name(&mut self) {
+        let name = self.services[self.selected].cfg.name.clone();
+        self.copy_request = Some(name.clone());
+        self.set_msg(format!("copied service name: {name}"));
+    }
+
+    pub fn copy_service_command(&mut self) {
+        let cmd = self.services[self.selected].cfg.cmd.clone();
+        self.copy_request = Some(cmd.clone());
+        self.set_msg(format!("copied service command: {cmd}"));
+    }
+
+    pub fn copy_service_cwd(&mut self) {
+        let cwd = self.services[self.selected].cfg.cwd.display().to_string();
+        self.copy_request = Some(cwd.clone());
+        self.set_msg(format!("copied service cwd: {cwd}"));
+    }
+
+    pub fn copy_log_path(&mut self) {
+        let Some(log_dir) = &self.log_dir else {
+            self.set_msg("log_dir is not configured");
+            return;
+        };
+        let name = self.services[self.selected].cfg.name.clone();
+        let path = backend::service_log_path(log_dir, &self.session, &name);
+        let text = path.display().to_string();
+        self.copy_request = Some(text.clone());
+        self.set_msg(format!("copied log path: {text}"));
+    }
+
+    pub fn open_selected_log(&mut self) {
+        let Some(path) = self.log_path_for_selected() else {
+            self.set_msg("log_dir is not configured");
+            return;
+        };
+        if !path.is_file() {
+            self.set_msg(format!("log file not created yet: {}", path.display()));
+            return;
+        }
+        let text = path.display().to_string();
+        self.open_request = Some(text.clone());
+        self.set_msg(format!("opening log: {text}"));
+    }
+
+    pub fn log_path_for_selected(&self) -> Option<PathBuf> {
+        let log_dir = self.log_dir.as_ref()?;
+        let name = &self.services[self.selected].cfg.name;
+        Some(backend::service_log_path(log_dir, &self.session, name))
+    }
+
+    pub fn open_profile_picker(&mut self) {
+        let names: Vec<String> = self.profiles.keys().cloned().collect();
+        if names.is_empty() {
+            self.set_msg("no profiles configured in tux.json");
+            return;
+        }
+        let selected = self
+            .active_profile
+            .as_ref()
+            .and_then(|p| names.iter().position(|n| n == p))
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        self.profile_picker = Some(ProfilePicker { names, selected });
+        self.dirty = true;
+    }
+
+    pub fn profile_matches(&self, idx: usize) -> bool {
+        let Some(profile) = self.active_profile.as_deref() else {
+            return true;
+        };
+        let Some(targets) = self.profiles.get(profile) else {
+            return true;
+        };
+        let Some(svc) = self.services.get(idx) else {
+            return false;
+        };
+        targets.contains(&svc.cfg.name)
+            || svc.cfg.groups.iter().any(|g| targets.contains(g))
+            || svc.cfg.depends_on.iter().any(|d| targets.contains(d))
+    }
+
+    fn apply_profile_picker(&mut self, selected: usize) {
+        let profile = self.profile_picker.as_ref().and_then(|p| {
+            if selected == 0 {
+                None
+            } else {
+                p.names.get(selected - 1).cloned()
+            }
+        });
+        self.profile_picker = None;
+        self.active_profile = profile;
+        self.filter_query.clear();
+        self.filter_editing = false;
+        self.clear_search();
+        let visible = self.visible_service_indices();
+        if let Some(&idx) = visible.first() {
+            if idx != self.selected {
+                self.select(idx);
+            } else {
+                self.request_capture_for_selected();
+            }
+        }
+        if let Some(profile) = self.active_profile.clone() {
+            self.set_msg(format!("profile: {profile}"));
+        } else {
+            self.set_msg("profile: all services");
+        }
+        self.dirty = true;
+    }
+
+    pub fn open_settings_editor(&mut self) {
+        let fields = editor::load_settings_fields(&self.config_path);
+        self.settings_editor = Some(crate::editor::SettingsEditor {
+            fields,
+            selected: 0,
+            editing: false,
+            buffer: String::new(),
+            error: None,
+            dirty: false,
+            confirm_discard: false,
+        });
+        self.set_msg("settings · Enter edit · Ctrl+S save · Esc close");
+        self.dirty = true;
+    }
+
+    fn handle_settings_key(&mut self, key: KeyEvent, ctrl: bool, alt: bool) {
+        let edit_commit = self.bound("editor_edit", key.code, ctrl, alt);
+        let cancel = self.bound("editor_cancel", key.code, ctrl, alt);
+        let save_key = self.bound("editor_save", key.code, ctrl, alt);
+        let mut save = false;
+        let mut close = false;
+        {
+            let Some(ed) = self.settings_editor.as_mut() else {
+                return;
+            };
+            if ed.editing {
+                if cancel {
+                    ed.editing = false;
+                    ed.buffer.clear();
+                } else if edit_commit {
+                    ed.commit_buffer();
+                } else if save_key {
+                    save = true;
+                } else {
+                    match key.code {
+                        KeyCode::Backspace => {
+                            ed.buffer.pop();
+                        }
+                        KeyCode::Char('u') if ctrl => ed.buffer.clear(),
+                        KeyCode::Char(c) if !ctrl && !alt => {
+                            ed.buffer.push(c);
+                            ed.error = None;
+                        }
+                        _ => {}
+                    }
+                }
+            } else if cancel {
+                if ed.dirty && !ed.confirm_discard {
+                    ed.confirm_discard = true;
+                    self.set_msg("unsaved settings · Esc again to discard · Ctrl+S save");
+                } else {
+                    close = true;
+                }
+            } else if edit_commit {
+                ed.buffer = ed
+                    .fields
+                    .get(ed.selected)
+                    .map(|f| f.value.clone())
+                    .unwrap_or_default();
+                ed.editing = true;
+                ed.error = None;
+                ed.confirm_discard = false;
+            } else if save_key {
+                save = true;
+            } else {
+                match key.code {
+                    KeyCode::Up | KeyCode::Char('k') if !ctrl && !alt => {
+                        ed.selected = ed.selected.saturating_sub(1);
+                        ed.error = None;
+                        ed.confirm_discard = false;
+                    }
+                    KeyCode::Down | KeyCode::Char('j') if !ctrl && !alt => {
+                        if ed.selected + 1 < ed.fields.len() {
+                            ed.selected += 1;
+                        }
+                        ed.error = None;
+                        ed.confirm_discard = false;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if close {
+            self.settings_editor = None;
+            self.set_msg("settings closed");
+            self.dirty = true;
+            return;
+        }
+        if save {
+            self.save_settings_editor();
+        }
+        self.dirty = true;
+    }
+
+    fn save_settings_editor(&mut self) {
+        let Some(mut ed) = self.settings_editor.clone() else {
+            return;
+        };
+        if ed.editing {
+            ed.commit_buffer();
+        }
+        match editor::save_settings_fields(&self.config_path, &ed.fields) {
+            Ok(()) => {
+                self.settings_editor = None;
+                self.reload_config();
+                self.set_msg("settings saved · config reloaded");
+            }
+            Err(e) => {
+                ed.error = Some(e.to_string());
+                self.settings_editor = Some(ed);
+                self.set_msg("settings save failed");
+            }
+        }
+        self.dirty = true;
+    }
+
+    pub fn open_task_manager(&mut self) {
+        self.task_manager_open = true;
+        self.task_manager_selected = self
+            .task_manager_selected
+            .min(self.tasks.len().saturating_sub(1));
+        self.task_delete_confirm = None;
+        self.task_scroll = 0;
+        self.set_msg("tasks · Enter run · e edit · n new · d delete · x cancel · Esc close");
+        self.dirty = true;
+    }
+
+    pub fn selected_task(&self) -> Option<&TaskCfg> {
+        self.tasks.get(self.task_manager_selected)
+    }
+
+    pub fn task_run_plan(&self, name: &str) -> Vec<TaskCfg> {
+        crate::config::task_plan(&self.tasks, name)
+            .map(|plan| plan.into_iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    fn handle_task_manager_key(&mut self, key: KeyEvent, ctrl: bool, alt: bool, now: Instant) {
+        if self.task_editor.is_some() {
+            self.handle_task_editor_key(key, ctrl, alt);
+            return;
+        }
+        if ctrl || alt {
+            return;
+        }
+        if key.code == KeyCode::Esc && self.task_delete_confirm.is_some() {
+            self.task_delete_confirm = None;
+            self.set_msg("delete cancelled");
+            self.dirty = true;
+            return;
+        }
+        let n = self.tasks.len();
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('T') => {
+                self.task_manager_open = false;
+                self.task_delete_confirm = None;
+                self.dirty = true;
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.task_manager_selected = self.task_manager_selected.saturating_sub(1);
+                self.task_delete_confirm = None;
+                self.task_scroll = 0;
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                if n > 0 {
+                    self.task_manager_selected = (self.task_manager_selected + 1).min(n - 1);
+                }
+                self.task_delete_confirm = None;
+                self.task_scroll = 0;
+            }
+            KeyCode::PageUp => {
+                self.task_scroll = self.task_scroll.saturating_add(5);
+            }
+            KeyCode::PageDown => {
+                self.task_scroll = self.task_scroll.saturating_sub(5);
+            }
+            KeyCode::Char('[') => self.task_scroll = self.task_scroll.saturating_add(1),
+            KeyCode::Char(']') => self.task_scroll = self.task_scroll.saturating_sub(1),
+            KeyCode::Enter | KeyCode::Char('r') => {
+                if let Some(task) = self.selected_task().cloned() {
+                    let running = self
+                        .task_runs
+                        .iter()
+                        .rev()
+                        .find(|r| r.name == task.name)
+                        .is_some_and(|r| r.status == TaskStatus::Running);
+                    if running {
+                        self.set_msg(format!("task {} is already running", task.name));
+                    } else {
+                        self.task_request = Some(task.clone());
+                        self.set_msg(format!("task queued: {}", task.name));
+                    }
+                }
+            }
+            KeyCode::Char('x') => {
+                if let Some(task) = self.selected_task().cloned() {
+                    let running = self
+                        .task_runs
+                        .iter()
+                        .rev()
+                        .find(|r| r.name == task.name)
+                        .is_some_and(|r| r.status == TaskStatus::Running);
+                    if running {
+                        self.task_cancel_request = Some(task.name.clone());
+                        self.set_msg(format!("cancelling task: {}", task.name));
+                    } else {
+                        self.set_msg(format!("task {} is not running", task.name));
+                    }
+                }
+            }
+            KeyCode::Char('n') => {
+                self.task_editor = Some(crate::editor::TaskEditor {
+                    index: self.tasks.len(),
+                    is_new: true,
+                    fields: editor::blank_task_fields(),
+                    selected: 0,
+                    editing: false,
+                    buffer: String::new(),
+                    error: None,
+                    dirty: false,
+                    confirm_discard: false,
+                });
+                self.set_msg("new task · Enter edit · Ctrl+S save · Esc close");
+            }
+            KeyCode::Char('e') => {
+                if let Some(task) = self.selected_task().cloned() {
+                    let index = self.task_manager_selected;
+                    let fields = editor::load_task_fields(&self.config_path, index, &task);
+                    self.task_editor = Some(crate::editor::TaskEditor {
+                        index,
+                        is_new: false,
+                        fields,
+                        selected: 0,
+                        editing: false,
+                        buffer: String::new(),
+                        error: None,
+                        dirty: false,
+                        confirm_discard: false,
+                    });
+                }
+            }
+            KeyCode::Char('d') => {
+                if let Some(task) = self.selected_task().cloned() {
+                    if self.task_delete_confirm.as_deref() == Some(task.name.as_str()) {
+                        let index = self.task_manager_selected;
+                        match editor::delete_task(&self.config_path, index) {
+                            Ok(()) => {
+                                self.task_delete_confirm = None;
+                                self.reload_config();
+                                self.task_manager_selected = self
+                                    .task_manager_selected
+                                    .min(self.tasks.len().saturating_sub(1));
+                                self.set_msg(format!("task deleted: {}", task.name));
+                            }
+                            Err(e) => self.set_msg(format!("task delete failed: {e}")),
+                        }
+                    } else {
+                        self.task_delete_confirm = Some(task.name.clone());
+                        self.set_msg(format!(
+                            "delete task {}? press d again to confirm · Esc cancels",
+                            task.name
+                        ));
+                    }
+                }
+            }
+            KeyCode::Char('?') => {
+                self.open_help(Some("tasks"));
+            }
+            _ => {}
+        }
+        let _ = now;
+        self.dirty = true;
+    }
+
+    fn handle_task_editor_key(&mut self, key: KeyEvent, ctrl: bool, alt: bool) {
+        let edit_commit = self.bound("editor_edit", key.code, ctrl, alt);
+        let cancel = self.bound("editor_cancel", key.code, ctrl, alt);
+        let save_key = self.bound("editor_save", key.code, ctrl, alt);
+        let mut save = false;
+        let mut close = false;
+        {
+            let Some(ed) = self.task_editor.as_mut() else {
+                return;
+            };
+            if ed.editing {
+                if cancel {
+                    ed.editing = false;
+                    ed.buffer.clear();
+                } else if edit_commit {
+                    ed.commit_buffer();
+                } else if save_key {
+                    save = true;
+                } else {
+                    match key.code {
+                        KeyCode::Backspace => {
+                            ed.buffer.pop();
+                        }
+                        KeyCode::Char('u') if ctrl => ed.buffer.clear(),
+                        KeyCode::Char(c) if !ctrl && !alt => {
+                            ed.buffer.push(c);
+                            ed.error = None;
+                        }
+                        _ => {}
+                    }
+                }
+            } else if cancel {
+                if ed.dirty && !ed.confirm_discard {
+                    ed.confirm_discard = true;
+                    self.set_msg("unsaved task · Esc again to discard · Ctrl+S save");
+                } else {
+                    close = true;
+                }
+            } else if edit_commit {
+                ed.buffer = ed
+                    .fields
+                    .get(ed.selected)
+                    .map(|f| f.value.clone())
+                    .unwrap_or_default();
+                ed.editing = true;
+                ed.error = None;
+                ed.confirm_discard = false;
+            } else if save_key {
+                save = true;
+            } else {
+                match key.code {
+                    KeyCode::Up | KeyCode::Char('k') if !ctrl && !alt => {
+                        ed.selected = ed.selected.saturating_sub(1);
+                        ed.error = None;
+                        ed.confirm_discard = false;
+                    }
+                    KeyCode::Down | KeyCode::Char('j') if !ctrl && !alt => {
+                        if ed.selected + 1 < ed.fields.len() {
+                            ed.selected += 1;
+                        }
+                        ed.error = None;
+                        ed.confirm_discard = false;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if close {
+            self.task_editor = None;
+            self.dirty = true;
+            return;
+        }
+        if save {
+            self.save_task_editor();
+        }
+        self.dirty = true;
+    }
+
+    fn save_task_editor(&mut self) {
+        let Some(mut ed) = self.task_editor.clone() else {
+            return;
+        };
+        if ed.editing {
+            ed.commit_buffer();
+        }
+        let name = ed
+            .fields
+            .iter()
+            .find(|f| f.label == "name")
+            .map(|f| f.value.trim().to_string())
+            .unwrap_or_default();
+        match editor::save_task_fields(&self.config_path, ed.index, ed.is_new, &ed.fields) {
+            Ok(()) => {
+                self.task_editor = None;
+                self.reload_config();
+                if let Some(idx) = self.tasks.iter().position(|t| t.name == name) {
+                    self.task_manager_selected = idx;
+                }
+                self.set_msg(format!("task saved: {name}"));
+            }
+            Err(e) => {
+                ed.error = Some(e.to_string());
+                self.task_editor = Some(ed);
+            }
+        }
+        self.dirty = true;
+    }
+
+    pub fn task_started(&mut self, task: &TaskCfg) {
+        self.task_runs.push(TaskRun {
+            name: task.name.clone(),
+            cmd: task.cmd.clone(),
+            status: TaskStatus::Running,
+            exit_code: None,
+            output: Vec::new(),
+            started: Instant::now(),
+        });
+        if self.task_runs.len() > 50 {
+            let drop = self.task_runs.len() - 50;
+            self.task_runs.drain(0..drop);
+        }
+        self.set_msg(format!("task started: {}", task.name));
+        self.dirty = true;
+    }
+
+    pub fn task_output(&mut self, name: &str, line: String) {
+        if let Some(run) = self
+            .task_runs
+            .iter_mut()
+            .rev()
+            .find(|r| r.name == name && r.status == TaskStatus::Running)
+        {
+            run.output.push(line);
+            if run.output.len() > 500 {
+                run.output.remove(0);
+            }
+            self.dirty = true;
+        }
+    }
+
+    pub fn task_finished(&mut self, name: &str, code: i32, cancelled: bool) {
+        if let Some(run) = self
+            .task_runs
+            .iter_mut()
+            .rev()
+            .find(|r| r.name == name && r.status == TaskStatus::Running)
+        {
+            if cancelled {
+                run.status = TaskStatus::Cancelled;
+            } else {
+                run.status = TaskStatus::Exited(code);
+            }
+            run.exit_code = Some(code);
+        }
+        if cancelled {
+            self.set_msg(format!("task cancelled: {name}"));
+        } else {
+            self.set_msg(format!("task {name} exited with {code}"));
+            if self.notify {
+                let (title, body) = if code == 0 {
+                    (format!("task {name} completed"), "exit code 0".to_string())
+                } else {
+                    (format!("task {name} failed"), format!("exit code {code}"))
+                };
+                self.notify_request = Some((title, body));
+            }
+        }
+        self.dirty = true;
+    }
+
+    pub fn task_timed_out(&mut self, name: &str, secs: u64) {
+        if let Some(run) = self
+            .task_runs
+            .iter_mut()
+            .rev()
+            .find(|r| r.name == name && r.status == TaskStatus::Running)
+        {
+            run.status = TaskStatus::Failed(format!("timed out after {secs}s"));
+            run.exit_code = Some(124);
+        }
+        self.set_msg(format!("task {name} timed out after {secs}s"));
+        if self.notify {
+            self.notify_request =
+                Some((format!("task {name} timed out"), format!("after {secs}s")));
+        }
+        self.dirty = true;
+    }
+
+    pub fn task_failed(&mut self, task: &TaskCfg, error: String) {
+        self.task_runs.push(TaskRun {
+            name: task.name.clone(),
+            cmd: task.cmd.clone(),
+            status: TaskStatus::Failed(error.clone()),
+            exit_code: None,
+            output: vec![error.clone()],
+            started: Instant::now(),
+        });
+        self.set_msg(format!("task {} failed: {error}", task.name));
+        if self.notify {
+            self.notify_request = Some((format!("task {} failed", task.name), error));
+        }
+        self.dirty = true;
+    }
+
+    pub fn open_delete_service_editor(&mut self) {
+        if self.services.len() <= 1 {
+            self.set_msg("cannot delete the last service");
+            return;
+        }
+        self.open_service_editor();
+        if let Some(ed) = self.service_editor.as_mut() {
+            ed.confirm_delete = true;
+            let name = ed.service_name.clone();
+            self.set_msg(format!(
+                "delete service {name}? press Delete again to confirm · Esc cancels"
+            ));
+        }
+        self.dirty = true;
+    }
+
+    pub fn duplicate_selected_service(&mut self) {
+        let idx = self.selected;
+        let fallback = self.services[idx].cfg.clone();
+        let fields = editor::load_fields(&self.config_path, idx, &fallback);
+        match editor::duplicate_service(&self.config_path, idx, &fields) {
+            Ok(name) => {
+                self.reload_config();
+                if let Some(new_idx) = self.services.iter().position(|s| s.cfg.name == name) {
+                    self.select(new_idx);
+                }
+                self.set_msg(format!("duplicated service as {name}"));
+            }
+            Err(e) => self.set_msg(format!("duplicate failed: {e}")),
+        }
+        self.dirty = true;
+    }
+
+    pub fn overview_indices(&self) -> Vec<usize> {
+        let mut indices: Vec<usize> = (0..self.services.len())
+            .filter(|&i| {
+                let state = &self.services[i].state;
+                match self.overview_filter {
+                    1 => matches!(state, ServiceState::Running(_)),
+                    2 => matches!(
+                        state,
+                        ServiceState::Crashed(_) | ServiceState::Missing | ServiceState::Unknown
+                    ),
+                    3 => {
+                        matches!(state, ServiceState::Idle)
+                            || matches!(self.services[i].op, Op::Stopping { .. })
+                    }
+                    _ => true,
+                }
+            })
+            .collect();
+        match self.overview_sort {
+            1 => {
+                indices.sort_by(|&a, &b| self.services[a].cfg.name.cmp(&self.services[b].cfg.name))
+            }
+            2 => indices.sort_by_key(|&i| match self.services[i].state {
+                ServiceState::Running(_) => 0,
+                ServiceState::Crashed(_) => 2,
+                ServiceState::Missing => 3,
+                ServiceState::Unknown => 4,
+                ServiceState::Idle => {
+                    if matches!(self.services[i].op, Op::Stopping { .. }) {
+                        1
+                    } else {
+                        5
+                    }
+                }
+            }),
+            _ => {}
+        }
+        indices
+    }
+
+    pub fn overview_filter_label(&self) -> &'static str {
+        match self.overview_filter {
+            1 => "running",
+            2 => "problems",
+            3 => "idle/stopping",
+            _ => "all",
+        }
+    }
+
+    pub fn overview_sort_label(&self) -> &'static str {
+        match self.overview_sort {
+            1 => "name",
+            2 => "state",
+            _ => "config",
+        }
+    }
+
+    pub fn open_help(&mut self, context: Option<&str>) {
+        self.help_open = true;
+        self.help_context = context.map(str::to_string);
+        self.help_query.clear();
+        self.help_scroll = 0;
+        self.dirty = true;
+    }
+
+    pub fn visible_service_indices(&self) -> Vec<usize> {
+        let base: Vec<usize> = (0..self.services.len())
+            .filter(|&i| self.profile_matches(i))
+            .collect();
+        if self.filter_query.trim().is_empty() {
+            return base;
+        }
+        let mut group_terms: Vec<String> = Vec::new();
+        let mut state_terms: Vec<String> = Vec::new();
+        let mut name_terms: Vec<&str> = Vec::new();
+        for token in self.filter_query.split_whitespace() {
+            if let Some(group) = token.strip_prefix("group:") {
+                if !group.is_empty() {
+                    group_terms.push(group.to_lowercase());
+                    continue;
+                }
+            }
+            if let Some(state) = token.strip_prefix("state:") {
+                if !state.is_empty() {
+                    state_terms.push(state.to_lowercase());
+                    continue;
+                }
+            }
+            name_terms.push(token);
+        }
+        let mut scored: Vec<(i32, usize)> = base
+            .into_iter()
+            .filter_map(|i| {
+                let svc = &self.services[i];
+                let groups_ok = group_terms.iter().all(|wanted| {
+                    svc.cfg
+                        .groups
+                        .iter()
+                        .any(|group| group.eq_ignore_ascii_case(wanted))
+                });
+                if !groups_ok {
+                    return None;
+                }
+                let label = match svc.state {
+                    ServiceState::Running(_) => "running",
+                    ServiceState::Idle => "idle",
+                    ServiceState::Crashed(_) => "crashed",
+                    ServiceState::Missing => "missing",
+                    ServiceState::Unknown => "unknown",
+                };
+                if !state_terms.iter().all(|wanted| wanted == label) {
+                    return None;
+                }
+                if name_terms.is_empty() {
+                    return Some((0, i));
+                }
+                let mut score = 0;
+                for term in &name_terms {
+                    score += crate::state::fuzzy_score(term, &svc.cfg.name)?;
+                }
+                Some((score, i))
+            })
+            .collect();
+        if !name_terms.is_empty() {
+            scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        }
+        scored.into_iter().map(|(_, i)| i).collect()
     }
 
     pub fn move_selected_service(&mut self, up: bool) {
@@ -1156,23 +2542,6 @@ impl App {
         self.jump_search_line(line);
     }
 
-    /// Service indices in display order: all services normally, or fuzzy
-    /// matches ranked by score while the sidebar filter is open.
-    pub fn visible_service_indices(&self) -> Vec<usize> {
-        if self.filter_query.is_empty() {
-            return (0..self.services.len()).collect();
-        }
-        let q = self.filter_query.as_str();
-        let mut scored: Vec<(i32, usize)> = self
-            .services
-            .iter()
-            .enumerate()
-            .filter_map(|(i, s)| crate::state::fuzzy_score(q, &s.cfg.name).map(|score| (score, i)))
-            .collect();
-        scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-        scored.into_iter().map(|(_, i)| i).collect()
-    }
-
     fn open_filter(&mut self) {
         self.focus = Focus::Sidebar;
         self.filter_editing = true;
@@ -1221,6 +2590,7 @@ impl App {
         self.workspace_picker = Some(WorkspacePicker {
             entries,
             selected: 0,
+            query: String::new(),
         });
     }
 
@@ -1317,6 +2687,14 @@ impl App {
         self.palette_open = false;
         match action {
             PaletteAction::StartAll => self.bulk_start(),
+            PaletteAction::StartDeps => {
+                let idx = self.selected;
+                self.start_selected_with_deps(idx);
+            }
+            PaletteAction::StopDependents => {
+                let idx = self.selected;
+                self.stop_selected_with_dependents(idx);
+            }
             PaletteAction::RestartAll => self.confirm_or_bulk(PendingBulk::RestartAll),
             PaletteAction::StopAll => self.confirm_or_bulk(PendingBulk::StopAll),
             PaletteAction::KillAll => self.mode = Mode::ConfirmKill,
@@ -1362,12 +2740,28 @@ impl App {
             }
             PaletteAction::ToggleSplit => self.toggle_split(),
             PaletteAction::ShowOverview => self.open_overview(),
+            PaletteAction::ShowGraph => self.open_graph(),
             PaletteAction::MoveServiceUp => self.move_selected_service(true),
             PaletteAction::MoveServiceDown => self.move_selected_service(false),
             PaletteAction::ToggleCollapse => self.toggle_selected_group(),
+            PaletteAction::DeleteService => self.open_delete_service_editor(),
+            PaletteAction::DuplicateService => self.duplicate_selected_service(),
+            PaletteAction::ProfilePicker => self.open_profile_picker(),
+            PaletteAction::TaskManager => self.open_task_manager(),
+            PaletteAction::SettingsEditor => self.open_settings_editor(),
+            PaletteAction::ToggleWrap => self.toggle_wrap(),
+            PaletteAction::FilterLogs => self.open_log_filter(),
+            PaletteAction::PanLeft => self.pan_output(false),
+            PaletteAction::PanRight => self.pan_output(true),
+            PaletteAction::SplitNext => self.next_split_neighbor(),
+            PaletteAction::CopyLogPath => self.copy_log_path(),
+            PaletteAction::CopyServiceName => self.copy_service_name(),
+            PaletteAction::CopyServiceCommand => self.copy_service_command(),
+            PaletteAction::CopyServiceCwd => self.copy_service_cwd(),
             PaletteAction::RunTask(name) => {
                 if let Some(task) = self.tasks.iter().find(|t| t.name == name).cloned() {
                     self.task_request = Some(task);
+                    self.set_msg(format!("task queued: {name}"));
                 } else {
                     self.set_msg(format!("task not found: {name}"));
                 }
@@ -1566,12 +2960,43 @@ impl App {
     }
 
     fn handle_messages_key(&mut self, key: KeyEvent, ctrl: bool, alt: bool) {
+        if self.messages_editing {
+            match key.code {
+                KeyCode::Esc => {
+                    self.messages_editing = false;
+                    self.messages_filter.clear();
+                    self.messages_scroll = 0;
+                }
+                KeyCode::Enter => self.messages_editing = false,
+                KeyCode::Backspace => {
+                    self.messages_filter.pop();
+                    self.messages_scroll = 0;
+                }
+                KeyCode::Char('u') if ctrl => {
+                    self.messages_filter.clear();
+                    self.messages_scroll = 0;
+                }
+                KeyCode::Char(c) if !ctrl && !alt => {
+                    self.messages_filter.push(c);
+                    self.messages_scroll = 0;
+                }
+                _ => {}
+            }
+            self.dirty = true;
+            return;
+        }
         if ctrl || alt {
             return;
         }
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('m') => {
                 self.messages_open = false;
+                self.messages_filter.clear();
+                self.messages_editing = false;
+            }
+            KeyCode::Char('/') => {
+                self.messages_editing = true;
+                self.messages_scroll = 0;
             }
             KeyCode::Char('j') | KeyCode::Down => {
                 self.messages_scroll = self.messages_scroll.saturating_add(1);
@@ -1583,6 +3008,31 @@ impl App {
             KeyCode::PageUp => self.messages_scroll = self.messages_scroll.saturating_sub(8),
             KeyCode::Home => self.messages_scroll = 0,
             KeyCode::End => self.messages_scroll = usize::MAX / 2,
+            KeyCode::Char('y') => {
+                let q = self.messages_filter.to_lowercase();
+                let copied: Vec<String> = self
+                    .msg_history
+                    .iter()
+                    .filter(|m| q.is_empty() || m.to_lowercase().contains(&q))
+                    .cloned()
+                    .collect();
+                if copied.is_empty() {
+                    self.set_msg("nothing to copy");
+                } else {
+                    let count = copied.len();
+                    self.copy_request = Some(copied.join("\n"));
+                    self.status_msg = Some((format!("copied {count} messages"), Instant::now()));
+                }
+            }
+            KeyCode::Char('c') => {
+                let count = self.msg_history.len();
+                self.msg_history.clear();
+                self.msg_meta.clear();
+                self.messages_scroll = 0;
+                self.messages_filter.clear();
+                self.messages_editing = false;
+                self.status_msg = Some((format!("cleared {count} messages"), Instant::now()));
+            }
             _ => {}
         }
     }
@@ -1605,6 +3055,13 @@ impl App {
             KeyCode::PageUp => self.details_scroll = self.details_scroll.saturating_sub(8),
             KeyCode::Home => self.details_scroll = 0,
             KeyCode::End => self.details_scroll = usize::MAX / 2,
+            KeyCode::Char('o') => self.open_selected_url(),
+            KeyCode::Char('p') => self.copy_log_path(),
+            KeyCode::Char('l') => self.open_selected_log(),
+            KeyCode::Char('e') => {
+                self.details_open = false;
+                self.open_service_editor();
+            }
             _ => {}
         }
     }
@@ -1614,7 +3071,40 @@ impl App {
             return;
         };
         let capturing = ed.capturing;
-        let selected = ed.selected.min(crate::config::KEYMAP_ACTIONS.len() - 1);
+        let filter_editing = ed.filter_editing;
+        if filter_editing {
+            match key.code {
+                KeyCode::Esc | KeyCode::Enter => {
+                    let ed = self.keymap_editor.as_mut().unwrap();
+                    ed.filter_editing = false;
+                    if key.code == KeyCode::Esc {
+                        ed.query.clear();
+                        ed.selected = 0;
+                    }
+                }
+                KeyCode::Backspace => {
+                    let ed = self.keymap_editor.as_mut().unwrap();
+                    ed.query.pop();
+                    ed.selected = 0;
+                }
+                KeyCode::Char('u') if ctrl => {
+                    let ed = self.keymap_editor.as_mut().unwrap();
+                    ed.query.clear();
+                    ed.selected = 0;
+                }
+                KeyCode::Char(c) if !ctrl && !alt => {
+                    let ed = self.keymap_editor.as_mut().unwrap();
+                    ed.query.push(c);
+                    ed.selected = 0;
+                }
+                _ => {}
+            }
+            self.dirty = true;
+            return;
+        }
+        let visible = ed.visible_actions();
+        let selected_pos = ed.selected.min(visible.len().saturating_sub(1));
+        let selected = visible.get(selected_pos).copied().unwrap_or(0);
         let action = crate::config::KEYMAP_ACTIONS[selected];
         if capturing {
             if key.code == KeyCode::Esc && !ctrl && !alt {
@@ -1660,9 +3150,13 @@ impl App {
             KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('K') => {
                 self.keymap_editor = None;
             }
+            KeyCode::Char('/') if !ctrl && !alt => {
+                let ed = self.keymap_editor.as_mut().unwrap();
+                ed.filter_editing = true;
+            }
             KeyCode::Char('j') | KeyCode::Down if !ctrl && !alt => {
                 let ed = self.keymap_editor.as_mut().unwrap();
-                if ed.selected + 1 < crate::config::KEYMAP_ACTIONS.len() {
+                if ed.selected + 1 < ed.visible_actions().len() {
                     ed.selected += 1;
                 }
             }
@@ -1670,8 +3164,14 @@ impl App {
                 let ed = self.keymap_editor.as_mut().unwrap();
                 ed.selected = ed.selected.saturating_sub(1);
             }
-            KeyCode::Enter if !ctrl && !alt => {
-                self.keymap_editor.as_mut().unwrap().capturing = true;
+            KeyCode::PageDown if !ctrl && !alt => {
+                let ed = self.keymap_editor.as_mut().unwrap();
+                let next = (ed.selected + 8).min(ed.visible_actions().len().saturating_sub(1));
+                ed.selected = next;
+            }
+            KeyCode::PageUp if !ctrl && !alt => {
+                let ed = self.keymap_editor.as_mut().unwrap();
+                ed.selected = ed.selected.saturating_sub(8);
             }
             KeyCode::Char('d') if !ctrl && !alt => {
                 let token = Keymap::default().token(action);
@@ -1690,8 +3190,12 @@ impl App {
                     Err(e) => self.set_msg(e),
                 }
             }
+            KeyCode::Enter if !ctrl && !alt => {
+                self.keymap_editor.as_mut().unwrap().capturing = true;
+            }
             _ => {}
         }
+        self.dirty = true;
     }
 
     pub fn handle_paste(&mut self, text: String) {
@@ -1839,6 +3343,9 @@ impl App {
             editing: false,
             buffer: String::new(),
             error: None,
+            dirty: false,
+            confirm_discard: false,
+            confirm_delete: false,
         });
         if self.env_editor.is_some() {
             self.open_env_editor();
@@ -1859,9 +3366,12 @@ impl App {
             editing: false,
             buffer: String::new(),
             error: None,
+            dirty: false,
+            confirm_discard: false,
+            confirm_delete: false,
         });
         self.set_msg(
-            "edit service · Enter edit · Ctrl+E env · Ctrl+N new · Ctrl+S save · Esc close",
+            "edit service · Enter edit · Delete remove · Ctrl+D duplicate · Ctrl+E env · Ctrl+S save",
         );
         self.dirty = true;
     }
@@ -1876,6 +3386,9 @@ impl App {
             editing: false,
             buffer: String::new(),
             error: None,
+            dirty: false,
+            confirm_discard: false,
+            confirm_delete: false,
         });
         self.set_msg("new service · Enter edit fields · Ctrl+S save · Esc close");
         self.dirty = true;
@@ -1887,12 +3400,23 @@ impl App {
         let mut env_edit = false;
         let mut raw_edit = false;
         let mut close_editor = false;
+        let mut delete_now = false;
+        let mut duplicate_now = false;
+        let mut notice: Option<String> = None;
         let edit_commit = self.bound("editor_edit", key.code, ctrl, alt);
         let cancel = self.bound("editor_cancel", key.code, ctrl, alt);
         let save_key = self.bound("editor_save", key.code, ctrl, alt);
         let new_key = self.bound("editor_new", key.code, ctrl, alt);
         let env_key = self.bound("editor_env", key.code, ctrl, alt);
         let raw_key = self.bound("editor_raw", key.code, ctrl, alt);
+        let delete_key = self.bound("editor_delete", key.code, ctrl, alt);
+        let duplicate_key = self.bound("editor_duplicate", key.code, ctrl, alt);
+        let service_names: Vec<String> = self.services.iter().map(|s| s.cfg.name.clone()).collect();
+        let group_names: Vec<String> = self
+            .services
+            .iter()
+            .flat_map(|s| s.cfg.groups.iter().cloned())
+            .collect();
         {
             let Some(ed) = self.service_editor.as_mut() else {
                 return;
@@ -1901,10 +3425,44 @@ impl App {
                 if cancel {
                     ed.editing = false;
                     ed.buffer.clear();
+                    if ed.dirty {
+                        ed.confirm_discard = true;
+                    }
                 } else if edit_commit {
                     ed.commit_buffer();
                 } else if save_key {
                     save = true;
+                } else if key.code == KeyCode::Tab && !ctrl && !alt {
+                    let field = ed.fields.get(ed.selected).map(|f| f.label).unwrap_or("");
+                    let candidates: Vec<String> = match field {
+                        "depends_on" => service_names
+                            .iter()
+                            .filter(|n| n.as_str() != ed.service_name)
+                            .cloned()
+                            .collect(),
+                        "groups" => group_names.clone(),
+                        _ => Vec::new(),
+                    };
+                    if !candidates.is_empty() {
+                        let existing: Vec<String> = ed
+                            .buffer
+                            .split(',')
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                            .collect();
+                        if let Some(next) = candidates.iter().find(|c| !existing.contains(c)) {
+                            if ed.buffer.trim().is_empty() {
+                                ed.buffer = next.clone();
+                            } else {
+                                let trimmed = ed.buffer.trim_end().trim_end_matches(',');
+                                ed.buffer = format!("{trimmed}, {next}");
+                            }
+                            ed.error = None;
+                            ed.dirty = true;
+                            ed.confirm_discard = false;
+                        }
+                    }
                 } else {
                     match key.code {
                         KeyCode::Backspace => {
@@ -1919,11 +3477,22 @@ impl App {
                     }
                 }
             } else if cancel {
-                close_editor = true;
+                if ed.confirm_delete {
+                    ed.confirm_delete = false;
+                    notice = Some("delete cancelled".into());
+                } else if ed.dirty && !ed.confirm_discard {
+                    ed.confirm_discard = true;
+                    notice =
+                        Some("unsaved changes · Esc again to discard · Ctrl+S save".to_string());
+                } else {
+                    close_editor = true;
+                }
             } else if edit_commit {
                 ed.buffer = ed.selected_value().to_string();
                 ed.editing = true;
                 ed.error = None;
+                ed.confirm_discard = false;
+                ed.confirm_delete = false;
             } else if save_key {
                 save = true;
             } else if new_key {
@@ -1932,21 +3501,46 @@ impl App {
                 env_edit = true;
             } else if raw_key {
                 raw_edit = true;
+            } else if delete_key {
+                if ed.is_new {
+                    notice = Some("save the service before deleting it".into());
+                } else if ed.confirm_delete {
+                    delete_now = true;
+                } else {
+                    ed.confirm_delete = true;
+                    notice = Some(format!(
+                        "delete service {}? press Delete again to confirm · Esc cancels",
+                        ed.service_name
+                    ));
+                }
+            } else if duplicate_key {
+                if ed.is_new {
+                    notice = Some("save the service before duplicating it".into());
+                } else {
+                    duplicate_now = true;
+                }
             } else {
                 match key.code {
                     KeyCode::Up | KeyCode::Char('k') if !ctrl && !alt => {
                         ed.selected = ed.selected.saturating_sub(1);
                         ed.error = None;
+                        ed.confirm_discard = false;
+                        ed.confirm_delete = false;
                     }
                     KeyCode::Down | KeyCode::Char('j') if !ctrl && !alt => {
                         if ed.selected + 1 < ed.fields.len() {
                             ed.selected += 1;
                         }
                         ed.error = None;
+                        ed.confirm_discard = false;
+                        ed.confirm_delete = false;
                     }
                     _ => {}
                 }
             }
+        }
+        if let Some(msg) = notice {
+            self.set_msg(msg);
         }
         if close_editor {
             self.service_editor = None;
@@ -1954,7 +3548,11 @@ impl App {
             self.dirty = true;
             return;
         }
-        if save {
+        if delete_now {
+            self.delete_service_from_editor();
+        } else if duplicate_now {
+            self.duplicate_service_from_editor();
+        } else if save {
             self.save_service_editor();
         } else if new_service {
             self.open_new_service_editor();
@@ -1962,6 +3560,49 @@ impl App {
             self.open_env_editor();
         } else if raw_edit {
             self.request_edit_config();
+        }
+        self.dirty = true;
+    }
+
+    fn delete_service_from_editor(&mut self) {
+        let Some(ed) = self.service_editor.clone() else {
+            return;
+        };
+        let name = ed.service_name.clone();
+        match editor::delete_service(&self.config_path, ed.service_index) {
+            Ok(()) => {
+                self.service_editor = None;
+                self.reload_config();
+                self.set_msg(format!("service deleted: {name}"));
+            }
+            Err(e) => {
+                if let Some(ed) = self.service_editor.as_mut() {
+                    ed.error = Some(e.to_string());
+                    ed.confirm_delete = false;
+                }
+            }
+        }
+        self.dirty = true;
+    }
+
+    fn duplicate_service_from_editor(&mut self) {
+        let Some(ed) = self.service_editor.clone() else {
+            return;
+        };
+        match editor::duplicate_service(&self.config_path, ed.service_index, &ed.fields) {
+            Ok(name) => {
+                self.service_editor = None;
+                self.reload_config();
+                if let Some(idx) = self.services.iter().position(|s| s.cfg.name == name) {
+                    self.select(idx);
+                }
+                self.set_msg(format!("duplicated service as {name}"));
+            }
+            Err(e) => {
+                if let Some(ed) = self.service_editor.as_mut() {
+                    ed.error = Some(e.to_string());
+                }
+            }
         }
         self.dirty = true;
     }
@@ -2023,15 +3664,24 @@ impl App {
                     }
                 }
             } else if env_cancel {
-                close_env = true;
+                if env.is_dirty() && !env.confirm_discard {
+                    env.confirm_discard = true;
+                    self.set_msg("unsaved env changes · Esc again to discard · Ctrl+S save");
+                } else {
+                    close_env = true;
+                }
             } else if env_edit {
                 env.start_edit_selected();
+                env.confirm_discard = false;
             } else if env_add {
                 env.start_add();
+                env.confirm_discard = false;
             } else if env_delete {
                 env.delete_selected();
+                env.confirm_discard = false;
             } else if env_source {
                 env.toggle_target();
+                env.confirm_discard = false;
             } else if env_save {
                 save = true;
             } else if env_raw {
@@ -2204,6 +3854,61 @@ impl App {
             }
         }
         order
+    }
+
+    fn start_selected_with_deps(&mut self, idx: usize) {
+        let name = self.services[idx].cfg.name.clone();
+        let plan: Vec<String> = self
+            .topo_order(&[idx])
+            .into_iter()
+            .map(|i| self.services[i].cfg.name.clone())
+            .collect();
+        let started = self.start_service(idx);
+        let detail = plan.join(", ");
+        if started {
+            self.set_msg(format!("start {name} + deps: {detail}"));
+        } else {
+            self.set_msg(format!("start {name} + deps failed"));
+        }
+        self.dirty = true;
+    }
+
+    fn stop_selected_with_dependents(&mut self, idx: usize) {
+        let name = self.services[idx].cfg.name.clone();
+        let mut order = vec![idx];
+        let mut cursor = 0usize;
+        while cursor < order.len() {
+            let current = self.services[order[cursor]].cfg.name.clone();
+            for (i, svc) in self.services.iter().enumerate() {
+                if svc.cfg.depends_on.iter().any(|d| d == &current) && !order.contains(&i) {
+                    order.push(i);
+                }
+            }
+            cursor += 1;
+        }
+        let now = Instant::now();
+        let mut stopping = 0usize;
+        for &i in order.iter().rev() {
+            if let Ok((op, acts)) = stop_key(&self.services[i].state, self.services[i].op, now) {
+                self.services[i].op = op;
+                for act in acts {
+                    if matches!(act, Action::SendCtrlC) {
+                        self.send_ctrl_c(i);
+                        stopping += 1;
+                    }
+                }
+            }
+        }
+        let names: Vec<String> = order
+            .iter()
+            .map(|&i| self.services[i].cfg.name.clone())
+            .collect();
+        self.set_msg(format!(
+            "stop {name} + dependents: {stopping} service{} ({})",
+            if stopping == 1 { "" } else { "s" },
+            names.join(", ")
+        ));
+        self.dirty = true;
     }
 
     fn bulk_start_targets(&mut self, targets: &[usize]) -> usize {
@@ -2625,10 +4330,7 @@ impl App {
     }
 
     pub fn try_reload_config(&mut self) -> anyhow::Result<()> {
-        let mut cfg = crate::config::load(&self.config_path)?;
-        if let Some(profile) = self.active_profile.as_deref() {
-            cfg.apply_profile(profile)?;
-        }
+        let cfg = crate::config::load(&self.config_path)?;
         if cfg.session != self.session || cfg.socket != self.backend.socket {
             anyhow::bail!("session/socket cannot change while running");
         }
@@ -2667,10 +4369,22 @@ impl App {
                     svc.op = Op::None;
                     svc.last_command.clear();
                     svc.cpu_history.clear();
+                    svc.restart_attempts = 0;
+                    svc.restart_pending = None;
+                    svc.running_since = None;
                     backend::clear_exit_status(&self.backend, &self.session, &scfg.name);
                 } else if svc.ids != ids {
                     svc.state = ServiceState::Unknown;
                     svc.op = Op::None;
+                    svc.restart_pending = None;
+                    svc.running_since = None;
+                }
+                if svc.cfg.restart != scfg.restart
+                    || svc.cfg.restart_delay_ms != scfg.restart_delay_ms
+                    || svc.cfg.restart_max != scfg.restart_max
+                {
+                    svc.restart_attempts = 0;
+                    svc.restart_pending = None;
                 }
                 svc.ids = ids;
                 svc.cfg = scfg.clone();
@@ -2688,12 +4402,18 @@ impl App {
                     port_ready: None,
                     last_command: String::new(),
                     unseen: 0,
+                    restart_attempts: 0,
+                    restart_pending: None,
+                    running_since: None,
                 });
             }
         }
         self.services = new_services;
+        self.pending_starts.clear();
         self.collapsed_groups.clear();
         self.log_dir = cfg.log_dir.clone();
+        self.log_max_bytes = cfg.log_max_bytes;
+        self.log_max_files = cfg.log_max_files;
         self.detach_key = cfg.detach_key.clone();
         if !self.theme_override {
             self.theme = cfg.theme;
@@ -2703,6 +4423,14 @@ impl App {
         self.keymap = cfg.keymap.clone();
         self.notify = cfg.notify;
         self.tasks = cfg.tasks.clone();
+        self.profiles = cfg.profiles.clone();
+        if self
+            .active_profile
+            .as_ref()
+            .is_some_and(|p| !self.profiles.contains_key(p))
+        {
+            self.active_profile = None;
+        }
         self.send_health_config(true);
         self.clear_search();
         self.filter_query.clear();
@@ -2711,6 +4439,11 @@ impl App {
         self.selected = selected_name
             .and_then(|name| self.services.iter().position(|s| s.cfg.name == name))
             .unwrap_or_else(|| old_selected.min(self.services.len().saturating_sub(1)));
+        if !self.profile_matches(self.selected) {
+            if let Some(&idx) = self.visible_service_indices().first() {
+                self.selected = idx;
+            }
+        }
         if let Some(idx) = self.overview.as_mut() {
             *idx = (*idx).min(self.services.len().saturating_sub(1));
         }
@@ -2759,6 +4492,8 @@ impl App {
     }
 
     pub fn tick(&mut self, now: Instant) {
+        self.tick_restarts(now);
+        self.process_pending_starts(now);
         if let Some((_, t)) = &self.status_msg {
             if self.status_pinned {
                 return;
@@ -2773,6 +4508,39 @@ impl App {
                 }
                 self.dirty = true;
             }
+        }
+    }
+
+    fn tick_restarts(&mut self, now: Instant) {
+        let mut due = Vec::new();
+        for (i, svc) in self.services.iter_mut().enumerate() {
+            if matches!(svc.state, ServiceState::Running(_)) {
+                match svc.running_since {
+                    Some(since) => {
+                        let stable_after = Duration::from_secs(svc.cfg.restart_reset_secs.max(1));
+                        if svc.restart_attempts > 0
+                            && now.saturating_duration_since(since) >= stable_after
+                        {
+                            svc.restart_attempts = 0;
+                            svc.restart_pending = None;
+                            self.dirty = true;
+                        }
+                    }
+                    None => svc.running_since = Some(now),
+                }
+                continue;
+            }
+            svc.running_since = None;
+            if svc.restart_pending.is_some_and(|at| now >= at) {
+                due.push(i);
+            }
+        }
+        for idx in due {
+            if matches!(self.services[idx].state, ServiceState::Running(_)) {
+                continue;
+            }
+            self.services[idx].restart_pending = None;
+            self.start_service_inner(idx, false);
         }
     }
 
@@ -2808,6 +4576,7 @@ impl App {
                 for s in &mut self.services {
                     s.port_ready = health.get(&s.cfg.name).copied();
                 }
+                self.process_pending_starts(Instant::now());
                 self.dirty = true;
             }
             PollMsg::Panes(obs) => {
@@ -2896,6 +4665,45 @@ impl App {
                                 Some((format!("{name} crashed"), format!("exit code {code}")));
                         }
                     }
+                    if matches!(self.services[i].state, ServiceState::Running(_)) {
+                        if !matches!(old_state, ServiceState::Running(_)) {
+                            self.services[i].running_since = Some(now);
+                        }
+                        self.services[i].restart_pending = None;
+                    } else {
+                        self.services[i].running_since = None;
+                        let policy = self.services[i].cfg.restart;
+                        let eligible = !matches!(old_op, Op::Stopping { .. })
+                            && self.services[i].restart_pending.is_none()
+                            && should_auto_restart(policy, &old_state, &self.services[i].state);
+                        if eligible {
+                            let name = self.services[i].cfg.name.clone();
+                            let max = self.services[i].cfg.restart_max;
+                            let cause = match &self.services[i].state {
+                                ServiceState::Crashed(code) => {
+                                    format!("crashed (exit {code})")
+                                }
+                                _ => "exited cleanly".to_string(),
+                            };
+                            if self.services[i].restart_attempts >= max {
+                                self.set_msg(format!(
+                                    "{name}: {cause} · restart limit reached ({max})"
+                                ));
+                            } else {
+                                self.services[i].restart_attempts += 1;
+                                let attempt = self.services[i].restart_attempts;
+                                let delay_ms = restart_backoff_ms(
+                                    self.services[i].cfg.restart_delay_ms,
+                                    attempt,
+                                );
+                                self.services[i].restart_pending =
+                                    Some(now + Duration::from_millis(delay_ms));
+                                self.set_msg(format!(
+                                    "{name}: {cause} · restart attempt {attempt}/{max} in {delay_ms}ms"
+                                ));
+                            }
+                        }
+                    }
                     if changed {
                         self.dirty = true;
                     }
@@ -2920,6 +4728,7 @@ impl App {
                 if watch_changed {
                     self.sync_watch();
                 }
+                self.process_pending_starts(Instant::now());
             }
             PollMsg::SessionLost => {
                 let had_ids = self.services.iter().any(|s| s.ids.is_some());
@@ -2931,6 +4740,9 @@ impl App {
                     s.ids = None;
                     s.usage = None;
                     s.unseen = 0;
+                    s.restart_attempts = 0;
+                    s.restart_pending = None;
+                    s.running_since = None;
                     backend::clear_exit_status(&backend, &session, &s.cfg.name);
                 }
                 self.relink_on_next_panes = true;
@@ -3048,7 +4860,10 @@ impl App {
         let ids = backend::ensure_window(&self.backend, &self.session, &svc, &self.detach_key)?;
         if let Some(log_dir) = &self.log_dir {
             let path = backend::service_log_path(log_dir, &self.session, &svc.name);
-            if let Err(e) = self.backend.ensure_log_pipe(&ids.1, &path) {
+            if let Err(e) =
+                self.backend
+                    .ensure_log_pipe(&ids.1, &path, self.log_max_bytes, self.log_max_files)
+            {
                 self.set_msg(format!("{}: log pipe failed: {e}", svc.name));
             }
         }
@@ -3068,9 +4883,35 @@ impl App {
     }
 
     fn start_service(&mut self, idx: usize) -> bool {
+        self.start_service_inner(idx, true)
+    }
+
+    fn restart_state_reset(&mut self, idx: usize, reset_restart: bool) {
+        if reset_restart {
+            self.services[idx].restart_attempts = 0;
+            self.services[idx].restart_pending = None;
+            self.services[idx].running_since = None;
+        } else {
+            self.services[idx].restart_pending = None;
+            self.services[idx].running_since = None;
+        }
+    }
+
+    fn dep_ready(&self, idx: usize) -> bool {
+        matches!(self.services[idx].state, ServiceState::Running(_))
+            && (self.services[idx].cfg.port.is_none()
+                || self.services[idx].port_ready == Some(true))
+    }
+
+    fn start_service_inner(&mut self, idx: usize, reset_restart: bool) -> bool {
+        self.restart_state_reset(idx, reset_restart);
+        if reset_restart {
+            self.pending_starts
+                .retain(|p| p.service != self.services[idx].cfg.name);
+        }
         let deps = self.services[idx].cfg.depends_on.clone();
-        for dep in deps {
-            let Some(di) = self.services.iter().position(|s| s.cfg.name == dep) else {
+        for dep in &deps {
+            let Some(di) = self.services.iter().position(|s| s.cfg.name == *dep) else {
                 let name = self.services[idx].cfg.name.clone();
                 self.set_msg(format!("{name}: blocked by unknown dependency {dep}"));
                 return false;
@@ -3078,7 +4919,7 @@ impl App {
             match self.services[di].state.clone() {
                 ServiceState::Running(_) => {}
                 ServiceState::Idle | ServiceState::Crashed(_) | ServiceState::Missing => {
-                    if !self.start_service(di) {
+                    if !self.start_service_inner(di, reset_restart) {
                         let name = self.services[idx].cfg.name.clone();
                         self.set_msg(format!("{name}: blocked by dependency {dep}"));
                         return false;
@@ -3091,6 +4932,50 @@ impl App {
                 }
             }
         }
+        if self.services[idx].cfg.wait_for_ready {
+            for dep in &deps {
+                let Some(di) = self.services.iter().position(|s| s.cfg.name == *dep) else {
+                    continue;
+                };
+                if !self.dep_ready(di) {
+                    let name = self.services[idx].cfg.name.clone();
+                    let deadline = self
+                        .pending_starts
+                        .iter()
+                        .find(|p| p.service == name)
+                        .map(|p| p.deadline)
+                        .unwrap_or_else(|| {
+                            Instant::now()
+                                + Duration::from_secs(self.services[idx].cfg.ready_timeout_secs)
+                        });
+                    let seen_running = self
+                        .services
+                        .iter()
+                        .position(|s| s.cfg.name == *dep)
+                        .is_some_and(|di| {
+                            matches!(self.services[di].state, ServiceState::Running(_))
+                        });
+                    if let Some(p) = self.pending_starts.iter_mut().find(|p| p.service == name) {
+                        p.waiting_on = dep.clone();
+                        p.seen_running = seen_running;
+                    } else {
+                        self.pending_starts.push(PendingStart {
+                            service: name.clone(),
+                            waiting_on: dep.clone(),
+                            deadline,
+                            seen_running,
+                        });
+                    }
+                    self.set_msg(format!("{name}: waiting for {dep}"));
+                    self.dirty = true;
+                    return true;
+                }
+            }
+        }
+        self.launch_service(idx, reset_restart)
+    }
+
+    fn launch_service(&mut self, idx: usize, reset_restart: bool) -> bool {
         let res = (|| -> anyhow::Result<()> {
             let (_, pane_id) = self.ensure_ids(idx)?;
             let svc = &self.services[idx];
@@ -3107,19 +4992,107 @@ impl App {
         match res {
             Ok(()) => {
                 self.services[idx].op = Op::None;
+                self.services[idx].restart_pending = None;
+                if reset_restart {
+                    self.services[idx].restart_attempts = 0;
+                    self.services[idx].running_since = None;
+                }
                 let name = self.services[idx].cfg.name.clone();
                 self.set_msg(format!("{name}: start sent"));
                 self.dirty = true;
                 true
             }
             Err(e) => {
+                self.services[idx].restart_pending = None;
                 self.set_msg(format!("start failed: {e}"));
                 false
             }
         }
     }
 
+    fn process_pending_starts(&mut self, now: Instant) {
+        let mut progressed = true;
+        let mut guard = 0;
+        while progressed && guard < 32 {
+            progressed = false;
+            guard += 1;
+            let mut idx = 0;
+            while idx < self.pending_starts.len() {
+                let service = self.pending_starts[idx].service.clone();
+                let waiting_on = self.pending_starts[idx].waiting_on.clone();
+                let deadline = self.pending_starts[idx].deadline;
+                let Some(si) = self.services.iter().position(|s| s.cfg.name == service) else {
+                    self.pending_starts.remove(idx);
+                    continue;
+                };
+                if matches!(self.services[si].state, ServiceState::Running(_)) {
+                    self.pending_starts.remove(idx);
+                    continue;
+                }
+                let dep_state = self
+                    .services
+                    .iter()
+                    .position(|s| s.cfg.name == waiting_on)
+                    .map(|di| {
+                        let svc = &self.services[di];
+                        let pending = self
+                            .pending_starts
+                            .iter()
+                            .any(|p| p.service == svc.cfg.name);
+                        (svc.state.clone(), svc.restart_pending.is_some(), pending)
+                    });
+                if let Some((ref dep_state, restarting, dep_pending)) = dep_state {
+                    if matches!(dep_state, ServiceState::Running(_)) {
+                        self.pending_starts[idx].seen_running = true;
+                    }
+                    let seen_running = self.pending_starts[idx].seen_running;
+                    let reason = match dep_state {
+                        ServiceState::Crashed(code) => Some(format!("crashed, exit {code}")),
+                        ServiceState::Idle if seen_running => Some("stopped".to_string()),
+                        ServiceState::Missing => Some("missing".to_string()),
+                        _ => None,
+                    };
+                    if let Some(reason) = reason {
+                        if !restarting && !dep_pending {
+                            self.pending_starts.remove(idx);
+                            self.set_msg(format!(
+                                "{service}: dependency {waiting_on} failed ({reason})"
+                            ));
+                            continue;
+                        }
+                    }
+                }
+                if now >= deadline {
+                    self.pending_starts.remove(idx);
+                    self.set_msg(format!(
+                        "{service}: readiness timeout waiting for {waiting_on}"
+                    ));
+                    continue;
+                }
+                let ready = match self.services.iter().position(|s| s.cfg.name == waiting_on) {
+                    Some(di) => self.dep_ready(di),
+                    None => self.services[si]
+                        .cfg
+                        .depends_on
+                        .iter()
+                        .filter_map(|d| self.services.iter().position(|s| s.cfg.name == *d))
+                        .all(|di| self.dep_ready(di)),
+                };
+                if ready {
+                    self.pending_starts.remove(idx);
+                    self.start_service_inner(si, false);
+                    progressed = true;
+                    continue;
+                }
+                idx += 1;
+            }
+        }
+    }
+
     fn send_ctrl_c(&mut self, idx: usize) {
+        let name = self.services[idx].cfg.name.clone();
+        self.pending_starts.retain(|p| p.service != name);
+        self.services[idx].restart_pending = None;
         if let Some((_, pane)) = self.services[idx].ids.clone() {
             let r = self.backend.send_key(&pane, "C-c");
             self.report(r);
@@ -3127,22 +5100,8 @@ impl App {
     }
 
     pub fn handle_mouse(&mut self, me: MouseEvent) {
-        if self.help_open
-            || self.mode == Mode::ConfirmKill
-            || self.mode == Mode::ConfirmBulk
-            || self.filter_editing
-            || self.palette_open
-            || self.service_editor.is_some()
-            || self.env_editor.is_some()
-            || self.workspace_picker.is_some()
-            || self.edit_failure.is_some()
-            || self.messages_open
-            || self.details_open
-            || self.global_search.is_some()
-            || self.theme_picker.is_some()
-            || self.keymap_editor.is_some()
-            || self.overview.is_some()
-        {
+        if self.handle_overlay_mouse(me) {
+            self.dirty = true;
             return;
         }
         match me.kind {
@@ -3177,7 +5136,21 @@ impl App {
                 };
                 if self.focus != target {
                     self.focus = target;
+                    self.split_focus_right = false;
                     self.dirty = true;
+                }
+                if self.focus == Focus::Preview
+                    && self.split
+                    && crate::ui::split_right_contains(
+                        self.term_size,
+                        self.zoom,
+                        self.selected,
+                        self.services.len(),
+                        me.column,
+                        me.row,
+                    )
+                {
+                    self.split_focus_right = true;
                 }
                 return;
             }
@@ -3235,6 +5208,15 @@ impl App {
                             }
                         } else {
                             self.focus = Focus::Preview;
+                            self.split_focus_right = self.split
+                                && crate::ui::split_right_contains(
+                                    self.term_size,
+                                    self.zoom,
+                                    self.selected,
+                                    self.services.len(),
+                                    me.column,
+                                    me.row,
+                                );
                         }
                     }
                 }
@@ -3255,6 +5237,236 @@ impl App {
             _ => return,
         }
         self.dirty = true;
+    }
+
+    fn handle_overlay_mouse(&mut self, me: MouseEvent) -> bool {
+        let active = self.edit_failure.is_some()
+            || matches!(self.mode, Mode::ConfirmKill | Mode::ConfirmBulk)
+            || self.help_open
+            || self.graph_open
+            || self.details_open
+            || self.messages_open
+            || self.global_search.is_some()
+            || self.palette_open
+            || self.service_editor.is_some()
+            || self.env_editor.is_some()
+            || self.settings_editor.is_some()
+            || self.task_manager_open
+            || self.keymap_editor.is_some()
+            || self.theme_picker.is_some()
+            || self.workspace_picker.is_some()
+            || self.overview.is_some()
+            || self.profile_picker.is_some()
+            || self.filter_editing
+            || self.log_filter_editing
+            || self.search_editing;
+        if !active {
+            return false;
+        }
+        match me.kind {
+            MouseEventKind::ScrollUp => self.scroll_overlay(true),
+            MouseEventKind::ScrollDown => self.scroll_overlay(false),
+            MouseEventKind::Down(MouseButton::Left) => {
+                if let Some(hit) = crate::ui::overlay_hit(self, me.column, me.row) {
+                    match hit {
+                        crate::ui::OverlayHit::Palette(i) => self.palette_selected = i,
+                        crate::ui::OverlayHit::Workspace(i) => {
+                            if let Some(p) = self.workspace_picker.as_mut() {
+                                p.selected = i;
+                            }
+                        }
+                        crate::ui::OverlayHit::Theme(i) => {
+                            self.theme_picker = Some(i);
+                            self.theme = Theme::from_index(i);
+                        }
+                        crate::ui::OverlayHit::Keymap(i) => {
+                            if let Some(ed) = self.keymap_editor.as_mut() {
+                                ed.selected = i;
+                            }
+                        }
+                        crate::ui::OverlayHit::Overview(i) => self.overview = Some(i),
+                        crate::ui::OverlayHit::GlobalSearch(i) => {
+                            if let Some(gs) = self.global_search.as_mut() {
+                                gs.selected = i;
+                            }
+                        }
+                        crate::ui::OverlayHit::Profile(i) => {
+                            if let Some(p) = self.profile_picker.as_mut() {
+                                p.selected = i;
+                            }
+                        }
+                        crate::ui::OverlayHit::Task(i) => {
+                            self.task_manager_selected = i;
+                            self.task_delete_confirm = None;
+                            self.task_scroll = 0;
+                        }
+                        crate::ui::OverlayHit::ServiceEditor(i) => {
+                            if let Some(ed) = self.service_editor.as_mut() {
+                                ed.selected = i;
+                                ed.confirm_discard = false;
+                            }
+                        }
+                        crate::ui::OverlayHit::TaskEditor(i) => {
+                            if let Some(ed) = self.task_editor.as_mut() {
+                                ed.selected = i;
+                                ed.confirm_discard = false;
+                            }
+                        }
+                        crate::ui::OverlayHit::Settings(i) => {
+                            if let Some(ed) = self.settings_editor.as_mut() {
+                                ed.selected = i;
+                                ed.confirm_discard = false;
+                            }
+                        }
+                        crate::ui::OverlayHit::EnvEditor(i) => {
+                            if let Some(ed) = self.env_editor.as_mut() {
+                                ed.selected = i;
+                                ed.confirm_discard = false;
+                            }
+                        }
+                        crate::ui::OverlayHit::ScrollPage(dir) => {
+                            for _ in 0..8usize {
+                                self.scroll_overlay(dir < 0);
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        true
+    }
+
+    fn scroll_overlay(&mut self, up: bool) {
+        let step: usize = 1;
+        if self.help_open {
+            self.help_scroll = if up {
+                self.help_scroll.saturating_sub(3)
+            } else {
+                self.help_scroll.saturating_add(3)
+            };
+        } else if self.graph_open {
+            let last = self.graph_order().len().saturating_sub(1);
+            if up {
+                self.graph_selected = self.graph_selected.saturating_sub(step);
+            } else {
+                self.graph_selected = (self.graph_selected + step).min(last);
+            }
+        } else if self.details_open {
+            self.details_scroll = if up {
+                self.details_scroll.saturating_sub(3)
+            } else {
+                self.details_scroll.saturating_add(3)
+            };
+        } else if self.messages_open {
+            self.messages_scroll = if up {
+                self.messages_scroll.saturating_sub(3)
+            } else {
+                self.messages_scroll.saturating_add(3)
+            };
+        } else if let Some(gs) = self.global_search.as_mut() {
+            if up {
+                gs.selected = gs.selected.saturating_sub(step);
+            } else {
+                gs.selected = gs.selected.saturating_add(step);
+            }
+        } else if self.palette_open {
+            if up {
+                self.palette_selected = self.palette_selected.saturating_sub(1);
+            } else {
+                let len = self.palette_items().len();
+                self.palette_selected = (self.palette_selected + 1).min(len.saturating_sub(1));
+            }
+        } else if let Some(idx) = self.theme_picker {
+            let next = if up {
+                (idx + Theme::ALL.len() - 1) % Theme::ALL.len()
+            } else {
+                (idx + 1) % Theme::ALL.len()
+            };
+            self.theme_picker = Some(next);
+            self.theme = Theme::from_index(next);
+        } else if self.keymap_editor.is_some() {
+            let len = self
+                .keymap_editor
+                .as_ref()
+                .map(|e| e.visible_actions().len())
+                .unwrap_or(0);
+            if let Some(ed) = self.keymap_editor.as_mut() {
+                if up {
+                    ed.selected = ed.selected.saturating_sub(1);
+                } else {
+                    ed.selected = (ed.selected + 1).min(len.saturating_sub(1));
+                }
+            }
+        } else if self.workspace_picker.is_some() {
+            let len = self
+                .workspace_picker
+                .as_ref()
+                .map(|p| p.visible_indices().len())
+                .unwrap_or(0);
+            if let Some(p) = self.workspace_picker.as_mut() {
+                if up {
+                    p.selected = p.selected.saturating_sub(1);
+                } else {
+                    p.selected = (p.selected + 1).min(len.saturating_sub(1));
+                }
+            }
+        } else if self.overview.is_some() {
+            let visible = self.overview_indices();
+            if !visible.is_empty() {
+                let cur = self.overview.unwrap_or(0);
+                let pos = visible.iter().position(|&i| i == cur).unwrap_or(0);
+                let next = if up {
+                    pos.saturating_sub(1)
+                } else {
+                    (pos + 1).min(visible.len() - 1)
+                };
+                self.overview = Some(visible[next]);
+            }
+        } else if let Some(p) = self.profile_picker.as_mut() {
+            let last = p.names.len();
+            if up {
+                p.selected = p.selected.saturating_sub(1);
+            } else {
+                p.selected = (p.selected + 1).min(last);
+            }
+        } else if self.task_manager_open && self.task_editor.is_none() {
+            let len = self.tasks.len();
+            if up {
+                self.task_manager_selected = self.task_manager_selected.saturating_sub(1);
+            } else {
+                self.task_manager_selected =
+                    (self.task_manager_selected + 1).min(len.saturating_sub(1));
+            }
+        } else if self.service_editor.is_some() {
+            if let Some(ed) = self.service_editor.as_mut() {
+                if up {
+                    ed.selected = ed.selected.saturating_sub(1);
+                } else {
+                    ed.selected = (ed.selected + 1).min(ed.fields.len().saturating_sub(1));
+                }
+            }
+        } else if self.env_editor.is_some() {
+            if let Some(ed) = self.env_editor.as_mut() {
+                ed.move_selection(up);
+            }
+        } else if self.settings_editor.is_some() {
+            if let Some(ed) = self.settings_editor.as_mut() {
+                if up {
+                    ed.selected = ed.selected.saturating_sub(1);
+                } else {
+                    ed.selected = (ed.selected + 1).min(ed.fields.len().saturating_sub(1));
+                }
+            }
+        } else if self.task_editor.is_some() {
+            if let Some(ed) = self.task_editor.as_mut() {
+                if up {
+                    ed.selected = ed.selected.saturating_sub(1);
+                } else {
+                    ed.selected = (ed.selected + 1).min(ed.fields.len().saturating_sub(1));
+                }
+            }
+        }
     }
 
     fn handle_interactive_key(&mut self, key: KeyEvent) {
@@ -3311,7 +5523,8 @@ impl App {
 
     fn scroll_selected_lines(&mut self, up: bool) {
         let vp = self.viewport();
-        let svc = &mut self.services[self.selected];
+        let idx = self.active_preview_index();
+        let svc = &mut self.services[idx];
         if up {
             svc.preview.scroll_up_by(vp, 1);
         } else {
@@ -3321,7 +5534,8 @@ impl App {
 
     fn scroll_selected(&mut self, delta: i32) {
         let vp = self.viewport();
-        let svc = &mut self.services[self.selected];
+        let idx = self.active_preview_index();
+        let svc = &mut self.services[idx];
         if delta < 0 {
             svc.preview.scroll_up_by(vp, (-delta) as usize);
         } else {
@@ -3354,93 +5568,13 @@ impl App {
             self.handle_edit_failure_key(key, ctrl, alt);
             return;
         }
-        if self.workspace_picker.is_some() {
-            let mut close = false;
-            let mut open: Option<PathBuf> = None;
-            let close_by_key =
-                self.bound("quit", code, ctrl, alt) || self.bound("workspace", code, ctrl, alt);
-            {
-                let picker = self.workspace_picker.as_mut().expect("picker checked");
-                let last = picker.entries.len().saturating_sub(1);
-                match code {
-                    KeyCode::Esc if !ctrl && !alt => close = true,
-                    KeyCode::Char('c') if ctrl && !alt => close = true,
-                    _ if close_by_key => {
-                        close = true;
-                    }
-                    KeyCode::Char('j') | KeyCode::Down if !ctrl && !alt => {
-                        picker.selected = (picker.selected + 1).min(last);
-                    }
-                    KeyCode::Char('k') | KeyCode::Up if !ctrl && !alt => {
-                        picker.selected = picker.selected.saturating_sub(1);
-                    }
-                    KeyCode::PageDown if !ctrl && !alt => {
-                        picker.selected = (picker.selected + 10).min(last);
-                    }
-                    KeyCode::PageUp if !ctrl && !alt => {
-                        picker.selected = picker.selected.saturating_sub(10);
-                    }
-                    KeyCode::Home if !ctrl && !alt => picker.selected = 0,
-                    KeyCode::End if !ctrl && !alt => picker.selected = last,
-                    KeyCode::Enter if !ctrl && !alt => {
-                        if let Some(entry) = picker.entries.get(picker.selected) {
-                            open = Some(entry.path.clone());
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            if close {
-                self.workspace_picker = None;
-            }
-            if let Some(path) = open {
-                self.workspace_picker = None;
-                self.workspace_request = Some(path);
-            }
-            return;
-        }
-        if self.env_editor.is_some() {
-            self.handle_env_editor_key(key, ctrl, alt);
-            return;
-        }
-        if self.service_editor.is_some() {
-            self.handle_editor_key(key, ctrl, alt);
-            return;
-        }
-        if self.keymap_editor.is_some() {
-            self.handle_keymap_editor_key(key, ctrl, alt);
-            return;
-        }
-        if self.overview.is_some() {
-            self.handle_overview_key(key, ctrl, alt);
-            return;
-        }
-        if self.messages_open {
-            self.handle_messages_key(key, ctrl, alt);
-            return;
-        }
-        if self.details_open {
-            self.handle_details_key(key, ctrl, alt);
-            return;
-        }
-        if self.global_search.is_some() {
-            self.handle_global_search_key(key, ctrl, alt);
-            return;
-        }
-        if self.theme_picker.is_some() {
-            self.handle_theme_picker_key(key, ctrl, alt);
-            return;
-        }
-        if self.palette_open {
-            self.handle_palette_key(key, ctrl, alt);
-            return;
-        }
         if self.help_open {
             match key.code {
                 KeyCode::Esc => {
                     self.help_open = false;
                     self.help_query.clear();
                     self.help_scroll = 0;
+                    self.help_context = None;
                 }
                 KeyCode::Backspace => {
                     self.help_query.pop();
@@ -3462,6 +5596,230 @@ impl App {
                 }
                 _ => {}
             }
+            return;
+        }
+        if code == KeyCode::Char('?') && !ctrl && !alt {
+            let context = if self.graph_open {
+                Some("graph")
+            } else if self.details_open {
+                Some("details")
+            } else if self.messages_open {
+                Some("messages")
+            } else if self.overview.is_some() {
+                Some("overview")
+            } else if self.profile_picker.is_some() {
+                Some("profile")
+            } else if self.theme_picker.is_some() {
+                Some("theme")
+            } else if self.settings_editor.as_ref().is_some_and(|e| !e.editing) {
+                Some("settings")
+            } else if self.task_manager_open && self.task_editor.is_none() {
+                Some("tasks")
+            } else if self
+                .keymap_editor
+                .as_ref()
+                .is_some_and(|e| !e.capturing && !e.filter_editing)
+            {
+                Some("keymap")
+            } else if self.service_editor.as_ref().is_some_and(|e| !e.editing) {
+                Some("editor")
+            } else if self.env_editor.as_ref().is_some_and(|e| !e.editing) {
+                Some("env")
+            } else if matches!(self.mode, Mode::ConfirmKill | Mode::ConfirmBulk) {
+                Some("confirm")
+            } else {
+                None
+            };
+            if let Some(ctx) = context {
+                self.open_help(Some(ctx));
+                return;
+            }
+        }
+        if self.profile_picker.is_some() {
+            let mut close = false;
+            let mut apply: Option<usize> = None;
+            if let Some(picker) = self.profile_picker.as_mut() {
+                let last = picker.names.len();
+                match code {
+                    KeyCode::Esc | KeyCode::Char('q') if !ctrl && !alt => close = true,
+                    KeyCode::Up | KeyCode::Char('k') if !ctrl && !alt => {
+                        picker.selected = picker.selected.saturating_sub(1);
+                    }
+                    KeyCode::Down | KeyCode::Char('j') if !ctrl && !alt => {
+                        picker.selected = (picker.selected + 1).min(last);
+                    }
+                    KeyCode::Home if !ctrl && !alt => picker.selected = 0,
+                    KeyCode::End if !ctrl && !alt => picker.selected = last,
+                    KeyCode::Enter if !ctrl && !alt => apply = Some(picker.selected),
+                    _ => {}
+                }
+            }
+            if close {
+                self.profile_picker = None;
+            }
+            if let Some(sel) = apply {
+                self.apply_profile_picker(sel);
+            }
+            self.dirty = true;
+            return;
+        }
+        if self.settings_editor.is_some() {
+            self.handle_settings_key(key, ctrl, alt);
+            return;
+        }
+        if self.task_manager_open {
+            self.handle_task_manager_key(key, ctrl, alt, now);
+            return;
+        }
+        if self.workspace_picker.is_some() {
+            let mut close = false;
+            let mut open: Option<PathBuf> = None;
+            let mut remove: Option<PathBuf> = None;
+            let close_by_key =
+                self.bound("quit", code, ctrl, alt) || self.bound("workspace", code, ctrl, alt);
+            {
+                let picker = self.workspace_picker.as_mut().expect("picker checked");
+                let visible = picker.visible_indices();
+                let last = visible.len().saturating_sub(1);
+                match code {
+                    KeyCode::Esc if !ctrl && !alt => {
+                        if picker.query.is_empty() {
+                            close = true;
+                        } else {
+                            picker.query.clear();
+                            picker.selected = 0;
+                        }
+                    }
+                    KeyCode::Char('c') if ctrl && !alt => close = true,
+                    _ if close_by_key => {
+                        close = true;
+                    }
+                    KeyCode::Char('j') | KeyCode::Down if !ctrl && !alt => {
+                        picker.selected = (picker.selected + 1).min(last);
+                    }
+                    KeyCode::Char('k') | KeyCode::Up if !ctrl && !alt => {
+                        picker.selected = picker.selected.saturating_sub(1);
+                    }
+                    KeyCode::PageDown if !ctrl && !alt => {
+                        picker.selected = (picker.selected + 10).min(last);
+                    }
+                    KeyCode::PageUp if !ctrl && !alt => {
+                        picker.selected = picker.selected.saturating_sub(10);
+                    }
+                    KeyCode::Home if !ctrl && !alt => picker.selected = 0,
+                    KeyCode::End if !ctrl && !alt => picker.selected = last,
+                    KeyCode::Char('u') if ctrl && !alt => {
+                        picker.query.clear();
+                        picker.selected = 0;
+                    }
+                    KeyCode::Backspace if !ctrl && !alt => {
+                        picker.query.pop();
+                        picker.selected = 0;
+                    }
+                    KeyCode::Enter if !ctrl && !alt => {
+                        if let Some(&idx) = visible.get(picker.selected) {
+                            if let Some(entry) = picker.entries.get(idx) {
+                                open = Some(entry.path.clone());
+                            }
+                        }
+                    }
+                    KeyCode::Delete if !ctrl && !alt => {
+                        if let Some(&idx) = visible.get(picker.selected) {
+                            if let Some(entry) = picker.entries.get(idx) {
+                                remove = Some(entry.path.clone());
+                            }
+                        }
+                    }
+                    KeyCode::Char(c) if !ctrl && !alt => {
+                        picker.query.push(c);
+                        picker.selected = 0;
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(path) = remove {
+                let _ = workspaces::unregister(&path);
+                if let Some(picker) = self.workspace_picker.as_mut() {
+                    picker.entries.retain(|e| e.path != path);
+                    picker.selected = picker
+                        .selected
+                        .min(picker.visible_indices().len().saturating_sub(1));
+                }
+                self.set_msg(format!("removed workspace: {}", path.display()));
+            }
+            if close {
+                self.workspace_picker = None;
+            }
+            if let Some(path) = open {
+                self.workspace_picker = None;
+                self.workspace_request = Some(path);
+            }
+            self.dirty = true;
+            return;
+        }
+        if self.env_editor.is_some() {
+            self.handle_env_editor_key(key, ctrl, alt);
+            return;
+        }
+        if self.service_editor.is_some() {
+            self.handle_editor_key(key, ctrl, alt);
+            return;
+        }
+        if self.keymap_editor.is_some() {
+            self.handle_keymap_editor_key(key, ctrl, alt);
+            return;
+        }
+        if self.overview.is_some() {
+            self.handle_overview_key(key, ctrl, alt, now);
+            return;
+        }
+        if self.messages_open {
+            self.handle_messages_key(key, ctrl, alt);
+            return;
+        }
+        if self.graph_open {
+            self.handle_graph_key(key, ctrl, alt);
+            return;
+        }
+        if self.details_open {
+            self.handle_details_key(key, ctrl, alt);
+            return;
+        }
+        if self.global_search.is_some() {
+            self.handle_global_search_key(key, ctrl, alt);
+            return;
+        }
+        if self.theme_picker.is_some() {
+            self.handle_theme_picker_key(key, ctrl, alt);
+            return;
+        }
+        if self.palette_open {
+            self.handle_palette_key(key, ctrl, alt);
+            return;
+        }
+        if self.log_filter_editing {
+            match key.code {
+                KeyCode::Esc => self.clear_log_filter(),
+                KeyCode::Enter => {
+                    if self.log_filter_query.trim().is_empty() {
+                        self.clear_log_filter();
+                    } else {
+                        self.log_filter_editing = false;
+                        self.set_msg(format!("output filter: {:?}", self.log_filter_query));
+                    }
+                }
+                KeyCode::Backspace => {
+                    self.log_filter_query.pop();
+                }
+                KeyCode::Char('u') if ctrl => {
+                    self.log_filter_query.clear();
+                }
+                KeyCode::Char(c) if !ctrl && !alt => {
+                    self.log_filter_query.push(c);
+                }
+                _ => {}
+            }
+            self.dirty = true;
             return;
         }
         if self.filter_editing {
@@ -3568,9 +5926,18 @@ impl App {
             _ if self.bound("keymap_editor", code, ctrl, alt) => {
                 self.keymap_editor = Some(KeymapEditor::default());
             }
+            _ if self.bound("profile", code, ctrl, alt) => self.open_profile_picker(),
+            _ if self.bound("settings", code, ctrl, alt) => self.open_settings_editor(),
+            _ if self.bound("tasks", code, ctrl, alt) => self.open_task_manager(),
+            _ if self.bound("wrap", code, ctrl, alt) => self.toggle_wrap(),
+            _ if self.bound("log_filter", code, ctrl, alt) => self.open_log_filter(),
+            _ if self.bound("pan_left", code, ctrl, alt) => self.pan_output(false),
+            _ if self.bound("pan_right", code, ctrl, alt) => self.pan_output(true),
+            _ if self.bound("split_next", code, ctrl, alt) => self.next_split_neighbor(),
             _ if self.bound("collapse", code, ctrl, alt) => self.toggle_selected_group(),
             _ if self.bound("split", code, ctrl, alt) => self.toggle_split(),
             _ if self.bound("overview", code, ctrl, alt) => self.open_overview(),
+            _ if self.bound("graph", code, ctrl, alt) => self.open_graph(),
             _ if self.bound("move_up", code, ctrl, alt) => self.move_selected_service(true),
             _ if self.bound("move_down", code, ctrl, alt) => self.move_selected_service(false),
             _ if self.bound("next_severity", code, ctrl, alt) => self.jump_severity(true),
@@ -3591,21 +5958,39 @@ impl App {
             _ if self.bound("back", code, ctrl, alt) && self.selection.is_some() => {
                 self.clear_selection();
             }
+            _ if self.bound("back", code, ctrl, alt) && !self.log_filter_query.is_empty() => {
+                self.clear_log_filter();
+            }
             KeyCode::Char(' ') if !ctrl && !alt && self.selection_keyboard => {
                 self.collapse_selection_to_head();
             }
             _ if self.bound("focus_next", code, ctrl, alt)
                 || self.bound("focus_prev", code, ctrl, alt) =>
             {
-                self.focus = match self.focus {
-                    Focus::Sidebar => Focus::Preview,
-                    Focus::Preview => Focus::Sidebar,
-                };
+                if self.split && self.services.len() > 1 && self.focus == Focus::Preview {
+                    self.split_focus_right = !self.split_focus_right;
+                } else {
+                    self.split_focus_right = false;
+                    self.focus = match self.focus {
+                        Focus::Sidebar => Focus::Preview,
+                        Focus::Preview => Focus::Sidebar,
+                    };
+                }
             }
-            _ if self.bound("focus_rail", code, ctrl, alt) => self.focus = Focus::Sidebar,
-            _ if self.bound("focus_preview", code, ctrl, alt) => self.focus = Focus::Preview,
-            _ if self.bound("back", code, ctrl, alt) && self.focus == Focus::Preview => {
+            _ if self.bound("focus_rail", code, ctrl, alt) => {
                 self.focus = Focus::Sidebar;
+                self.split_focus_right = false;
+            }
+            _ if self.bound("focus_preview", code, ctrl, alt) => {
+                self.focus = Focus::Preview;
+                self.split_focus_right = false;
+            }
+            _ if self.bound("back", code, ctrl, alt) && self.focus == Focus::Preview => {
+                if self.split_focus_right {
+                    self.split_focus_right = false;
+                } else {
+                    self.focus = Focus::Sidebar;
+                }
             }
             _ if self.bound("back", code, ctrl, alt)
                 && self.focus == Focus::Sidebar
@@ -3621,9 +6006,7 @@ impl App {
                 let _ = self.tx.send(PollCmd::Shutdown);
             }
             _ if self.bound("help", code, ctrl, alt) => {
-                self.help_open = true;
-                self.help_query.clear();
-                self.help_scroll = 0;
+                self.open_help(None);
             }
             _ if self.bound("kill", code, ctrl, alt) => {
                 self.mode = Mode::ConfirmKill;
@@ -3672,7 +6055,9 @@ impl App {
                 }
             }
             _ if self.bound("interactive", code, ctrl, alt) => {
-                if self.selected_service().ids.is_some() {
+                if self.split && self.split_focus_right {
+                    self.set_msg("right split pane is read-only · Tab focuses the left pane");
+                } else if self.selected_service().ids.is_some() {
                     self.clear_search();
                     self.clear_selection();
                     self.focus = Focus::Preview;
@@ -3683,6 +6068,10 @@ impl App {
                 } else {
                     self.set_msg("service is missing: press s to recreate it");
                 }
+            }
+            _ if self.bound("start_deps", code, ctrl, alt) => {
+                let idx = self.selected;
+                self.start_selected_with_deps(idx);
             }
             _ if self.bound("start", code, ctrl, alt) => {
                 let idx = self.selected;
@@ -3696,6 +6085,10 @@ impl App {
                     }
                     Err(msg) => self.set_msg(msg),
                 }
+            }
+            _ if self.bound("stop_dependents", code, ctrl, alt) => {
+                let idx = self.selected;
+                self.stop_selected_with_dependents(idx);
             }
             _ if self.bound("stop", code, ctrl, alt) => {
                 let idx = self.selected;
@@ -3773,34 +6166,38 @@ impl App {
             }
             _ if self.bound("page_up", code, ctrl, alt) => {
                 let vp = self.viewport();
-                if self.selection_keyboard {
+                if self.selection_keyboard && !self.split_focus_right {
                     self.move_selection_head_by(-(vp.max(1) as i32));
                 } else {
-                    self.services[self.selected].preview.scroll_up_by(vp, vp);
+                    let idx = self.active_preview_index();
+                    self.services[idx].preview.scroll_up_by(vp, vp);
                 }
             }
             _ if self.bound("page_down", code, ctrl, alt) => {
                 let vp = self.viewport();
-                if self.selection_keyboard {
+                if self.selection_keyboard && !self.split_focus_right {
                     self.move_selection_head_by(vp.max(1) as i32);
                 } else {
-                    self.services[self.selected].preview.scroll_down_by(vp, vp);
+                    let idx = self.active_preview_index();
+                    self.services[idx].preview.scroll_down_by(vp, vp);
                 }
             }
             _ if self.bound("top", code, ctrl, alt) => {
-                if self.selection_keyboard {
+                if self.selection_keyboard && !self.split_focus_right {
                     self.set_selection_head_line(0);
                 } else {
                     let vp = self.viewport();
-                    self.services[self.selected].preview.scroll_to_top(vp);
+                    let idx = self.active_preview_index();
+                    self.services[idx].preview.scroll_to_top(vp);
                 }
             }
             _ if self.bound("follow", code, ctrl, alt) => {
-                if self.selection_keyboard {
+                if self.selection_keyboard && !self.split_focus_right {
                     let total = self.services[self.selected].preview.lines;
                     self.set_selection_head_line(total.saturating_sub(1));
                 } else {
-                    let svc = &mut self.services[self.selected];
+                    let idx = self.active_preview_index();
+                    let svc = &mut self.services[idx];
                     svc.preview.follow = true;
                     svc.preview.scroll_from_bottom = 0;
                     svc.preview.new_lines = 0;
@@ -3823,6 +6220,7 @@ mod tests {
             name: name.into(),
             cwd: std::path::PathBuf::from("/tmp"),
             cmd: "sleep 30".into(),
+            description: None,
             autostart: false,
             stop_timeout_secs: 15,
             env: Vec::new(),
@@ -3831,6 +6229,15 @@ mod tests {
             depends_on: Vec::new(),
             port: None,
             url: None,
+            restart: crate::config::RestartPolicy::No,
+            restart_delay_ms: 1000,
+            restart_max: 5,
+            restart_reset_secs: 30,
+            health_path: None,
+            health_timeout_ms: crate::config::DEFAULT_HEALTH_TIMEOUT_MS,
+            health_expect: None,
+            wait_for_ready: false,
+            ready_timeout_secs: 30,
         };
         Config {
             path: std::path::PathBuf::new(),
@@ -3840,11 +6247,14 @@ mod tests {
             stop_timeout_secs: 15,
             preview_lines: 500,
             log_dir: None,
+            log_max_bytes: 0,
+            log_max_files: 3,
             theme: Default::default(),
             theme_overrides: Default::default(),
             severity: Vec::new(),
             notify: false,
             profiles: Default::default(),
+            default_profile: None,
             keymap: Default::default(),
             active_profile: None,
             services: vec![svc("alpha"), svc("beta")],
@@ -4177,5 +6587,381 @@ mod tests {
         );
         assert_eq!(app.services[0].ids, None);
         assert_eq!(app.services[0].state, ServiceState::Missing);
+    }
+
+    fn restart_app(policy: crate::config::RestartPolicy, max: u32) -> (App, Instant) {
+        let mut cfg = test_cfg();
+        cfg.session = format!(
+            "s-restart-{}-{}",
+            policy.label(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        cfg.socket = Some(format!("tux-restart-test-{}", cfg.session));
+        cfg.services[0].restart = policy;
+        cfg.services[0].restart_delay_ms = 1000;
+        cfg.services[0].restart_max = max;
+        let app = App::new(
+            &cfg,
+            vec![
+                Some(("@0".into(), "%0".into())),
+                Some(("@1".into(), "%1".into())),
+            ],
+            Backend::new(cfg.socket.clone()),
+            mpsc::channel().0,
+            None,
+        );
+        (app, Instant::now())
+    }
+
+    fn idle_obs(name: &str, wid: &str, pid: &str) -> PaneObs {
+        PaneObs {
+            command: "bash".into(),
+            shell_in_foreground: Some(true),
+            ..obs(name, wid, pid)
+        }
+    }
+
+    fn write_crash_status(app: &App, service: &str, code: i32) {
+        let path = backend::exit_status_path(&app.backend, &app.session, service);
+        std::fs::write(path, format!("{code}\n")).unwrap();
+    }
+
+    #[test]
+    fn restart_backoff_doubles_and_caps() {
+        assert_eq!(restart_backoff_ms(0, 1), 0);
+        assert_eq!(restart_backoff_ms(1000, 1), 1000);
+        assert_eq!(restart_backoff_ms(1000, 2), 2000);
+        assert_eq!(restart_backoff_ms(1000, 4), 8000);
+        assert_eq!(restart_backoff_ms(1000, 20), 60_000);
+        assert_eq!(restart_backoff_ms(60_000, 2), 60_000);
+    }
+
+    #[test]
+    fn on_failure_schedules_restart_with_backoff_and_limit() {
+        use crate::config::RestartPolicy;
+        let (mut app, now) = restart_app(RestartPolicy::OnFailure, 2);
+        write_crash_status(&app, "alpha", 7);
+        app.apply(PollMsg::Panes(vec![idle_obs("alpha", "@0", "%0")]), now);
+        assert_eq!(app.services[0].state, ServiceState::Crashed(7));
+        assert_eq!(app.services[0].restart_attempts, 1);
+        assert_eq!(
+            app.services[0].restart_pending,
+            Some(now + Duration::from_millis(1000))
+        );
+        assert!(app
+            .status_msg
+            .as_ref()
+            .is_some_and(|(m, _)| m.contains("crashed (exit 7)")
+                && m.contains("restart attempt 1/2 in 1000ms")));
+
+        // Repeated observations of the same crash do not double-schedule.
+        app.apply(PollMsg::Panes(vec![idle_obs("alpha", "@0", "%0")]), now);
+        assert_eq!(app.services[0].restart_attempts, 1);
+
+        // Reaching the limit clears any pending restart.
+        app.services[0].restart_attempts = 2;
+        app.services[0].restart_pending = None;
+        app.services[0].state = ServiceState::Running("node".into());
+        app.apply(PollMsg::Panes(vec![idle_obs("alpha", "@0", "%0")]), now);
+        assert_eq!(app.services[0].state, ServiceState::Crashed(7));
+        assert_eq!(app.services[0].restart_attempts, 2);
+        assert!(app.services[0].restart_pending.is_none());
+        assert!(app
+            .status_msg
+            .as_ref()
+            .is_some_and(|(m, _)| m.contains("restart limit reached (2)")));
+    }
+
+    #[test]
+    fn restart_policy_modes_and_manual_stop_suppression() {
+        use crate::config::RestartPolicy;
+        // no: crash never schedules.
+        let (mut app, now) = restart_app(RestartPolicy::No, 3);
+        write_crash_status(&app, "alpha", 9);
+        app.apply(PollMsg::Panes(vec![idle_obs("alpha", "@0", "%0")]), now);
+        assert!(app.services[0].restart_pending.is_none());
+        assert_eq!(app.services[0].restart_attempts, 0);
+
+        // always: clean exit schedules.
+        let (mut app, now) = restart_app(RestartPolicy::Always, 3);
+        app.apply(PollMsg::Panes(vec![obs("alpha", "@0", "%0")]), now);
+        assert!(matches!(app.services[0].state, ServiceState::Running(_)));
+        app.apply(PollMsg::Panes(vec![idle_obs("alpha", "@0", "%0")]), now);
+        assert_eq!(app.services[0].state, ServiceState::Idle);
+        assert_eq!(app.services[0].restart_attempts, 1);
+        assert!(app.services[0].restart_pending.is_some());
+        assert!(app
+            .status_msg
+            .as_ref()
+            .is_some_and(|(m, _)| m.contains("exited cleanly")));
+
+        // on-failure: clean exit does not schedule.
+        let (mut app, now) = restart_app(RestartPolicy::OnFailure, 3);
+        app.apply(PollMsg::Panes(vec![obs("alpha", "@0", "%0")]), now);
+        app.apply(PollMsg::Panes(vec![idle_obs("alpha", "@0", "%0")]), now);
+        assert!(app.services[0].restart_pending.is_none());
+
+        // manual stop suppresses auto-restart.
+        let (mut app, now) = restart_app(RestartPolicy::Always, 3);
+        app.apply(PollMsg::Panes(vec![obs("alpha", "@0", "%0")]), now);
+        app.services[0].op = Op::Stopping {
+            since: now,
+            restart: false,
+        };
+        write_crash_status(&app, "alpha", 7);
+        app.apply(PollMsg::Panes(vec![idle_obs("alpha", "@0", "%0")]), now);
+        assert!(app.services[0].restart_pending.is_none());
+        assert_eq!(app.services[0].restart_attempts, 0);
+    }
+
+    #[test]
+    fn tick_fires_due_restart_and_stable_running_resets_attempts() {
+        use crate::config::RestartPolicy;
+        let (mut app, now) = restart_app(RestartPolicy::OnFailure, 3);
+        write_crash_status(&app, "alpha", 7);
+        app.apply(PollMsg::Panes(vec![idle_obs("alpha", "@0", "%0")]), now);
+        let due = app.services[0].restart_pending.expect("pending");
+        app.tick(due - Duration::from_millis(1));
+        assert!(app.services[0].restart_pending.is_some());
+        app.tick(due);
+        assert!(app.services[0].restart_pending.is_none());
+        assert_eq!(app.services[0].restart_attempts, 1);
+
+        app.services[0].state = ServiceState::Running("node".into());
+        app.services[0].running_since = Some(now);
+        app.services[0].restart_attempts = 3;
+        app.tick(now + Duration::from_secs(29));
+        assert_eq!(app.services[0].restart_attempts, 3);
+        app.tick(now + RESTART_STABLE_AFTER);
+        assert_eq!(app.services[0].restart_attempts, 0);
+
+        app.services[0].cfg.restart_reset_secs = 5;
+        app.services[0].running_since = Some(now);
+        app.services[0].restart_attempts = 2;
+        app.tick(now + Duration::from_secs(4));
+        assert_eq!(app.services[0].restart_attempts, 2);
+        app.tick(now + Duration::from_secs(5));
+        assert_eq!(app.services[0].restart_attempts, 0);
+    }
+
+    #[test]
+    fn config_change_resets_restart_state() {
+        let dir = std::env::temp_dir().join(format!(
+            "tux-restart-reload-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tux.json");
+        std::fs::write(
+            &path,
+            "{\"session\": \"s\", \"services\": [{\"name\": \"alpha\", \"cmd\": \"sleep 30\", \"restart\": \"no\"}]}",
+        )
+        .unwrap();
+        let cfg = crate::config::load(&path).unwrap();
+        let mut app = App::new(
+            &cfg,
+            vec![Some(("@0".into(), "%0".into()))],
+            Backend::recording(),
+            mpsc::channel().0,
+            None,
+        );
+        app.services[0].restart_attempts = 2;
+        app.services[0].restart_pending = Some(Instant::now());
+        std::fs::write(
+            &path,
+            "{\"session\": \"s\", \"services\": [{\"name\": \"alpha\", \"cmd\": \"sleep 30\", \"restart\": \"always\"}]}",
+        )
+        .unwrap();
+        app.try_reload_config().unwrap();
+        assert_eq!(
+            app.services[0].cfg.restart,
+            crate::config::RestartPolicy::Always
+        );
+        assert_eq!(app.services[0].restart_attempts, 0);
+        assert!(app.services[0].restart_pending.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    fn readiness_cfg() -> Config {
+        let mut cfg = test_cfg();
+        cfg.services[0].port = Some(18081);
+        cfg.services[0].health_path = Some("/ready".into());
+        cfg.services[1].depends_on = vec!["alpha".into()];
+        cfg.services[1].wait_for_ready = true;
+        cfg.services[1].ready_timeout_secs = 5;
+        cfg
+    }
+
+    #[test]
+    fn wait_for_ready_queues_until_dependency_health_then_launches() {
+        let cfg = readiness_cfg();
+        let backend = Backend::recording();
+        let (tx, rx) = mpsc::channel();
+        let mut app = App::new(&cfg, vec![None, None], backend.clone(), tx, None);
+        app.services[0].state = ServiceState::Idle;
+        let mut targets = None;
+        while let Ok(cmd) = rx.try_recv() {
+            if let PollCmd::HealthConfig(t) = cmd {
+                targets = Some(t);
+            }
+        }
+        let targets = targets.expect("health config sent");
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].service, "alpha");
+        assert_eq!(targets[0].port, 18081);
+        assert_eq!(targets[0].path.as_deref(), Some("/ready"));
+
+        assert!(app.start_service(1));
+        assert_eq!(app.pending_starts.len(), 1);
+        assert_eq!(app.pending_starts[0].service, "beta");
+        assert_eq!(app.pending_starts[0].waiting_on, "alpha");
+        assert!(app
+            .status_msg
+            .as_ref()
+            .is_some_and(|(m, _)| m.contains("beta: waiting for alpha")));
+        assert!(backend
+            .recorded()
+            .iter()
+            .any(|r| r.contains("StartService")));
+
+        let now = Instant::now();
+        let (wid, pid) = app.services[0].ids.clone().expect("alpha ids");
+        app.apply(PollMsg::Panes(vec![obs("alpha", &wid, &pid)]), now);
+        assert_eq!(
+            app.pending_starts.len(),
+            1,
+            "running without port ready waits"
+        );
+        app.apply(
+            PollMsg::Health(std::collections::HashMap::from([(
+                "alpha".to_string(),
+                false,
+            )])),
+            now,
+        );
+        assert_eq!(app.pending_starts.len(), 1);
+
+        let starts_before = backend
+            .recorded()
+            .iter()
+            .filter(|r| r.contains("StartService"))
+            .count();
+        app.apply(
+            PollMsg::Health(std::collections::HashMap::from([(
+                "alpha".to_string(),
+                true,
+            )])),
+            now,
+        );
+        assert!(app.pending_starts.is_empty());
+        let starts_after = backend
+            .recorded()
+            .iter()
+            .filter(|r| r.contains("StartService"))
+            .count();
+        assert_eq!(starts_after, starts_before + 1);
+        assert!(app
+            .status_msg
+            .as_ref()
+            .is_some_and(|(m, _)| m.contains("beta: start sent")));
+    }
+
+    #[test]
+    fn wait_for_ready_times_out_and_clears_on_stop() {
+        let cfg = readiness_cfg();
+        let backend = Backend::recording();
+        let (tx, _rx) = mpsc::channel();
+        let mut app = App::new(&cfg, vec![None, None], backend, tx, None);
+        app.services[0].state = ServiceState::Idle;
+        assert!(app.start_service(1));
+        let deadline = app.pending_starts[0].deadline;
+        app.tick(deadline - Duration::from_millis(1));
+        assert_eq!(app.pending_starts.len(), 1);
+        app.pending_starts[0].deadline = Instant::now() - Duration::from_millis(1);
+        app.tick(Instant::now());
+        assert!(app.pending_starts.is_empty());
+        assert!(app
+            .status_msg
+            .as_ref()
+            .is_some_and(|(m, _)| m.contains("beta: readiness timeout waiting for alpha")));
+
+        assert!(app.start_service(1));
+        assert_eq!(app.pending_starts.len(), 1);
+        app.send_ctrl_c(1);
+        assert!(app.pending_starts.is_empty());
+    }
+
+    #[test]
+    fn wait_for_ready_fails_when_dependency_fails_unless_restarting() {
+        let cfg = readiness_cfg();
+        let backend = Backend::recording();
+        let (tx, _rx) = mpsc::channel();
+        let mut app = App::new(&cfg, vec![None, None], backend, tx, None);
+        let now = Instant::now();
+        app.services[0].state = ServiceState::Idle;
+        assert!(app.start_service(1));
+        assert_eq!(app.pending_starts.len(), 1);
+
+        app.services[0].state = ServiceState::Crashed(2);
+        app.services[0].restart_pending = Some(now + Duration::from_secs(5));
+        app.tick(now + Duration::from_secs(1));
+        assert_eq!(
+            app.pending_starts.len(),
+            1,
+            "waits while dependency restarts"
+        );
+
+        app.services[0].restart_pending = None;
+        app.tick(now + Duration::from_secs(2));
+        assert!(app.pending_starts.is_empty());
+        assert!(app
+            .status_msg
+            .as_ref()
+            .is_some_and(|(m, _)| m.contains("beta: dependency alpha failed (crashed, exit 2)")));
+
+        app.services[0].state = ServiceState::Missing;
+        assert!(app.start_service(1));
+        app.tick(now + Duration::from_secs(3));
+        assert!(app.pending_starts.is_empty());
+        assert!(app
+            .status_msg
+            .as_ref()
+            .is_some_and(|(m, _)| m.contains("beta: dependency alpha failed (missing)")));
+    }
+
+    #[test]
+    fn wait_for_ready_without_dep_port_launches_when_dependency_runs() {
+        let mut cfg = readiness_cfg();
+        cfg.services[0].port = None;
+        cfg.services[0].health_path = None;
+        let backend = Backend::recording();
+        let (tx, _rx) = mpsc::channel();
+        let mut app = App::new(&cfg, vec![None, None], backend.clone(), tx, None);
+        app.services[0].state = ServiceState::Idle;
+        assert!(app.start_service(1));
+        assert_eq!(app.pending_starts.len(), 1);
+        let before = backend
+            .recorded()
+            .iter()
+            .filter(|r| r.contains("StartService"))
+            .count();
+        let (wid, pid) = app.services[0].ids.clone().expect("alpha ids");
+        app.apply(
+            PollMsg::Panes(vec![obs("alpha", &wid, &pid)]),
+            Instant::now(),
+        );
+        assert!(app.pending_starts.is_empty());
+        let after = backend
+            .recorded()
+            .iter()
+            .filter(|r| r.contains("StartService"))
+            .count();
+        assert_eq!(after, before + 1);
     }
 }

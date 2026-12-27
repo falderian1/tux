@@ -2,6 +2,7 @@ use crate::backend::{Backend, CursorPos, PaneObs, PaneUsage};
 use crate::state::{plain_text_to_text, strip_ansi, trim_trailing_blanks};
 use ratatui::text::Text;
 use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::thread::{self, JoinHandle};
@@ -24,6 +25,15 @@ pub enum PollMsg {
     Error(String),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HealthTarget {
+    pub service: String,
+    pub port: u16,
+    pub path: Option<String>,
+    pub timeout_ms: u64,
+    pub expect: Option<String>,
+}
+
 pub enum PollCmd {
     Select { window_id: String, pane_id: String },
     Watch { panes: Vec<(String, String)> },
@@ -32,7 +42,7 @@ pub enum PollCmd {
     Resume,
     Shutdown,
     CaptureNow,
-    HealthConfig(Vec<(String, u16)>),
+    HealthConfig(Vec<HealthTarget>),
 }
 
 const PANES_INTERVAL: Duration = Duration::from_millis(500);
@@ -60,7 +70,7 @@ pub fn spawn(
         let mut next_watch = Instant::now();
         let mut next_usage = Instant::now();
         let mut next_health = Instant::now();
-        let mut health_targets: Vec<(String, u16)> = Vec::new();
+        let mut health_targets: Vec<HealthTarget> = Vec::new();
         let mut force_capture = true;
         let mut last_pane: Option<String> = None;
         let mut last_bytes: Vec<u8> = Vec::new();
@@ -180,16 +190,12 @@ pub fn spawn(
                         if !health_targets.is_empty() && now >= next_health {
                             next_health = now + USAGE_INTERVAL;
                             let mut health = HashMap::new();
-                            for (service, port) in &health_targets {
-                                let present =
-                                    panes.iter().any(|p| !p.dead && p.window_name == *service);
-                                let ready = present
-                                    && TcpStream::connect_timeout(
-                                        &SocketAddr::from(([127, 0, 0, 1], *port)),
-                                        Duration::from_millis(100),
-                                    )
-                                    .is_ok();
-                                health.insert(service.clone(), ready);
+                            for target in &health_targets {
+                                let present = panes
+                                    .iter()
+                                    .any(|p| !p.dead && p.window_name == target.service);
+                                let ready = present && probe_health(target);
+                                health.insert(target.service.clone(), ready);
                             }
                             let _ = tx_msg.send(PollMsg::Health(health));
                         }
@@ -333,6 +339,62 @@ fn parse_capture_raw(bytes: &[u8]) -> Text<'static> {
     plain_text_to_text(&s)
 }
 
+pub fn probe_health(target: &HealthTarget) -> bool {
+    let addr = SocketAddr::from(([127, 0, 0, 1], target.port));
+    let timeout = Duration::from_millis(target.timeout_ms.max(1));
+    let mut stream = match TcpStream::connect_timeout(&addr, timeout) {
+        Ok(stream) => stream,
+        Err(_) => return false,
+    };
+    let Some(path) = target.path.as_deref() else {
+        return true;
+    };
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+    let request = format!("GET {path} HTTP/1.0\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+    if stream.write_all(request.as_bytes()).is_err() {
+        return false;
+    }
+    let mut reader = BufReader::new(stream);
+    let mut status = String::new();
+    if reader.read_line(&mut status).is_err() || status.len() > 1024 {
+        return false;
+    }
+    let mut parts = status.split_whitespace();
+    let Some(version) = parts.next() else {
+        return false;
+    };
+    let Some(code) = parts.next().and_then(|c| c.parse::<u16>().ok()) else {
+        return false;
+    };
+    if !version.starts_with("HTTP/1.") || !(200..400).contains(&code) {
+        return false;
+    }
+    let Some(expect) = target.expect.as_deref() else {
+        return true;
+    };
+    let mut header_bytes = 0usize;
+    loop {
+        let mut line = String::new();
+        match reader.read_line(&mut line) {
+            Ok(0) => return false,
+            Ok(n) => header_bytes += n,
+            Err(_) => return false,
+        }
+        if header_bytes > 16_384 {
+            return false;
+        }
+        if line == "\r\n" || line == "\n" {
+            break;
+        }
+    }
+    let mut body = Vec::new();
+    if reader.take(16_384).read_to_end(&mut body).is_err() {
+        return false;
+    }
+    String::from_utf8_lossy(&body).contains(expect)
+}
+
 #[cfg(test)]
 fn parse_capture(bytes: &[u8]) -> (Text<'static>, usize) {
     let mut t = parse_capture_raw(bytes);
@@ -345,6 +407,7 @@ fn parse_capture(bytes: &[u8]) -> (Text<'static>, usize) {
 mod tests {
     use super::*;
     use ratatui::style::Color;
+    use std::io::Read;
 
     fn joined(text: &Text<'_>) -> String {
         text.lines
@@ -371,6 +434,99 @@ mod tests {
             .find(|s| s.content.contains("red"))
             .expect("red span");
         assert_eq!(red.style.fg, Some(Color::Red));
+    }
+
+    #[test]
+    fn http_health_probe_checks_path_and_status_code() {
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = thread::spawn(move || {
+            for _ in 0..3 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut buf = [0u8; 256];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if req.starts_with("GET /ok ") {
+                    let _ = stream.write_all(b"HTTP/1.1 200 OK\r\n\r\n");
+                } else {
+                    let _ = stream.write_all(b"HTTP/1.1 503 Unavailable\r\n\r\n");
+                }
+            }
+        });
+        let ok = HealthTarget {
+            service: "a".into(),
+            port,
+            path: Some("/ok".into()),
+            timeout_ms: 300,
+            expect: None,
+        };
+        assert!(probe_health(&ok));
+        let bad = HealthTarget {
+            service: "a".into(),
+            port,
+            path: Some("/down".into()),
+            timeout_ms: 300,
+            expect: None,
+        };
+        assert!(!probe_health(&bad));
+        let tcp_only = HealthTarget {
+            service: "a".into(),
+            port,
+            path: None,
+            timeout_ms: 300,
+            expect: None,
+        };
+        assert!(probe_health(&tcp_only));
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn health_probe_checks_response_expectation_and_timeout() {
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = thread::spawn(move || {
+            for _ in 0..2 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut buf = [0u8; 256];
+                let _ = stream.read(&mut buf);
+                let _ =
+                    stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\nstatus=up!!");
+            }
+            // A connection accepted but never answered exercises the timeout.
+            if let Ok((_stream, _)) = listener.accept() {
+                thread::sleep(Duration::from_millis(300));
+            }
+        });
+        let matching = HealthTarget {
+            service: "a".into(),
+            port,
+            path: Some("/health".into()),
+            timeout_ms: 300,
+            expect: Some("status=up".into()),
+        };
+        assert!(probe_health(&matching));
+        let mismatched = HealthTarget {
+            expect: Some("status=down".into()),
+            ..matching.clone()
+        };
+        assert!(!probe_health(&mismatched));
+        let slow = HealthTarget {
+            service: "a".into(),
+            port,
+            path: Some("/health".into()),
+            timeout_ms: 50,
+            expect: None,
+        };
+        let started = Instant::now();
+        assert!(!probe_health(&slow));
+        assert!(started.elapsed() < Duration::from_millis(250));
+        handle.join().unwrap();
     }
 
     #[test]

@@ -5,7 +5,7 @@
 //! structural lines and borders) and relies on REVERSED, BOLD and DIM modifiers.
 //! There is no RGB, no fixed hex and no forced background colour anywhere in the TUI.
 
-use crate::app::{App, Focus, Mode, Service};
+use crate::app::{App, Focus, MessageLevel, Mode, Service, TaskStatus};
 use crate::config::{Keymap, Theme};
 use crate::editor::{format_env_line, EnvEditor, ServiceEditor};
 use crate::external_editor::EditFailure;
@@ -20,7 +20,7 @@ use ratatui::widgets::{
 };
 use ratatui::Frame;
 use std::path::{Component, Path};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 const TOP_BAR_H: u16 = 1;
 const FOOTER_H: u16 = 1;
@@ -138,6 +138,14 @@ const HELP_GLOBAL: HelpSection = HelpSection {
         ("c", "collapse / expand selected group"),
         ("\\", "split stage: selected + next service"),
         ("g", "overview grid"),
+        ("G", "dependency graph"),
+        ("P", "switch profile"),
+        ("T", "task manager"),
+        (",", "settings editor"),
+        ("~", "toggle line wrap"),
+        ("f", "filter output lines"),
+        ("{ / }", "pan long output lines"),
+        ("|", "choose split neighbour"),
         ("[ / ]", "move selected service and save order"),
         ("< / >", "prev / next severity match"),
     ],
@@ -149,12 +157,14 @@ const HELP_SERVICES: HelpSection = HelpSection {
         ("j/k, ↑/↓", "select prev / next"),
         ("Enter", "type into the output pane"),
         ("s", "start / recreate missing"),
+        ("A", "start selected + transitive dependencies"),
         ("x", "stop; again if slow"),
+        ("D", "stop selected + transitive dependents"),
         ("r", "restart via stop + start"),
         ("e", "edit service config"),
         ("Ctrl+E", "edit service env vars (in editor)"),
         ("Ctrl+O", "open config in $EDITOR (in editor)"),
-        ("/", "filter services"),
+        ("/", "filter services (name, group:NAME, state:STATE)"),
     ],
 };
 
@@ -175,9 +185,187 @@ const HELP_OUTPUT: HelpSection = HelpSection {
         ("o", "open service URL / port"),
         ("drag", "select logs; right-click copies"),
         ("Enter", "type into the pane"),
+        ("~", "toggle wrap / clipping"),
+        ("f", "filter matching output lines"),
+        ("{ / }", "pan long lines left / right"),
+        ("? inside overlays", "context-specific help"),
         ("Esc", "back to services"),
     ],
 };
+
+const HELP_OVERLAYS: HelpSection = HelpSection {
+    title: "Overlays & pickers",
+    rows: &[
+        ("mouse wheel", "scroll scrollable overlays"),
+        ("click row", "select item in overlay lists"),
+        ("? on a screen", "open that screen's contextual help"),
+        ("help/detail/etc", "Esc closes the top overlay"),
+        ("palette", "type to filter, Enter runs the action"),
+        (
+            "workspace picker",
+            "type to filter, Delete removes, Enter opens",
+        ),
+        ("theme picker", "h/l preview, Enter saves, Esc reverts"),
+        ("overview", "s/x/r actions, f filter, o sort, i details"),
+        (
+            "tasks",
+            "Enter/r run, x cancel, n/e/d edit, PgUp/PgDn output",
+        ),
+        (
+            "service editor",
+            "Tab completes groups/deps, Delete removes, Ctrl+D duplicates",
+        ),
+    ],
+};
+
+const HELP_CTX_DETAILS: HelpSection = HelpSection {
+    title: "This screen: service details",
+    rows: &[
+        ("j/k, ↑/↓", "scroll fields"),
+        ("PgUp/PgDn", "page through fields"),
+        ("o", "open service URL / port"),
+        ("l", "open persistent log file"),
+        ("p", "copy persistent log path"),
+        ("e", "edit this service"),
+        ("Esc / i", "close details"),
+    ],
+};
+
+const HELP_CTX_MESSAGES: HelpSection = HelpSection {
+    title: "This screen: messages",
+    rows: &[
+        ("j/k, ↑/↓", "scroll messages"),
+        ("/", "filter messages by text"),
+        ("y", "copy visible / filtered messages"),
+        ("c", "clear message history"),
+        ("Esc / m", "close messages"),
+    ],
+};
+
+const HELP_CTX_OVERVIEW: HelpSection = HelpSection {
+    title: "This screen: overview",
+    rows: &[
+        ("arrows / hjkl", "move selection"),
+        ("s / x / r", "start / stop / restart selected service"),
+        ("f", "cycle state filter"),
+        ("o", "cycle sort order"),
+        ("i", "open details for selected service"),
+        ("Enter", "jump to selected service"),
+        ("Esc", "close overview"),
+    ],
+};
+
+const HELP_CTX_GRAPH: HelpSection = HelpSection {
+    title: "This screen: dependency graph",
+    rows: &[
+        ("j/k, ↑/↓", "select prev / next"),
+        ("PgUp/PgDn", "page through services"),
+        ("Home/End", "first / last service"),
+        ("Enter", "jump to selected service"),
+        ("Esc / q", "close dependency graph"),
+    ],
+};
+
+const HELP_CTX_TASKS: HelpSection = HelpSection {
+    title: "This screen: tasks",
+    rows: &[
+        ("j/k", "select task"),
+        ("Enter / r", "run selected task"),
+        ("x", "cancel running task"),
+        ("n / e / d", "new / edit / delete task"),
+        ("PgUp/PgDn", "scroll task output"),
+        ("Esc", "close task manager"),
+    ],
+};
+
+const HELP_CTX_KEYMAP: HelpSection = HelpSection {
+    title: "This screen: key bindings",
+    rows: &[
+        ("j/k", "select action"),
+        ("/", "filter actions / scopes"),
+        ("Enter", "capture new key"),
+        ("d", "reset to default"),
+        ("Esc", "close keymap editor"),
+    ],
+};
+
+const HELP_CTX_EDITOR: HelpSection = HelpSection {
+    title: "This screen: service editor",
+    rows: &[
+        ("Enter", "edit field / apply edit"),
+        ("Tab", "complete group or dependency"),
+        ("Ctrl+D", "duplicate service"),
+        ("Delete", "delete service (confirm twice)"),
+        ("Ctrl+E", "open env editor"),
+        ("Ctrl+S", "save and reload config"),
+        ("Esc", "warn on unsaved, then close"),
+    ],
+};
+
+const HELP_CTX_ENV: HelpSection = HelpSection {
+    title: "This screen: env editor",
+    rows: &[
+        ("Enter", "edit value / commit buffer"),
+        ("a / d", "add / delete variable"),
+        ("Tab", "switch env file / inline source"),
+        ("Ctrl+S", "save changes"),
+        ("Esc", "warn on unsaved, then back"),
+    ],
+};
+
+const HELP_CTX_SETTINGS: HelpSection = HelpSection {
+    title: "This screen: settings",
+    rows: &[
+        ("j/k", "pick setting"),
+        ("Enter", "edit value"),
+        ("Ctrl+S", "validate, save and reload config"),
+        ("Esc", "warn on unsaved, then close"),
+    ],
+};
+
+const HELP_CTX_THEME: HelpSection = HelpSection {
+    title: "This screen: theme picker",
+    rows: &[
+        ("h/l or arrows", "preview previous / next theme"),
+        ("Enter", "save theme to snapshot"),
+        ("Esc", "cancel and revert preview"),
+    ],
+};
+
+const HELP_CTX_PROFILE: HelpSection = HelpSection {
+    title: "This screen: profile picker",
+    rows: &[
+        ("j/k", "pick profile"),
+        ("Enter", "apply profile filter"),
+        ("Esc", "close picker"),
+    ],
+};
+
+const HELP_CTX_CONFIRM: HelpSection = HelpSection {
+    title: "This screen: confirmation",
+    rows: &[
+        ("y", "confirm destructive action"),
+        ("Esc / any other", "cancel"),
+    ],
+};
+
+fn help_context_section(context: &str) -> Option<&'static HelpSection> {
+    Some(match context {
+        "details" => &HELP_CTX_DETAILS,
+        "messages" => &HELP_CTX_MESSAGES,
+        "overview" => &HELP_CTX_OVERVIEW,
+        "graph" => &HELP_CTX_GRAPH,
+        "tasks" => &HELP_CTX_TASKS,
+        "keymap" => &HELP_CTX_KEYMAP,
+        "editor" => &HELP_CTX_EDITOR,
+        "env" => &HELP_CTX_ENV,
+        "settings" => &HELP_CTX_SETTINGS,
+        "theme" => &HELP_CTX_THEME,
+        "profile" => &HELP_CTX_PROFILE,
+        "confirm" => &HELP_CTX_CONFIRM,
+        _ => return None,
+    })
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct Counts {
@@ -298,6 +486,56 @@ pub fn preview_inner_size_with(width: u16, height: u16, zoom: bool) -> (u16, u16
 }
 
 /// Map a terminal cell to the preview text line and column inside the console.
+pub fn split_right_contains(
+    term: (u16, u16),
+    zoom: bool,
+    _selected: usize,
+    total: usize,
+    col: u16,
+    row: u16,
+) -> bool {
+    let (w, h) = term;
+    if total < 2 || is_narrow(w) {
+        return false;
+    }
+    let workspace_y = TOP_BAR_H.min(h);
+    let workspace_h = h.saturating_sub(TOP_BAR_H + FOOTER_H);
+    let stage_x = if zoom {
+        0
+    } else {
+        sidebar_width(w).saturating_add(1)
+    };
+    if stage_x >= w {
+        return false;
+    }
+    let outer = Rect::new(stage_x, workspace_y, w - stage_x, workspace_h);
+    let inner = Rect::new(
+        outer.x.saturating_add(1),
+        outer.y.saturating_add(1),
+        outer.width.saturating_sub(2),
+        outer.height.saturating_sub(2),
+    );
+    let content_x = inner.x.saturating_add(STAGE_HPAD);
+    let content_y = inner.y.saturating_add(STAGE_TOP_PAD);
+    let content_w = inner.width.saturating_sub(2 * STAGE_HPAD);
+    let content_h = inner
+        .height
+        .saturating_sub(STAGE_TOP_PAD + STAGE_BOTTOM_PAD);
+    if content_w < 60 || content_h == 0 {
+        return false;
+    }
+    let hero_h = hero_height(h);
+    let console_y = content_y.saturating_add(hero_h + HERO_GAP);
+    let console_h = content_h.saturating_sub(hero_h + HERO_GAP + ACTIONLINE_H);
+    if console_h < 3 {
+        return false;
+    }
+    let left_w = content_w.saturating_sub(1) / 2;
+    let right_w = content_w.saturating_sub(left_w + 1);
+    let right_x = content_x + left_w + 1;
+    col >= right_x && col < right_x + right_w && row >= console_y && row < console_y + console_h
+}
+
 pub fn preview_text_position(
     term: (u16, u16),
     lines: usize,
@@ -590,43 +828,125 @@ pub fn service_at_position(
 
 // ---------- text helpers ----------
 
+fn char_width(c: char) -> usize {
+    if c.is_control() {
+        return 0;
+    }
+    let code = c as u32;
+    let wide = matches!(
+        code,
+        0x1100..=0x115F
+            | 0x2E80..=0xA4CF
+            | 0xAC00..=0xD7A3
+            | 0xF900..=0xFAFF
+            | 0xFE10..=0xFE19
+            | 0xFE30..=0xFE6F
+            | 0xFF00..=0xFF60
+            | 0xFFE0..=0xFFE6
+            | 0x1F300..=0x1FAFF
+            | 0x20000..=0x3FFFD
+    );
+    if wide {
+        2
+    } else {
+        1
+    }
+}
+
+pub fn display_width(s: &str) -> usize {
+    s.chars().map(char_width).sum()
+}
+
 fn truncate_chars(s: &str, max: usize) -> String {
     if max == 0 {
         return String::new();
     }
-    if s.chars().count() <= max {
+    if display_width(s) <= max {
         return s.to_string();
     }
     if max == 1 {
         return "…".to_string();
     }
-    let mut out: String = s.chars().take(max - 1).collect();
+    let budget = max - 1;
+    let mut out = String::new();
+    let mut used = 0usize;
+    for c in s.chars() {
+        let w = char_width(c);
+        if used + w > budget {
+            break;
+        }
+        out.push(c);
+        used += w;
+    }
     out.push('…');
     out
+}
+
+fn pad_display(s: &str, width: usize) -> String {
+    let truncated = truncate_chars(s, width);
+    let used = display_width(&truncated);
+    format!("{truncated}{}", " ".repeat(width.saturating_sub(used)))
 }
 
 fn tail_chars(s: &str, max: usize) -> String {
     if max == 0 {
         return String::new();
     }
-    let count = s.chars().count();
-    if count <= max {
+    if display_width(s) <= max {
         return s.to_string();
     }
     if max == 1 {
         return "…".to_string();
     }
+    let budget = max - 1;
+    let mut rev: Vec<char> = Vec::new();
+    let mut used = 0usize;
+    for c in s.chars().rev() {
+        let w = char_width(c);
+        if used + w > budget {
+            break;
+        }
+        rev.push(c);
+        used += w;
+    }
+    rev.reverse();
     let mut out = String::from("…");
-    out.extend(s.chars().skip(count - (max - 1)));
+    out.extend(rev);
     out
 }
 
 fn field_with_cursor(prefix: &str, buffer: &str, width: usize) -> String {
-    let avail = width.saturating_sub(prefix.chars().count());
+    let avail = width.saturating_sub(display_width(prefix));
     if avail == 0 {
         return truncate_chars(prefix, width);
     }
     format!("{prefix}{}", tail_chars(&format!("{buffer}▌"), avail))
+}
+
+fn render_overlay_scrollbar(
+    frame: &mut Frame,
+    inner: Rect,
+    total: usize,
+    viewport: usize,
+    offset: usize,
+) {
+    if inner.width < 2 || inner.height < 2 || total <= viewport {
+        return;
+    }
+    let mut state = ScrollbarState::new(total)
+        .position(offset)
+        .viewport_content_length(viewport);
+    let scrollbar = Scrollbar::default()
+        .orientation(ScrollbarOrientation::VerticalRight)
+        .thumb_symbol("█")
+        .track_symbol(Some("░"))
+        .thumb_style(Style::default().fg(Color::Cyan))
+        .track_style(Style::default().fg(Color::DarkGray));
+    frame.render_stateful_widget(
+        scrollbar,
+        Rect::new(inner.x + inner.width - 1, inner.y, 1, inner.height),
+        &mut state,
+    );
 }
 
 fn centered_popup(area: Rect, w: u16, h: u16) -> Rect {
@@ -829,16 +1149,12 @@ fn summary_counts(app: &App) -> Counts {
 // ---------- rendering ----------
 
 pub fn render_workspace_picker(frame: &mut Frame, entries: &[WorkspaceEntry], selected: usize) {
-    let area = frame.area();
-    if area.width == 0 || area.height == 0 {
-        return;
-    }
+    render_workspace_picker_state(frame, entries, selected, "", None);
+}
+
+fn workspace_popup_rect(area: Rect, entries: usize) -> (Rect, Rect, Block<'static>) {
     let w = area.width.saturating_sub(4).clamp(20, 96);
-    let base_h = if entries.is_empty() {
-        7
-    } else {
-        entries.len() as u16 + 5
-    };
+    let base_h = if entries == 0 { 7 } else { entries as u16 + 5 };
     let h = base_h.min(area.height.saturating_sub(2)).max(5);
     let popup = centered_popup(area, w, h);
     let border_style = Style::default()
@@ -857,20 +1173,44 @@ pub fn render_workspace_picker(frame: &mut Frame, entries: &[WorkspaceEntry], se
             .right_aligned(),
         );
     let inner = block.inner(popup);
+    (popup, inner, block)
+}
+
+fn render_workspace_picker_state(
+    frame: &mut Frame,
+    entries: &[WorkspaceEntry],
+    selected: usize,
+    query: &str,
+    current: Option<&Path>,
+) {
+    let area = frame.area();
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let (popup, inner, block) = workspace_popup_rect(area, entries.len());
     frame.render_widget(Clear, popup);
     frame.render_widget(block, popup);
     if inner.width == 0 || inner.height == 0 {
         return;
     }
-    let subtitle = Span::styled(
-        truncate_chars(
-            " select a tux config · Enter open · j/k move",
-            inner.width as usize,
-        ),
-        muted_style(),
-    );
+    let subtitle = if query.is_empty() {
+        " select a tux config · Enter open · Del remove · type to filter".to_string()
+    } else {
+        let count = entries
+            .iter()
+            .filter(|e| {
+                let q = query.trim().to_lowercase();
+                e.path.to_string_lossy().to_lowercase().contains(&q)
+                    || e.session.to_lowercase().contains(&q)
+            })
+            .count();
+        format!(" / {query}▌ · {count} match")
+    };
     frame.render_widget(
-        Paragraph::new(Line::from(subtitle)),
+        Paragraph::new(Line::from(Span::styled(
+            truncate_chars(&subtitle, inner.width as usize),
+            muted_style(),
+        ))),
         Rect::new(inner.x, inner.y, inner.width, 1),
     );
     if inner.height <= 2 {
@@ -902,22 +1242,40 @@ pub fn render_workspace_picker(frame: &mut Frame, entries: &[WorkspaceEntry], se
         );
         return;
     }
+    let q = query.trim().to_lowercase();
+    let visible: Vec<usize> = entries
+        .iter()
+        .enumerate()
+        .filter_map(|(i, e)| {
+            if q.is_empty()
+                || e.path.to_string_lossy().to_lowercase().contains(&q)
+                || e.session.to_lowercase().contains(&q)
+            {
+                Some(i)
+            } else {
+                None
+            }
+        })
+        .collect();
     let list_y = inner.y + 2;
     let list_h = inner.height.saturating_sub(2) as usize;
     if list_h == 0 {
         return;
     }
-    let selected = selected.min(entries.len().saturating_sub(1));
+    if visible.is_empty() {
+        frame.render_widget(
+            Paragraph::new(Span::styled(" no matching workspaces", muted_style())),
+            Rect::new(inner.x, list_y, inner.width, 1),
+        );
+        return;
+    }
+    let selected = selected.min(visible.len().saturating_sub(1));
     let start = selected
         .saturating_sub(list_h / 2)
-        .min(entries.len().saturating_sub(list_h));
-    for (offset, (idx, entry)) in entries
-        .iter()
-        .enumerate()
-        .skip(start)
-        .take(list_h)
-        .enumerate()
-    {
+        .min(visible.len().saturating_sub(list_h));
+    let text_w = inner.width.saturating_sub(1) as usize;
+    for (offset, &idx) in visible.iter().skip(start).take(list_h).enumerate() {
+        let entry = &entries[idx];
         let row = Rect::new(inner.x, list_y + offset as u16, inner.width, 1);
         let count = format!(
             "{} service{}",
@@ -925,21 +1283,33 @@ pub fn render_workspace_picker(frame: &mut Frame, entries: &[WorkspaceEntry], se
             if entry.services == 1 { "" } else { "s" }
         );
         let prefix = format!(" {:>2}  ", idx + 1);
-        let suffix = format!("  {} · {}", entry.session, count);
-        let budget = inner.width as usize;
-        let path_budget = budget.saturating_sub(prefix.chars().count());
+        let is_current = current.is_some_and(|p| {
+            p.canonicalize().unwrap_or_else(|_| p.to_path_buf())
+                == entry
+                    .path
+                    .canonicalize()
+                    .unwrap_or_else(|_| entry.path.clone())
+        });
+        let suffix = format!(
+            "  {} · {}{}",
+            entry.session,
+            count,
+            if is_current { " · ● current" } else { "" }
+        );
+        let path_budget = text_w.saturating_sub(display_width(&prefix));
         let path = truncate_chars(&entry.path.display().to_string(), path_budget);
         let mut text = format!("{prefix}{path}");
-        if text.chars().count() + suffix.chars().count() <= budget {
+        if display_width(&text) + display_width(&suffix) <= text_w {
             text.push_str(&suffix);
         }
-        let style = if idx == selected {
+        let style = if offset + start == selected {
             Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD)
         } else {
             Style::default()
         };
         frame.render_widget(Paragraph::new(Line::from(Span::styled(text, style))), row);
     }
+    render_overlay_scrollbar(frame, inner, visible.len(), list_h, start);
 }
 
 pub fn render(frame: &mut Frame, app: &App) {
@@ -969,9 +1339,6 @@ pub fn render_with_now(frame: &mut Frame, app: &App, now: Instant) {
     if area.height >= TOP_BAR_H + FOOTER_H {
         render_footer(frame, app, area);
     }
-    if app.help_open {
-        render_help(frame, area, &app.keymap, &app.help_query, app.help_scroll);
-    }
     if app.mode == Mode::ConfirmKill {
         render_confirm_kill(frame, app, area);
     }
@@ -982,13 +1349,22 @@ pub fn render_with_now(frame: &mut Frame, app: &App, now: Instant) {
         render_palette(frame, app);
     }
     if let Some(editor) = &app.service_editor {
-        render_service_editor(frame, editor);
+        render_service_editor(frame, app, editor);
     }
     if let Some(env) = &app.env_editor {
         render_env_editor(frame, env);
     }
     if let Some(picker) = &app.workspace_picker {
-        render_workspace_picker(frame, &picker.entries, picker.selected);
+        render_workspace_picker_state(
+            frame,
+            &picker.entries,
+            picker.selected,
+            &picker.query,
+            Some(&app.config_path),
+        );
+    }
+    if let Some(picker) = &app.profile_picker {
+        render_profile_picker(frame, app, picker, area);
     }
     if let Some(failure) = &app.edit_failure {
         render_edit_failure(frame, failure);
@@ -996,8 +1372,11 @@ pub fn render_with_now(frame: &mut Frame, app: &App, now: Instant) {
     if app.details_open {
         render_details(frame, app, area);
     }
+    if app.graph_open {
+        render_graph(frame, app, area);
+    }
     if app.messages_open {
-        render_messages(frame, app, area);
+        render_messages(frame, app, area, now);
     }
     if let Some(gs) = &app.global_search {
         let hits = app.global_search_hits();
@@ -1011,6 +1390,22 @@ pub fn render_with_now(frame: &mut Frame, app: &App, now: Instant) {
     }
     if app.overview.is_some() {
         render_overview(frame, app, area);
+    }
+    if let Some(settings) = &app.settings_editor {
+        render_settings_editor(frame, settings, area);
+    }
+    if app.task_manager_open {
+        render_task_manager(frame, app, area, now);
+    }
+    if app.help_open {
+        render_help(
+            frame,
+            area,
+            &app.keymap,
+            &app.help_query,
+            app.help_scroll,
+            app.help_context.as_deref(),
+        );
     }
     apply_theme(frame, app.theme, &app.theme_overrides);
 }
@@ -1129,7 +1524,34 @@ fn render_edit_failure(frame: &mut Frame, failure: &EditFailure) {
     );
 }
 
-fn render_service_editor(frame: &mut Frame, editor: &ServiceEditor) {
+fn service_editor_suggestions(app: &App, editor: &ServiceEditor) -> Vec<String> {
+    let label = editor
+        .fields
+        .get(editor.selected)
+        .map(|f| f.label)
+        .unwrap_or("");
+    match label {
+        "depends_on" => app
+            .services
+            .iter()
+            .filter(|s| s.cfg.name != editor.service_name)
+            .map(|s| s.cfg.name.clone())
+            .collect(),
+        "groups" => {
+            let mut groups: Vec<String> = app
+                .services
+                .iter()
+                .flat_map(|s| s.cfg.groups.iter().cloned())
+                .collect();
+            groups.sort();
+            groups.dedup();
+            groups
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn render_service_editor(frame: &mut Frame, app: &App, editor: &ServiceEditor) {
     let area = frame.area();
     if area.width == 0 || area.height == 0 {
         return;
@@ -1142,6 +1564,11 @@ fn render_service_editor(frame: &mut Frame, editor: &ServiceEditor) {
     let border_style = Style::default()
         .fg(Color::Cyan)
         .add_modifier(Modifier::BOLD);
+    let title_right = if editor.dirty {
+        " ● unsaved · Ctrl+S save · Esc close "
+    } else {
+        " Ctrl+S save · Esc close "
+    };
     let block = Block::new()
         .borders(Borders::ALL)
         .border_type(BorderType::Double)
@@ -1152,7 +1579,7 @@ fn render_service_editor(frame: &mut Frame, editor: &ServiceEditor) {
         )))
         .title_top(
             Line::from(Span::styled(
-                " Ctrl+S save · Esc close ",
+                title_right,
                 Style::default().add_modifier(Modifier::DIM),
             ))
             .right_aligned(),
@@ -1164,6 +1591,13 @@ fn render_service_editor(frame: &mut Frame, editor: &ServiceEditor) {
         return;
     }
     let list_h = inner.height.saturating_sub(3) as usize;
+    let label_w = editor
+        .fields
+        .iter()
+        .map(|f| f.label.len())
+        .max()
+        .unwrap_or(12)
+        .max(12);
     if list_h > 0 {
         let selected = editor.selected.min(editor.fields.len().saturating_sub(1));
         let start = selected
@@ -1179,7 +1613,7 @@ fn render_service_editor(frame: &mut Frame, editor: &ServiceEditor) {
         {
             let row = Rect::new(inner.x, inner.y + offset as u16, inner.width, 1);
             let is_selected = idx == selected;
-            let prefix = format!(" {:<12} ", field.label);
+            let prefix = format!(" {:<width$} ", field.label, width = label_w);
             let text = if is_selected && editor.editing {
                 field_with_cursor(&prefix, &editor.buffer, inner.width as usize)
             } else {
@@ -1202,7 +1636,21 @@ fn render_service_editor(frame: &mut Frame, editor: &ServiceEditor) {
     if inner.height >= 3 {
         let selected = editor.selected.min(editor.fields.len().saturating_sub(1));
         let label = editor.fields.get(selected).map(|f| f.label).unwrap_or("");
-        let help = format!(" {}: {}", label, crate::editor::field_help(label));
+        let suggestions = service_editor_suggestions(app, editor);
+        let hints = if suggestions.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " · Tab: {}",
+                suggestions
+                    .iter()
+                    .take(4)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        };
+        let help = format!(" {}: {}{hints}", label, crate::editor::field_help(label));
         frame.render_widget(
             Paragraph::new(Span::styled(
                 truncate_chars(&help, inner.width as usize),
@@ -1215,12 +1663,36 @@ fn render_service_editor(frame: &mut Frame, editor: &ServiceEditor) {
                 1,
             ),
         );
-        if let Some(err) = &editor.error {
-            let error_text = format!(" ✕ {}", err.replace('\n', " "));
+        let warn = if let Some(err) = &editor.error {
+            Some((
+                format!(" ✕ {}", err.replace('\n', " ")),
+                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+            ))
+        } else if editor.confirm_delete {
+            Some((
+                format!(
+                    " Delete {}? press Delete again to confirm · Esc cancels",
+                    editor.service_name
+                ),
+                Style::default()
+                    .fg(Color::Red)
+                    .add_modifier(Modifier::BOLD | Modifier::REVERSED),
+            ))
+        } else if editor.confirm_discard {
+            Some((
+                " ! Unsaved changes — Esc again discards · Ctrl+S saves".to_string(),
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            ))
+        } else {
+            None
+        };
+        if let Some((error_text, style)) = warn {
             frame.render_widget(
                 Paragraph::new(Span::styled(
                     truncate_chars(&error_text, inner.width as usize),
-                    Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+                    style,
                 )),
                 Rect::new(
                     inner.x,
@@ -1235,7 +1707,7 @@ fn render_service_editor(frame: &mut Frame, editor: &ServiceEditor) {
         let hint = if editor.editing {
             " Enter apply · Esc cancel edit · Ctrl+S save"
         } else {
-            " Enter edit · Ctrl+E env · Ctrl+O $EDITOR · Ctrl+N new · Ctrl+S save · Esc close"
+            " Enter edit · Tab complete · Ctrl+D duplicate · Delete remove · Ctrl+E env · Ctrl+S save"
         };
         frame.render_widget(
             Paragraph::new(Span::styled(
@@ -1250,6 +1722,17 @@ fn render_service_editor(frame: &mut Frame, editor: &ServiceEditor) {
             ),
         );
     }
+    render_overlay_scrollbar(
+        frame,
+        Rect::new(inner.x, inner.y, inner.width, list_h as u16),
+        editor.fields.len(),
+        list_h,
+        editor
+            .selected
+            .min(editor.fields.len().saturating_sub(1))
+            .saturating_sub(list_h / 2)
+            .min(editor.fields.len().saturating_sub(list_h)),
+    );
 }
 
 fn render_env_editor(frame: &mut Frame, env: &EnvEditor) {
@@ -1273,7 +1756,11 @@ fn render_env_editor(frame: &mut Frame, env: &EnvEditor) {
         )))
         .title_top(
             Line::from(Span::styled(
-                " Ctrl+S save · Esc back ",
+                if env.is_dirty() {
+                    " ● unsaved · Ctrl+S save · Esc back "
+                } else {
+                    " Ctrl+S save · Esc back "
+                },
                 Style::default().add_modifier(Modifier::DIM),
             ))
             .right_aligned(),
@@ -1368,8 +1855,18 @@ fn render_env_editor(frame: &mut Frame, env: &EnvEditor) {
 
     let status_y = inner.y + inner.height.saturating_sub(2);
     let status = if let Some(err) = &env.error {
-        Some((err.clone(), Style::default().fg(Color::Red)))
-    } else if env.file_dirty || env.inline_dirty {
+        Some((
+            format!(" ✕ {err}"),
+            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+        ))
+    } else if env.confirm_discard {
+        Some((
+            " ! Unsaved changes — Esc again discards · Ctrl+S saves".to_string(),
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ))
+    } else if env.is_dirty() {
         Some((
             " unsaved changes".to_string(),
             Style::default().add_modifier(Modifier::DIM),
@@ -1407,6 +1904,23 @@ fn render_env_editor(frame: &mut Frame, env: &EnvEditor) {
             inner.width,
             1,
         ),
+    );
+    let scroll_start = if entries.len() > list_h && list_h > 0 {
+        let selected = env.selected.min(entries.len().saturating_sub(1));
+        if selected >= list_h {
+            selected + 1 - list_h
+        } else {
+            0
+        }
+    } else {
+        0
+    };
+    render_overlay_scrollbar(
+        frame,
+        Rect::new(inner.x, list_y, inner.width, list_h as u16),
+        entries.len(),
+        list_h,
+        scroll_start,
     );
 }
 
@@ -1481,7 +1995,7 @@ fn render_palette(frame: &mut Frame, app: &App) {
         let row = Rect::new(inner.x, list_y + offset as u16, inner.width, 1);
         let text = truncate_chars(
             &format!(" {:<24} {}", item.label, item.detail),
-            inner.width as usize,
+            inner.width.saturating_sub(1) as usize,
         );
         let style = if start + offset == selected {
             Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD)
@@ -1490,6 +2004,13 @@ fn render_palette(frame: &mut Frame, app: &App) {
         };
         frame.render_widget(Paragraph::new(Line::from(Span::styled(text, style))), row);
     }
+    render_overlay_scrollbar(
+        frame,
+        Rect::new(inner.x, list_y, inner.width, list_h as u16),
+        items.len(),
+        list_h,
+        start,
+    );
 }
 
 const OCEAN_PALETTE: &[(Color, Color)] = &[
@@ -1980,11 +2501,11 @@ fn render_service_row(frame: &mut Frame, row: Rect, app: &App, idx: usize, now: 
             format!("• {tag}")
         };
     }
-    let tag_w = tag.chars().count().min(width.saturating_sub(8));
+    let tag_w = display_width(&tag).min(width.saturating_sub(8));
     let tag = truncate_chars(&tag, tag_w);
     let name_max = width.saturating_sub(8 + tag_w);
     let name = truncate_chars(&svc.cfg.name, name_max);
-    let pad = name_max.saturating_sub(name.chars().count());
+    let pad = name_max.saturating_sub(display_width(&name));
     let selected = idx == app.selected;
 
     if selected && app.focus == Focus::Sidebar {
@@ -2113,7 +2634,7 @@ fn render_stage(frame: &mut Frame, app: &App, now: Instant) {
             let left = Rect::new(content.x, console_y, left_w, console_h);
             let right = Rect::new(content.x + left_w + 1, console_y, right_w, console_h);
             render_console_pane(frame, app, svc, &info, left, true, None);
-            let next = (app.selected + 1) % app.services.len();
+            let next = app.split_neighbor_index();
             let other = &app.services[next];
             let other_info = status_info(other, now, &app.shell_name);
             render_console_pane(
@@ -2187,6 +2708,10 @@ fn render_actionline(
     }
     if app.search_editing || !app.search_query.is_empty() {
         render_searchline(frame, app, svc, area);
+        return;
+    }
+    if app.log_filter_editing || !app.log_filter_query.is_empty() {
+        render_log_filterline(frame, app, svc, area);
         return;
     }
     if info.slow {
@@ -2350,6 +2875,91 @@ fn add_right_hint(mut left: Vec<Span<'static>>, hint: &str, width: u16) -> Line<
     Line::from(left)
 }
 
+fn render_log_filterline(frame: &mut Frame, app: &App, svc: &Service, area: Rect) {
+    let q = app.log_filter_query.trim().to_lowercase();
+    let matches = if q.is_empty() {
+        svc.preview.lines
+    } else {
+        svc.preview
+            .text
+            .lines
+            .iter()
+            .filter(|line| {
+                let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+                text.to_lowercase().contains(&q)
+            })
+            .count()
+    };
+    let badge = Style::default()
+        .fg(Color::Cyan)
+        .add_modifier(Modifier::BOLD | Modifier::REVERSED);
+    let mut left = vec![
+        Span::styled(" filter ", badge),
+        Span::raw(" "),
+        Span::styled(
+            format!("{} › ", svc.cfg.name),
+            Style::default()
+                .fg(Color::Green)
+                .add_modifier(Modifier::BOLD),
+        ),
+    ];
+    if app.log_filter_editing {
+        let query = app.log_filter_query.as_str();
+        if query.is_empty() {
+            left.push(Span::styled("type to hide other lines…", muted_style()));
+        } else {
+            left.push(Span::styled(
+                query.to_string(),
+                Style::default().add_modifier(Modifier::BOLD),
+            ));
+        }
+        left.push(Span::styled(
+            "▌",
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        ));
+        left.push(Span::styled(
+            format!("  {matches} line{}", if matches == 1 { "" } else { "s" }),
+            muted_style(),
+        ));
+        let hint = if area.width >= 64 {
+            "enter apply · esc clear"
+        } else {
+            "enter · esc"
+        };
+        let line = add_right_hint(left, hint, area.width);
+        frame.render_widget(Paragraph::new(line), area);
+    } else {
+        left.push(Span::styled(
+            app.log_filter_query.clone(),
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ));
+        left.push(Span::styled(
+            format!(
+                "  {matches} line{} · {} wrap",
+                if matches == 1 { "" } else { "s" },
+                if app.wrap_logs { "wrap on" } else { "wrap off" }
+            ),
+            muted_style(),
+        ));
+        let hint = if area.width >= 72 {
+            format!(
+                "{} edit · {}/{} pan · Esc clear",
+                app.keymap.log_filter(),
+                app.keymap.pan_left(),
+                app.keymap.pan_right()
+            )
+        } else {
+            "f · esc".to_string()
+        };
+        let line = add_right_hint(left, &hint, area.width);
+        frame.render_widget(Paragraph::new(line), area);
+    }
+}
+
 fn render_searchline(frame: &mut Frame, app: &App, svc: &Service, area: Rect) {
     let query = app.search_query.as_str();
     let matches = crate::state::matching_lines(&svc.preview.text, query);
@@ -2473,17 +3083,21 @@ fn char_to_byte(s: &str, char_idx: usize) -> usize {
         .unwrap_or(s.len())
 }
 
-fn severity_style(rules: &[crate::config::SeverityRule], plain: &str) -> Option<Style> {
+fn severity_style(
+    rules: &[crate::config::SeverityRule],
+    plain: &str,
+) -> Option<(Style, &'static str)> {
     for rule in rules {
         if !rule.regex.is_match(plain) {
             continue;
         }
         return Some(match rule.level {
-            crate::config::SeverityLevel::Error => {
-                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)
-            }
-            crate::config::SeverityLevel::Warn => Style::default().fg(Color::Yellow),
-            crate::config::SeverityLevel::Info => Style::default().fg(Color::Cyan),
+            crate::config::SeverityLevel::Error => (
+                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+                "✕ ",
+            ),
+            crate::config::SeverityLevel::Warn => (Style::default().fg(Color::Yellow), "! "),
+            crate::config::SeverityLevel::Info => (Style::default().fg(Color::Cyan), "i "),
         });
     }
     None
@@ -2513,8 +3127,9 @@ fn decorate_log_line(
     rules: &[crate::config::SeverityRule],
 ) -> Line<'static> {
     let plain: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
-    let base = match severity_style(rules, &plain) {
-        Some(style) => tint_line(line, style),
+    let severity = severity_style(rules, &plain);
+    let base = match severity {
+        Some((style, _)) => tint_line(line, style),
         None => line.clone(),
     };
     let mut out = if query.is_empty() {
@@ -2534,6 +3149,11 @@ fn decorate_log_line(
                 out = highlight_byte_ranges(&out, &[(ba, bb)], style);
             }
         }
+    }
+    if let Some((style, marker)) = severity {
+        let mut spans = vec![Span::styled(marker, style)];
+        spans.extend(out.spans);
+        out = Line::from(spans);
     }
     out
 }
@@ -2805,8 +3425,18 @@ fn render_console_pane(
         return;
     }
     let interactive = primary && app.interactive;
-    let focused = primary && app.focus == Focus::Preview;
-    let border_style = Style::default().fg(Color::DarkGray);
+    let focused = if primary {
+        app.focus == Focus::Preview && !(app.split && app.split_focus_right)
+    } else {
+        app.split && app.split_focus_right && app.focus == Focus::Preview
+    };
+    let border_style = if focused && !primary {
+        Style::default()
+            .fg(Color::Cyan)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(Color::DarkGray)
+    };
     let out_of_window = matches!(svc.state, ServiceState::Missing | ServiceState::Unknown);
     let (left_title, right_title) = if let Some(label) = name {
         let left = Line::from(vec![
@@ -2855,32 +3485,89 @@ fn render_console_pane(
 
     let inner_h = body.height as usize;
     let total = svc.preview.lines;
-    let (start, end) = visible_range(total, inner_h, svc.preview.scroll_from_bottom);
     let query = if primary {
         app.search_query.as_str()
     } else {
         ""
     };
+    let filter_q = if primary && !app.log_filter_query.trim().is_empty() {
+        Some(app.log_filter_query.trim().to_lowercase())
+    } else {
+        None
+    };
+    let filtered_indices: Vec<usize> = if let Some(q) = &filter_q {
+        (0..total)
+            .filter(|&i| {
+                svc.preview
+                    .text
+                    .lines
+                    .get(i)
+                    .map(|line| {
+                        let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+                        text.to_lowercase().contains(q)
+                    })
+                    .unwrap_or(false)
+            })
+            .collect()
+    } else {
+        (0..total).collect()
+    };
+    let display_total = if filter_q.is_some() {
+        filtered_indices.len()
+    } else {
+        total
+    };
+    let wrap = app.wrap_logs;
+    let hscroll = if primary { app.hscroll } else { 0 };
+    let (mut start, end) = visible_range(display_total, inner_h, svc.preview.scroll_from_bottom);
+    let show_scrollbar = max_scroll(display_total, inner_h) > 0 && body.width > 1;
+    let text_w = body.width.saturating_sub(u16::from(show_scrollbar));
+    if wrap && svc.preview.follow && inner_h > 0 && display_total > 0 {
+        let width = text_w.max(1) as usize;
+        let mut used = 0usize;
+        let mut pos = display_total;
+        while pos > 0 {
+            let line_idx = filtered_indices.get(pos - 1).copied().unwrap_or(pos - 1);
+            let line_w = svc
+                .preview
+                .text
+                .lines
+                .get(line_idx)
+                .map(|l| l.width())
+                .unwrap_or(0);
+            let rows = line_w.max(1).div_ceil(width);
+            if used + rows > inner_h && used > 0 {
+                break;
+            }
+            used += rows;
+            pos -= 1;
+        }
+        start = pos;
+    }
     let selection = if primary { app.selection } else { None };
     let lines: Vec<Line<'static>> =
         if inner_h == 0 {
             Vec::new()
         } else {
-            (start..end)
-                .filter_map(|line_idx| {
+            (start..end.min(display_total))
+                .filter_map(|pos| {
+                    let line_idx = filtered_indices.get(pos).copied()?;
                     svc.preview.text.lines.get(line_idx).map(|line| {
                         decorate_log_line(line, line_idx, query, selection, &app.severity)
                     })
                 })
                 .collect()
         };
-    let show_scrollbar = max_scroll(total, inner_h) > 0 && body.width > 1;
-    let text_w = body.width.saturating_sub(u16::from(show_scrollbar));
-    frame.render_widget(
-        Paragraph::new(Text::from(lines)),
-        Rect::new(body.x, body.y, text_w, body.height),
-    );
-    if interactive {
+    let para = Paragraph::new(Text::from(lines));
+    let para = if wrap {
+        para.wrap(Wrap { trim: false })
+    } else if hscroll > 0 {
+        para.scroll((0, hscroll.min(u16::MAX as usize) as u16))
+    } else {
+        para
+    };
+    frame.render_widget(para, Rect::new(body.x, body.y, text_w, body.height));
+    if interactive && filter_q.is_none() && !wrap && hscroll == 0 {
         if let Some((line, col)) = svc.cursor {
             if line >= start && line < end && body.height > 0 && text_w > 0 {
                 let row = body.y + (line - start) as u16;
@@ -2909,7 +3596,7 @@ fn render_console_pane(
         } else {
             Color::DarkGray
         };
-        let mut state = ScrollbarState::new(total)
+        let mut state = ScrollbarState::new(display_total)
             .position(start)
             .viewport_content_length(inner_h);
         let scrollbar = Scrollbar::default()
@@ -3038,11 +3725,15 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
         || app.workspace_picker.is_some()
         || app.edit_failure.is_some()
         || app.details_open
+        || app.graph_open
         || app.messages_open
         || app.global_search.is_some()
         || app.theme_picker.is_some()
         || app.keymap_editor.is_some()
         || app.overview.is_some()
+        || app.settings_editor.is_some()
+        || app.task_manager_open
+        || app.profile_picker.is_some()
     {
         let line = two_ends(vec![Span::raw(" ")], session, footer.width);
         frame.render_widget(Paragraph::new(line), footer);
@@ -3266,12 +3957,154 @@ fn overlay_block(title: String, _width: String, area: Rect) -> (Rect, Rect, Bloc
     (popup, inner, block)
 }
 
+pub fn overview_columns(term_width: u16) -> usize {
+    let max_w = term_width.saturating_sub(2).max(1);
+    let w = ((u32::from(term_width) * 3 / 5) as u16)
+        .max(36)
+        .min(max_w)
+        .min(100)
+        .min(term_width);
+    if w.saturating_sub(2) >= 76 {
+        2
+    } else {
+        1
+    }
+}
+
+fn render_graph(frame: &mut Frame, app: &App, area: Rect) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let rows = app.graph_rows();
+    let (popup, inner, block) = overlay_block(
+        format!(" dependency graph ({} services) ", rows.len()),
+        String::new(),
+        area,
+    );
+    frame.render_widget(Clear, popup);
+    frame.render_widget(block, popup);
+    if inner.width == 0 || inner.height < 2 {
+        return;
+    }
+    let hint = || {
+        Paragraph::new(Span::styled(
+            truncate_chars(
+                " j/k select · PgUp/PgDn · Enter jump · ? help · Esc close ",
+                inner.width as usize,
+            ),
+            muted_style(),
+        ))
+    };
+    if rows.is_empty() {
+        frame.render_widget(
+            Paragraph::new(Span::styled(" no services", muted_style())),
+            Rect::new(inner.x, inner.y, inner.width, 1),
+        );
+        frame.render_widget(
+            hint(),
+            Rect::new(inner.x, inner.y + inner.height - 1, inner.width, 1),
+        );
+        return;
+    }
+    let body_h = inner.height.saturating_sub(1) as usize;
+    let selected = app.graph_selected.min(rows.len() - 1);
+    let start = if rows.len() > body_h {
+        selected.saturating_sub(body_h / 2).min(rows.len() - body_h)
+    } else {
+        0
+    };
+    let now = Instant::now();
+    for (offset, &(idx, depth)) in rows.iter().skip(start).take(body_h).enumerate() {
+        let svc = &app.services[idx];
+        let info = status_info(svc, now, &app.shell_name);
+        let is_sel = start + offset == selected;
+        let row_style = if is_sel {
+            Style::default().add_modifier(Modifier::UNDERLINED | Modifier::BOLD)
+        } else {
+            Style::default()
+        };
+        let mut indent = "  ".repeat(depth.min(12));
+        if depth > 0 {
+            indent.push_str("└─ ");
+        }
+        let mut spans = vec![
+            Span::styled(
+                if is_sel { " ▶ " } else { "   " }.to_string(),
+                if is_sel {
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default()
+                },
+            ),
+            Span::styled(indent, muted_style()),
+            Span::styled(format!("{} ", info.glyph), state_style(&info)),
+            Span::styled(
+                pad_display(&truncate_chars(&svc.cfg.name, 16), 16),
+                row_style,
+            ),
+            Span::styled(format!(" {:<8}", info.word), state_style(&info)),
+        ];
+        if let Some(port) = svc.cfg.port {
+            let (label, color) = match svc.port_ready {
+                Some(true) => ("ready", Color::Green),
+                Some(false) => ("waiting", Color::Yellow),
+                None => ("checking", Color::Reset),
+            };
+            spans.push(Span::styled(
+                format!(" :{port} {label}"),
+                Style::default().fg(color),
+            ));
+        }
+        if !svc.cfg.groups.is_empty() {
+            spans.push(Span::styled(
+                format!(" groups: {}", svc.cfg.groups.join(",")),
+                muted_style(),
+            ));
+        }
+        if !svc.cfg.depends_on.is_empty() {
+            spans.push(Span::styled(
+                format!(" deps: {}", svc.cfg.depends_on.join(",")),
+                muted_style(),
+            ));
+        }
+        frame.render_widget(
+            Paragraph::new(Line::from(spans)),
+            Rect::new(inner.x, inner.y + offset as u16, inner.width, 1),
+        );
+    }
+    render_overlay_scrollbar(
+        frame,
+        Rect::new(inner.x, inner.y, inner.width, body_h as u16),
+        rows.len(),
+        body_h,
+        start,
+    );
+    frame.render_widget(
+        hint(),
+        Rect::new(inner.x, inner.y + inner.height - 1, inner.width, 1),
+    );
+}
+
+fn format_uptime(duration: Duration) -> String {
+    let secs = duration.as_secs();
+    if secs >= 3600 {
+        format!("{}h {}m", secs / 3600, (secs % 3600) / 60)
+    } else if secs >= 60 {
+        format!("{}m {}s", secs / 60, secs % 60)
+    } else {
+        format!("{secs}s")
+    }
+}
+
 fn render_details(frame: &mut Frame, app: &App, area: Rect) {
     if area.width == 0 || area.height == 0 {
         return;
     }
     let svc = app.selected_service();
-    let info = status_info(svc, Instant::now(), &app.shell_name);
+    let now = Instant::now();
+    let info = status_info(svc, now, &app.shell_name);
     let (popup, inner, block) =
         overlay_block(format!(" service: {} ", svc.cfg.name), String::new(), area);
     frame.render_widget(Clear, popup);
@@ -3310,6 +4143,28 @@ fn render_details(frame: &mut Frame, app: &App, area: Rect) {
             if info.slow { "· slow" } else { "" }
         ),
     );
+    push(
+        "uptime",
+        match (&svc.state, svc.running_since) {
+            (ServiceState::Running(_), Some(since)) => {
+                format_uptime(now.saturating_duration_since(since))
+            }
+            _ => "—".into(),
+        },
+    );
+    if let ServiceState::Crashed(code) = svc.state {
+        push("exit code", code.to_string());
+    }
+    push(
+        "cpu/rss",
+        match &svc.usage {
+            Some(u) => format!("{:.1}% · {} KB", u.cpu_pct, u.rss_kb),
+            None => "—".into(),
+        },
+    );
+    if let Some(description) = &svc.cfg.description {
+        push("description", description.clone());
+    }
     push("cmd", svc.cfg.cmd.clone());
     push("cwd", svc.cfg.cwd.display().to_string());
     push(
@@ -3321,6 +4176,22 @@ fn render_details(frame: &mut Frame, app: &App, area: Rect) {
         if svc.cfg.autostart { "true" } else { "false" }.into(),
     );
     push("timeout", format!("{}s", svc.cfg.stop_timeout_secs));
+    push(
+        "restart",
+        format!(
+            "{} · delay {}ms · reset {}s · attempts {}/{}{}",
+            svc.cfg.restart.label(),
+            svc.cfg.restart_delay_ms,
+            svc.cfg.restart_reset_secs,
+            svc.restart_attempts,
+            svc.cfg.restart_max,
+            if svc.restart_pending.is_some() {
+                " · pending"
+            } else {
+                ""
+            }
+        ),
+    );
     push(
         "groups",
         if svc.cfg.groups.is_empty() {
@@ -3338,6 +4209,42 @@ fn render_details(frame: &mut Frame, app: &App, area: Rect) {
                 None => port.to_string(),
             },
             None => "—".into(),
+        },
+    );
+    push(
+        "health",
+        match (&svc.cfg.health_path, svc.cfg.port) {
+            (Some(path), Some(_)) => {
+                let mut text = format!("GET {path} · {}ms", svc.cfg.health_timeout_ms);
+                if let Some(expect) = &svc.cfg.health_expect {
+                    text.push_str(&format!(" · expect {expect:?}"));
+                }
+                text
+            }
+            (None, Some(_)) => format!("tcp · {}ms", svc.cfg.health_timeout_ms),
+            _ => "—".into(),
+        },
+    );
+    let pending = app
+        .pending_starts
+        .iter()
+        .find(|p| p.service == svc.cfg.name);
+    push(
+        "readiness",
+        match pending {
+            Some(p) => format!(
+                "waiting for {} · timeout {}s",
+                p.waiting_on, svc.cfg.ready_timeout_secs
+            ),
+            None => format!(
+                "wait_for_ready {} · timeout {}s",
+                if svc.cfg.wait_for_ready {
+                    "true"
+                } else {
+                    "false"
+                },
+                svc.cfg.ready_timeout_secs
+            ),
         },
     );
     push("url", svc.cfg.url.clone().unwrap_or_else(|| "—".into()));
@@ -3387,31 +4294,86 @@ fn render_details(frame: &mut Frame, app: &App, area: Rect) {
                 .join(", "),
         );
     }
+    let dependents: Vec<&str> = app
+        .services
+        .iter()
+        .filter(|s| s.cfg.depends_on.iter().any(|d| d == &svc.cfg.name))
+        .map(|s| s.cfg.name.as_str())
+        .collect();
+    push(
+        "dependents",
+        if dependents.is_empty() {
+            "—".into()
+        } else {
+            dependents.join(", ")
+        },
+    );
     let unmet = unmet_dependencies(app, svc);
     if !unmet.is_empty() {
         push("blocked", format!("waiting for {}", unmet.join(", ")));
     }
+    push(
+        "log path",
+        app.log_path_for_selected()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "— (log_dir not configured)".into()),
+    );
     let body_h = inner.height.saturating_sub(1) as usize;
     let max_start = lines.len().saturating_sub(body_h);
     let start = app.details_scroll.min(max_start);
+    let total_lines = lines.len();
     let visible: Vec<Line<'static>> = lines.into_iter().skip(start).take(body_h).collect();
     frame.render_widget(
         Paragraph::new(Text::from(visible)).wrap(Wrap { trim: false }),
+        Rect::new(
+            inner.x,
+            inner.y,
+            inner.width.saturating_sub(1),
+            body_h as u16,
+        ),
+    );
+    render_overlay_scrollbar(
+        frame,
         Rect::new(inner.x, inner.y, inner.width, body_h as u16),
+        total_lines,
+        body_h,
+        start,
+    );
+    let hint = format!(
+        " j/k scroll · {}/{} · o url · l log · p path · e edit · i/Esc close ",
+        start + 1,
+        total_lines.min(start + body_h).max(start + 1)
     );
     frame.render_widget(
         Paragraph::new(Span::styled(
-            truncate_chars(" j/k scroll · i or Esc close ", inner.width as usize),
+            truncate_chars(&hint, inner.width as usize),
             muted_style(),
         )),
         Rect::new(inner.x, inner.y + inner.height - 1, inner.width, 1),
     );
 }
 
-fn render_messages(frame: &mut Frame, app: &App, area: Rect) {
+fn format_age(secs: u64) -> String {
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3600 {
+        format!("{}m", secs / 60)
+    } else {
+        format!("{}h", secs / 3600)
+    }
+}
+
+fn render_messages(frame: &mut Frame, app: &App, area: Rect, now: Instant) {
     if area.width == 0 || area.height == 0 {
         return;
     }
+    let q = app.messages_filter.trim().to_lowercase();
+    let filtered: Vec<usize> = app
+        .msg_history
+        .iter()
+        .enumerate()
+        .filter_map(|(i, m)| (q.is_empty() || m.to_lowercase().contains(&q)).then_some(i))
+        .collect();
     let (popup, inner, block) = overlay_block(
         format!(" messages ({}) ", app.msg_history.len()),
         String::new(),
@@ -3422,56 +4384,134 @@ fn render_messages(frame: &mut Frame, app: &App, area: Rect) {
     if inner.width == 0 || inner.height < 2 {
         return;
     }
-    let body_h = inner.height.saturating_sub(1) as usize;
-    if app.msg_history.is_empty() {
+    let filter_active = app.messages_editing || !app.messages_filter.is_empty();
+    let body_y = if filter_active { inner.y + 1 } else { inner.y };
+    let body_h = inner
+        .height
+        .saturating_sub(if filter_active { 2 } else { 1 }) as usize;
+    if filter_active {
+        let line = if app.messages_editing {
+            Line::from(vec![
+                Span::raw(" "),
+                Span::styled(
+                    "Filter: ",
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::raw(app.messages_filter.clone()),
+                Span::styled(
+                    "▌",
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(format!("  {} match", filtered.len()), muted_style()),
+            ])
+        } else {
+            Line::from(vec![
+                Span::raw(" "),
+                Span::styled(
+                    "Filter: ",
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::raw(app.messages_filter.clone()),
+                Span::styled(
+                    format!("  {} match · Esc close", filtered.len()),
+                    muted_style(),
+                ),
+            ])
+        };
         frame.render_widget(
-            Paragraph::new(Span::styled(" no messages yet", muted_style())),
+            Paragraph::new(line),
             Rect::new(inner.x, inner.y, inner.width, 1),
         );
+    }
+    if body_h == 0 {
+        return;
+    }
+    if filtered.is_empty() {
+        let text = if app.msg_history.is_empty() {
+            " no messages yet"
+        } else {
+            " no matching messages"
+        };
+        frame.render_widget(
+            Paragraph::new(Span::styled(text, muted_style())),
+            Rect::new(inner.x, body_y, inner.width, 1),
+        );
     } else {
-        let total = app.msg_history.len();
+        let total = filtered.len();
         let max_start = total.saturating_sub(body_h);
         let start = app.messages_scroll.min(max_start);
         let mut lines = Vec::new();
+        let text_w = inner.width.saturating_sub(1) as usize;
         for pos in start..(start + body_h).min(total) {
-            let idx = total - 1 - pos;
+            let idx = filtered[total - 1 - pos];
             let msg = &app.msg_history[idx];
-            let is_err = {
-                let m = msg.to_ascii_lowercase();
-                [
-                    "failed",
-                    "error",
-                    "cannot",
-                    "blocked",
-                    "lost",
-                    "disconnected",
-                    "invalid",
-                ]
-                .iter()
-                .any(|k| m.contains(k))
-            };
-            let style = if is_err {
-                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)
-            } else {
-                Style::default()
-            };
-            let num = truncate_chars(&format!("{:>3} ", idx + 1), 4);
-            lines.push(Line::from(vec![
-                Span::styled(num, muted_style()),
-                Span::styled(
-                    truncate_chars(msg, inner.width.saturating_sub(5) as usize),
-                    style,
+            let meta = app.msg_meta.get(idx);
+            let age = meta
+                .map(|m| format_age(now.saturating_duration_since(m.at).as_secs()))
+                .unwrap_or_else(|| "0s".into());
+            let source = meta.map(|m| m.source.as_str()).unwrap_or("tux");
+            let (glyph, level_style) = match meta.map(|m| m.level) {
+                Some(MessageLevel::Error) => (
+                    "✕",
+                    Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
                 ),
+                Some(MessageLevel::Warn) => (
+                    "!",
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                _ => ("·", Style::default().fg(Color::Cyan)),
+            };
+            let msg_style = match meta.map(|m| m.level) {
+                Some(MessageLevel::Error) => {
+                    Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)
+                }
+                _ => Style::default(),
+            };
+            let room = text_w.saturating_sub(display_width(&format!(
+                " {:>3} {:>4} {} {:<9} ",
+                idx + 1,
+                age,
+                glyph,
+                truncate_chars(source, 9)
+            )));
+            let room = room.max(1);
+            let text = format!("{} ", truncate_chars(msg, room));
+            lines.push(Line::from(vec![
+                Span::styled(format!(" {:>3} {:>4} ", idx + 1, age), muted_style()),
+                Span::styled(format!("{glyph} "), level_style),
+                Span::styled(format!("{:<9} ", truncate_chars(source, 9)), muted_style()),
+                Span::styled(text, msg_style),
             ]));
         }
         frame.render_widget(
             Paragraph::new(Text::from(lines)),
-            Rect::new(inner.x, inner.y, inner.width, body_h as u16),
+            Rect::new(
+                inner.x,
+                body_y,
+                inner.width.saturating_sub(1),
+                body_h as u16,
+            ),
+        );
+        render_overlay_scrollbar(
+            frame,
+            Rect::new(inner.x, body_y, inner.width, body_h as u16),
+            total,
+            body_h,
+            start,
         );
     }
+    let hint = " j/k scroll · / filter · y copy · c clear · m or Esc close ";
     frame.render_widget(
         Paragraph::new(Span::styled(
-            truncate_chars(" j/k scroll · m or Esc close ", inner.width as usize),
+            truncate_chars(hint, inner.width as usize),
             muted_style(),
         )),
         Rect::new(inner.x, inner.y + inner.height - 1, inner.width, 1),
@@ -3550,8 +4590,26 @@ fn render_global_search(
         }
         frame.render_widget(
             Paragraph::new(Text::from(lines)),
-            Rect::new(inner.x, body_y, inner.width, body_h as u16),
+            Rect::new(
+                inner.x,
+                body_y,
+                inner.width.saturating_sub(1),
+                body_h as u16,
+            ),
         );
+        if !hits.is_empty() {
+            let start = gs
+                .selected
+                .saturating_sub(body_h / 2)
+                .min(hits.len().saturating_sub(body_h));
+            render_overlay_scrollbar(
+                frame,
+                Rect::new(inner.x, body_y, inner.width, body_h as u16),
+                hits.len(),
+                body_h,
+                start,
+            );
+        }
     }
     let count = format!(
         "{} match{}",
@@ -3602,14 +4660,56 @@ fn render_theme_picker(frame: &mut Frame, app: &App, area: Rect) {
             frame.render_widget(Paragraph::new(Line::from(Span::styled(text, style))), row);
         }
     }
-    let hint = " ←/→ or h/l preview · Enter save · Esc cancel ";
+    let overrides = if app.theme_overrides.map.is_empty() {
+        String::new()
+    } else {
+        format!(
+            " · {} custom slot override(s)",
+            app.theme_overrides.map.len()
+        )
+    };
+    let hint = format!("{overrides} ←/→ or h/l preview · Enter save · Esc cancel ");
     frame.render_widget(
         Paragraph::new(Span::styled(
-            truncate_chars(hint, inner.width as usize),
+            truncate_chars(&hint, inner.width as usize),
             muted_style(),
         )),
         Rect::new(inner.x, inner.y + inner.height - 1, inner.width, 1),
     );
+    let start = current
+        .saturating_sub(list_h / 2)
+        .min(Theme::ALL.len().saturating_sub(list_h));
+    render_overlay_scrollbar(frame, inner, Theme::ALL.len(), list_h, start);
+}
+
+#[derive(Debug, Clone, Copy)]
+enum KeymapRow {
+    Header(&'static str),
+    Action(usize, usize),
+}
+
+fn keymap_scope_label(scope: crate::config::KeyScope) -> &'static str {
+    match scope {
+        crate::config::KeyScope::Global => "GLOBAL",
+        crate::config::KeyScope::Editor => "SERVICE EDITOR",
+        crate::config::KeyScope::Env => "ENV EDITOR",
+    }
+}
+
+fn keymap_display_rows(ed: &crate::app::KeymapEditor) -> Vec<KeymapRow> {
+    let visible = ed.visible_actions();
+    let mut rows = Vec::new();
+    let mut last_scope: Option<&'static str> = None;
+    for (pos, &action_idx) in visible.iter().enumerate() {
+        let action = crate::config::KEYMAP_ACTIONS[action_idx];
+        let scope = keymap_scope_label(crate::config::key_scope(action));
+        if Some(scope) != last_scope {
+            rows.push(KeymapRow::Header(scope));
+            last_scope = Some(scope);
+        }
+        rows.push(KeymapRow::Action(pos, action_idx));
+    }
+    rows
 }
 
 fn render_keymap_editor(frame: &mut Frame, app: &App, ed: &crate::app::KeymapEditor, area: Rect) {
@@ -3619,42 +4719,120 @@ fn render_keymap_editor(frame: &mut Frame, app: &App, ed: &crate::app::KeymapEdi
     let (popup, inner, block) = overlay_block(" key bindings ".into(), String::new(), area);
     frame.render_widget(Clear, popup);
     frame.render_widget(block, popup);
-    if inner.width == 0 || inner.height < 2 {
+    if inner.width == 0 || inner.height < 3 {
         return;
     }
-    let actions = crate::config::KEYMAP_ACTIONS;
-    let list_h = inner.height.saturating_sub(1) as usize;
-    if list_h > 0 {
-        let selected = ed.selected.min(actions.len() - 1);
-        let start = selected
-            .saturating_sub(list_h / 2)
-            .min(actions.len().saturating_sub(list_h));
-        for (offset, action) in actions.iter().enumerate().skip(start).take(list_h) {
-            let row = Rect::new(inner.x, inner.y + (offset - start) as u16, inner.width, 1);
-            let idx = start + (offset - start);
-            let is_sel = idx == selected;
-            let key = app.keymap.label(action);
-            let text = format!(" {:<18} {}", action, key);
-            let style = if is_sel {
-                Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD)
-            } else {
+    let filter_line = if ed.filter_editing {
+        Line::from(vec![
+            Span::raw(" / "),
+            Span::raw(ed.query.clone()),
+            Span::styled(
+                "▌",
                 Style::default()
-            };
-            frame.render_widget(Paragraph::new(Line::from(Span::styled(text, style))), row);
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("  {} actions", ed.visible_actions().len()),
+                muted_style(),
+            ),
+        ])
+    } else if !ed.query.is_empty() {
+        Line::from(Span::styled(
+            truncate_chars(
+                &format!(
+                    " / {} · {} actions · / edit filter",
+                    ed.query,
+                    ed.visible_actions().len()
+                ),
+                inner.width as usize,
+            ),
+            muted_style(),
+        ))
+    } else {
+        Line::from(Span::styled(
+            truncate_chars(
+                &format!(
+                    " {} actions · / filter",
+                    crate::config::KEYMAP_ACTIONS.len()
+                ),
+                inner.width as usize,
+            ),
+            muted_style(),
+        ))
+    };
+    frame.render_widget(
+        Paragraph::new(filter_line),
+        Rect::new(inner.x, inner.y, inner.width, 1),
+    );
+    let rows = keymap_display_rows(ed);
+    let selected_pos = ed
+        .selected
+        .min(ed.visible_actions().len().saturating_sub(1));
+    let selected_row = rows
+        .iter()
+        .position(|r| matches!(r, KeymapRow::Action(pos, _) if *pos == selected_pos))
+        .unwrap_or(0);
+    let list_y = inner.y + 1;
+    let list_h = inner.height.saturating_sub(2) as usize;
+    if list_h > 0 && !rows.is_empty() {
+        let start = selected_row
+            .saturating_sub(list_h / 2)
+            .min(rows.len().saturating_sub(list_h));
+        for (offset, row_data) in rows.iter().skip(start).take(list_h).enumerate() {
+            let row = Rect::new(inner.x, list_y + offset as u16, inner.width, 1);
+            match row_data {
+                KeymapRow::Header(label) => {
+                    let text = format!(" ── {label} ──");
+                    frame.render_widget(
+                        Paragraph::new(Line::from(Span::styled(
+                            truncate_chars(&text, inner.width as usize),
+                            Style::default()
+                                .fg(Color::Cyan)
+                                .add_modifier(Modifier::BOLD),
+                        ))),
+                        row,
+                    );
+                }
+                KeymapRow::Action(pos, action_idx) => {
+                    let action = crate::config::KEYMAP_ACTIONS[*action_idx];
+                    let key = app.keymap.label(action);
+                    let text = format!(" {:<22} {}", action, key);
+                    let style = if *pos == selected_pos {
+                        Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD)
+                    } else {
+                        Style::default()
+                    };
+                    frame.render_widget(
+                        Paragraph::new(Line::from(Span::styled(
+                            truncate_chars(&text, inner.width as usize),
+                            style,
+                        ))),
+                        row,
+                    );
+                }
+            }
         }
+        render_overlay_scrollbar(
+            frame,
+            Rect::new(inner.x, list_y, inner.width, list_h as u16),
+            rows.len(),
+            list_h,
+            start,
+        );
     }
     let hint = if ed.capturing {
-        " press a key to bind · Esc cancel "
+        " press a key to bind · Esc cancel ".to_string()
     } else {
-        " j/k pick · Enter rebind · d reset to default · Esc close "
+        " j/k pick · Enter rebind · d reset · / filter · Esc close ".to_string()
     };
     let (text, style) = match &app.status_msg {
-        Some((msg, _)) => (msg.as_str(), Style::default().fg(Color::Yellow)),
+        Some((msg, _)) => (msg.as_str().to_string(), Style::default().fg(Color::Yellow)),
         None => (hint, muted_style()),
     };
     frame.render_widget(
         Paragraph::new(Span::styled(
-            truncate_chars(text, inner.width as usize),
+            truncate_chars(&text, inner.width as usize),
             style,
         )),
         Rect::new(inner.x, inner.y + inner.height - 1, inner.width, 1),
@@ -3675,23 +4853,34 @@ fn render_overview(frame: &mut Frame, app: &App, area: Rect) {
     if inner.width == 0 || inner.height < 2 {
         return;
     }
+    let visible = app.overview_indices();
     let selected = app
         .overview
         .unwrap_or(app.selected)
         .min(app.services.len() - 1);
-    let cols = if inner.width >= 76 { 2 } else { 1 };
+    let sel_pos = visible.iter().position(|&i| i == selected).unwrap_or(0);
+    let cols = overview_columns(area.width);
     let col_w = (inner.width as usize) / cols;
-    let rows = app.services.len().div_ceil(cols);
-    let body_h = inner.height.saturating_sub(1) as usize;
-    let row_start = (selected / cols).saturating_sub(body_h / 2);
+    let rows = visible.len().div_ceil(cols);
+    let body_h = inner.height.saturating_sub(2) as usize;
+    let row_start = (sel_pos / cols).saturating_sub(body_h / 2);
     let now = Instant::now();
+    if visible.is_empty() {
+        frame.render_widget(
+            Paragraph::new(Span::styled(
+                " no services match this filter",
+                muted_style(),
+            )),
+            Rect::new(inner.x, inner.y, inner.width, 1),
+        );
+    }
     for (row_off, row_idx) in (row_start..rows).take(body_h).enumerate() {
         let mut line_spans: Vec<Span<'static>> = Vec::new();
         for c in 0..cols {
-            let idx = row_idx * cols + c;
-            if idx >= app.services.len() {
+            let pos = row_idx * cols + c;
+            let Some(&idx) = visible.get(pos) else {
                 break;
-            }
+            };
             let svc = &app.services[idx];
             let info = status_info(svc, now, &app.shell_name);
             let is_sel = idx == selected;
@@ -3716,8 +4905,7 @@ fn render_overview(frame: &mut Frame, app: &App, area: Rect) {
             if svc.unseen > 0 {
                 text.push_str(&format!(" •{}", svc.unseen));
             }
-            let cell = truncate_chars(&text, col_w.saturating_sub(1));
-            let padded = format!("{cell:<width$}", width = col_w.saturating_sub(1));
+            let cell = pad_display(&text, col_w.saturating_sub(1));
             let style = if is_sel {
                 Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD)
             } else {
@@ -3734,7 +4922,7 @@ fn render_overview(frame: &mut Frame, app: &App, area: Rect) {
                         Style::default()
                     },
                 ),
-                Span::styled(padded, style),
+                Span::styled(cell, style),
             ];
             if c > 0 {
                 line_spans.push(Span::raw("│"));
@@ -3746,13 +4934,1060 @@ fn render_overview(frame: &mut Frame, app: &App, area: Rect) {
             Rect::new(inner.x, inner.y + row_off as u16, inner.width, 1),
         );
     }
+    let filter_sort = format!(
+        " filter {} · sort {} · {} visible ",
+        app.overview_filter_label(),
+        app.overview_sort_label(),
+        visible.len()
+    );
     frame.render_widget(
         Paragraph::new(Span::styled(
-            truncate_chars(" ↑↓←→ pick · Enter open · Esc close ", inner.width as usize),
+            truncate_chars(&filter_sort, inner.width as usize),
+            muted_style(),
+        )),
+        Rect::new(inner.x, inner.y + inner.height - 2, inner.width, 1),
+    );
+    frame.render_widget(
+        Paragraph::new(Span::styled(
+            truncate_chars(
+                " ↑↓←→ pick · s/x/r action · f filter · o sort · i details · Enter open · Esc close ",
+                inner.width as usize,
+            ),
             muted_style(),
         )),
         Rect::new(inner.x, inner.y + inner.height - 1, inner.width, 1),
     );
+    render_overlay_scrollbar(
+        frame,
+        Rect::new(inner.x, inner.y, inner.width, body_h as u16),
+        rows,
+        body_h,
+        row_start,
+    );
+}
+
+fn render_profile_picker(
+    frame: &mut Frame,
+    app: &App,
+    picker: &crate::app::ProfilePicker,
+    area: Rect,
+) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let (popup, inner, block) = overlay_block(" profile ".into(), String::new(), area);
+    frame.render_widget(Clear, popup);
+    frame.render_widget(block, popup);
+    if inner.width == 0 || inner.height < 2 {
+        return;
+    }
+    let total = picker.names.len() + 1;
+    let list_h = inner.height.saturating_sub(1) as usize;
+    let selected = picker.selected.min(total.saturating_sub(1));
+    let start = selected
+        .saturating_sub(list_h / 2)
+        .min(total.saturating_sub(list_h));
+    for (offset, idx) in (start..total).take(list_h).enumerate() {
+        let row = Rect::new(inner.x, inner.y + offset as u16, inner.width, 1);
+        let (name, detail) = if idx == 0 {
+            ("all services".to_string(), "show every service".to_string())
+        } else {
+            let profile = &picker.names[idx - 1];
+            let targets = app
+                .profiles
+                .get(profile)
+                .map(|t| t.join(", "))
+                .unwrap_or_default();
+            (profile.clone(), targets)
+        };
+        let current = if idx == 0 {
+            app.active_profile.is_none()
+        } else {
+            app.active_profile.as_deref() == Some(picker.names[idx - 1].as_str())
+        };
+        let text = format!(
+            " {} {:<18} {}{}",
+            if current { "●" } else { " " },
+            truncate_chars(&name, 18),
+            truncate_chars(&detail, inner.width.saturating_sub(24) as usize),
+            if idx == selected { "  ◂" } else { "" }
+        );
+        let style = if idx == selected {
+            Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD)
+        } else {
+            Style::default()
+        };
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                truncate_chars(&text, inner.width as usize),
+                style,
+            ))),
+            row,
+        );
+    }
+    frame.render_widget(
+        Paragraph::new(Span::styled(
+            truncate_chars(
+                " j/k pick · Enter apply · Esc close · ? help ",
+                inner.width as usize,
+            ),
+            muted_style(),
+        )),
+        Rect::new(inner.x, inner.y + inner.height - 1, inner.width, 1),
+    );
+    render_overlay_scrollbar(frame, inner, total, list_h, start);
+}
+
+fn render_settings_editor(frame: &mut Frame, editor: &crate::editor::SettingsEditor, area: Rect) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let w = area.width.saturating_sub(4).clamp(40, 96);
+    let h = (editor.fields.len() as u16 + 8)
+        .min(area.height.saturating_sub(2))
+        .max(10);
+    let popup = centered_popup(area, w, h);
+    let border_style = Style::default()
+        .fg(Color::Cyan)
+        .add_modifier(Modifier::BOLD);
+    let title_right = if editor.dirty {
+        " ● unsaved · Ctrl+S save · Esc close "
+    } else {
+        " Ctrl+S save · Esc close "
+    };
+    let block = Block::new()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Double)
+        .border_style(border_style)
+        .title_top(Line::from(Span::styled(" settings ", border_style)))
+        .title_top(
+            Line::from(Span::styled(
+                title_right,
+                Style::default().add_modifier(Modifier::DIM),
+            ))
+            .right_aligned(),
+        );
+    let inner = block.inner(popup);
+    frame.render_widget(Clear, popup);
+    frame.render_widget(block, popup);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+    let summary = " top-level tux.json · session/socket/severity/profiles stay editable via Ctrl+O in raw editor";
+    frame.render_widget(
+        Paragraph::new(Span::styled(
+            truncate_chars(summary, inner.width as usize),
+            muted_style(),
+        )),
+        Rect::new(inner.x, inner.y, inner.width, 1),
+    );
+    let list_y = inner.y + 1;
+    let list_h = inner.height.saturating_sub(4) as usize;
+    if list_h > 0 {
+        let selected = editor.selected.min(editor.fields.len().saturating_sub(1));
+        let start = selected
+            .saturating_sub(list_h / 2)
+            .min(editor.fields.len().saturating_sub(list_h));
+        for (offset, (idx, field)) in editor
+            .fields
+            .iter()
+            .enumerate()
+            .skip(start)
+            .take(list_h)
+            .enumerate()
+        {
+            let row = Rect::new(inner.x, list_y + offset as u16, inner.width, 1);
+            let is_selected = idx == selected;
+            let prefix = format!(" {:<14} ", field.label);
+            let text = if is_selected && editor.editing {
+                field_with_cursor(&prefix, &editor.buffer, inner.width as usize)
+            } else {
+                truncate_chars(&format!("{prefix}{}", field.value), inner.width as usize)
+            };
+            let style = if is_selected {
+                Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD)
+            } else {
+                Style::default()
+            };
+            frame.render_widget(Paragraph::new(Line::from(Span::styled(text, style))), row);
+        }
+        render_overlay_scrollbar(
+            frame,
+            Rect::new(inner.x, list_y, inner.width, list_h as u16),
+            editor.fields.len(),
+            list_h,
+            start,
+        );
+    }
+    if inner.height >= 4 {
+        let selected = editor.selected.min(editor.fields.len().saturating_sub(1));
+        let label = editor.fields.get(selected).map(|f| f.label).unwrap_or("");
+        let help = format!(" {}: {}", label, crate::editor::settings_field_help(label));
+        frame.render_widget(
+            Paragraph::new(Span::styled(
+                truncate_chars(&help, inner.width as usize),
+                muted_style(),
+            )),
+            Rect::new(inner.x, inner.y + inner.height - 3, inner.width, 1),
+        );
+        let warn = if let Some(err) = &editor.error {
+            Some((
+                format!(" ✕ {err}"),
+                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+            ))
+        } else if editor.confirm_discard {
+            Some((
+                " ! Unsaved settings — Esc again discards · Ctrl+S saves".to_string(),
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            ))
+        } else {
+            None
+        };
+        if let Some((text, style)) = warn {
+            frame.render_widget(
+                Paragraph::new(Span::styled(
+                    truncate_chars(&text, inner.width as usize),
+                    style,
+                )),
+                Rect::new(inner.x, inner.y + inner.height - 2, inner.width, 1),
+            );
+        }
+    }
+    if inner.height >= 2 {
+        let hint = if editor.editing {
+            " Enter apply · Esc cancel edit · Ctrl+S save"
+        } else {
+            " Enter edit · j/k pick · Ctrl+S save · Esc close · ? help"
+        };
+        frame.render_widget(
+            Paragraph::new(Span::styled(
+                truncate_chars(hint, inner.width as usize),
+                muted_style(),
+            )),
+            Rect::new(inner.x, inner.y + inner.height - 1, inner.width, 1),
+        );
+    }
+}
+
+fn task_status_line(run: Option<&crate::app::TaskRun>) -> (String, Style) {
+    match run.map(|r| &r.status) {
+        None => ("never run".into(), muted_style()),
+        Some(TaskStatus::Running) => (
+            "● running".into(),
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Some(TaskStatus::Exited(0)) => (
+            "● exit 0".into(),
+            Style::default()
+                .fg(Color::Green)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Some(TaskStatus::Exited(code)) => (
+            format!("✕ exit {code}"),
+            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+        ),
+        Some(TaskStatus::Failed(err)) => {
+            let suffix = run
+                .and_then(|r| r.exit_code)
+                .map(|code| format!(" · exit {code}"))
+                .unwrap_or_default();
+            (
+                format!("✕ failed: {}{suffix}", truncate_chars(err, 20)),
+                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+            )
+        }
+        Some(TaskStatus::Cancelled) => (
+            "◐ cancelled".into(),
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ),
+    }
+}
+
+fn task_manager_inner(area: Rect) -> (Rect, Rect, Block<'static>) {
+    let max_w = area.width.saturating_sub(2).max(1);
+    let max_h = area.height.saturating_sub(2).max(1);
+    let w = area
+        .width
+        .saturating_sub(6)
+        .clamp(48, 110)
+        .min(max_w)
+        .min(area.width);
+    let h = ((u32::from(area.height) * 3) / 4) as u16;
+    let h = h.max(10).min(max_h).min(28).min(area.height);
+    let popup = centered_popup(area, w, h);
+    let border_style = Style::default()
+        .fg(Color::Cyan)
+        .add_modifier(Modifier::BOLD);
+    let block = Block::new()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Double)
+        .border_style(border_style)
+        .title_top(Line::from(Span::styled(" tasks ", border_style)))
+        .title_top(
+            Line::from(Span::styled(
+                " Esc close ",
+                Style::default().add_modifier(Modifier::DIM),
+            ))
+            .right_aligned(),
+        );
+    let inner = block.inner(popup);
+    (popup, inner, block)
+}
+
+fn task_list_height(app: &App, inner: Rect) -> usize {
+    let max = (inner.height as usize).saturating_sub(7) / 2;
+    app.tasks.len().max(1).min(max.max(2)).max(2)
+}
+
+fn render_task_manager(frame: &mut Frame, app: &App, area: Rect, now: Instant) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let (popup, inner, block) = task_manager_inner(area);
+    frame.render_widget(Clear, popup);
+    frame.render_widget(block, popup);
+    if inner.width < 4 || inner.height < 4 {
+        return;
+    }
+    let list_h = task_list_height(app, inner);
+    let list_y = inner.y;
+    let selected = app
+        .task_manager_selected
+        .min(app.tasks.len().saturating_sub(1));
+    if app.tasks.is_empty() {
+        frame.render_widget(
+            Paragraph::new(Span::styled(
+                " no tasks configured · press n to add one",
+                muted_style(),
+            )),
+            Rect::new(inner.x, list_y, inner.width, 1),
+        );
+    } else {
+        let start = selected
+            .saturating_sub(list_h / 2)
+            .min(app.tasks.len().saturating_sub(list_h));
+        for (offset, (idx, task)) in app
+            .tasks
+            .iter()
+            .enumerate()
+            .skip(start)
+            .take(list_h)
+            .enumerate()
+        {
+            let row = Rect::new(inner.x, list_y + offset as u16, inner.width, 1);
+            let run = app.task_runs.iter().rev().find(|r| r.name == task.name);
+            let (status, style) = task_status_line(run);
+            let is_sel = idx == selected;
+            let runs = app.task_runs.iter().filter(|r| r.name == task.name).count();
+            let text = format!(
+                " {} {:<16} {:<16} {} run{}",
+                if is_sel { "▸" } else { " " },
+                truncate_chars(&task.name, 16),
+                truncate_chars(&status, 16),
+                runs,
+                if runs == 1 { "" } else { "s" }
+            );
+            let row_style = if is_sel {
+                Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD)
+            } else {
+                style
+            };
+            frame.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    truncate_chars(&text, inner.width as usize),
+                    row_style,
+                ))),
+                row,
+            );
+        }
+        render_overlay_scrollbar(
+            frame,
+            Rect::new(inner.x, list_y, inner.width, list_h as u16),
+            app.tasks.len(),
+            list_h,
+            start,
+        );
+    }
+    let detail_y = list_y + list_h as u16;
+    let mut y = detail_y;
+    if let Some(task) = app.selected_task() {
+        if let Some(description) = &task.description {
+            if y < inner.y + inner.height {
+                let line = format!(" description: {description}");
+                frame.render_widget(
+                    Paragraph::new(Span::styled(
+                        truncate_chars(&line, inner.width as usize),
+                        muted_style(),
+                    )),
+                    Rect::new(inner.x, y, inner.width, 1),
+                );
+                y += 1;
+            }
+        }
+        let mut meta = String::new();
+        if let Some(secs) = task.timeout_secs {
+            meta.push_str(&format!(" · timeout: {secs}s"));
+        }
+        if task.retries > 0 {
+            meta.push_str(&format!(" · retries: {}", task.retries));
+        }
+        if !task.env.is_empty() {
+            let keys: Vec<&str> = task.env.iter().map(|(k, _)| k.as_str()).collect();
+            meta.push_str(&format!(" · env: {}", keys.join(",")));
+        }
+        let deps = if task.depends_on.is_empty() {
+            String::new()
+        } else {
+            format!(" · deps: {}", task.depends_on.join(", "))
+        };
+        let detail = format!(
+            " cmd: {} · cwd: {}{deps}{meta}",
+            truncate_chars(&task.cmd, 40),
+            task.cwd.display()
+        );
+        if y < inner.y + inner.height {
+            frame.render_widget(
+                Paragraph::new(Span::styled(
+                    truncate_chars(&detail, inner.width as usize),
+                    muted_style(),
+                )),
+                Rect::new(inner.x, y, inner.width, 1),
+            );
+            y += 1;
+        }
+        if let Some(run) = app.task_runs.iter().rev().find(|r| r.name == task.name) {
+            let (status, _) = task_status_line(Some(run));
+            let age = format_age(now.saturating_duration_since(run.started).as_secs());
+            let header = format!(
+                " latest run: {status} · {} ago · {} output line(s) · PgUp/PgDn or [/] scroll",
+                age,
+                run.output.len()
+            );
+            if y < inner.y + inner.height {
+                frame.render_widget(
+                    Paragraph::new(Span::styled(
+                        truncate_chars(&header, inner.width as usize),
+                        Style::default().add_modifier(Modifier::BOLD),
+                    )),
+                    Rect::new(inner.x, y, inner.width, 1),
+                );
+                y += 1;
+            }
+            let footer_y = inner.y + inner.height.saturating_sub(1);
+            let out_h = footer_y.saturating_sub(y) as usize;
+            if out_h > 0 && !run.output.is_empty() {
+                let max_start = run.output.len().saturating_sub(out_h);
+                let start = app.task_scroll.min(max_start);
+                let lines: Vec<Line<'static>> = run
+                    .output
+                    .iter()
+                    .skip(start)
+                    .take(out_h)
+                    .map(|line| {
+                        Line::from(Span::styled(
+                            truncate_chars(
+                                &format!(" {line}"),
+                                inner.width.saturating_sub(1) as usize,
+                            ),
+                            Style::default(),
+                        ))
+                    })
+                    .collect();
+                frame.render_widget(
+                    Paragraph::new(Text::from(lines)),
+                    Rect::new(inner.x, y, inner.width.saturating_sub(1), out_h as u16),
+                );
+                render_overlay_scrollbar(
+                    frame,
+                    Rect::new(inner.x, y, inner.width, out_h as u16),
+                    run.output.len(),
+                    out_h,
+                    start,
+                );
+            }
+        }
+    }
+    if let Some(confirm) = &app.task_delete_confirm {
+        if y < inner.y + inner.height {
+            frame.render_widget(
+                Paragraph::new(Span::styled(
+                    truncate_chars(
+                        &format!(" Delete task {confirm}? press d again to confirm · Esc cancels"),
+                        inner.width as usize,
+                    ),
+                    Style::default()
+                        .fg(Color::Red)
+                        .add_modifier(Modifier::BOLD | Modifier::REVERSED),
+                )),
+                Rect::new(inner.x, inner.y + inner.height - 2, inner.width, 1),
+            );
+        }
+    }
+    let hint = " Enter/r run · x cancel · n new · e edit · d delete · Esc close · ? help ";
+    frame.render_widget(
+        Paragraph::new(Span::styled(
+            truncate_chars(hint, inner.width as usize),
+            muted_style(),
+        )),
+        Rect::new(inner.x, inner.y + inner.height - 1, inner.width, 1),
+    );
+    if let Some(ed) = &app.task_editor {
+        render_task_editor(frame, ed, area);
+    }
+}
+
+fn render_task_editor(frame: &mut Frame, editor: &crate::editor::TaskEditor, area: Rect) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let w = area.width.saturating_sub(4).clamp(36, 88);
+    let h = (editor.fields.len() as u16 + 9)
+        .min(area.height.saturating_sub(2))
+        .max(10);
+    let popup = centered_popup(area, w, h);
+    let border_style = Style::default()
+        .fg(Color::Cyan)
+        .add_modifier(Modifier::BOLD);
+    let title = if editor.is_new {
+        " new task ".to_string()
+    } else {
+        " edit task ".to_string()
+    };
+    let block = Block::new()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Double)
+        .border_style(border_style)
+        .title_top(Line::from(Span::styled(title, border_style)))
+        .title_top(
+            Line::from(Span::styled(
+                if editor.dirty {
+                    " ● unsaved · Ctrl+S save · Esc close "
+                } else {
+                    " Ctrl+S save · Esc close "
+                },
+                Style::default().add_modifier(Modifier::DIM),
+            ))
+            .right_aligned(),
+        );
+    let inner = block.inner(popup);
+    frame.render_widget(Clear, popup);
+    frame.render_widget(block, popup);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+    let list_h = inner.height.saturating_sub(3) as usize;
+    if list_h > 0 {
+        let selected = editor.selected.min(editor.fields.len().saturating_sub(1));
+        let start = selected
+            .saturating_sub(list_h / 2)
+            .min(editor.fields.len().saturating_sub(list_h));
+        for (offset, (idx, field)) in editor
+            .fields
+            .iter()
+            .enumerate()
+            .skip(start)
+            .take(list_h)
+            .enumerate()
+        {
+            let row = Rect::new(inner.x, inner.y + offset as u16, inner.width, 1);
+            let is_selected = idx == selected;
+            let prefix = format!(" {:<8} ", field.label);
+            let text = if is_selected && editor.editing {
+                field_with_cursor(&prefix, &editor.buffer, inner.width as usize)
+            } else {
+                truncate_chars(&format!("{prefix}{}", field.value), inner.width as usize)
+            };
+            let style = if is_selected {
+                Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD)
+            } else {
+                Style::default()
+            };
+            frame.render_widget(Paragraph::new(Line::from(Span::styled(text, style))), row);
+        }
+    }
+    if inner.height >= 3 {
+        let selected = editor.selected.min(editor.fields.len().saturating_sub(1));
+        let label = editor.fields.get(selected).map(|f| f.label).unwrap_or("");
+        let help = format!(" {}: {}", label, crate::editor::task_field_help(label));
+        frame.render_widget(
+            Paragraph::new(Span::styled(
+                truncate_chars(&help, inner.width as usize),
+                muted_style(),
+            )),
+            Rect::new(inner.x, inner.y + inner.height - 3, inner.width, 1),
+        );
+        let warn = if let Some(err) = &editor.error {
+            Some((
+                format!(" ✕ {err}"),
+                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+            ))
+        } else if editor.confirm_discard {
+            Some((
+                " ! Unsaved task — Esc again discards · Ctrl+S saves".to_string(),
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            ))
+        } else {
+            None
+        };
+        if let Some((text, style)) = warn {
+            frame.render_widget(
+                Paragraph::new(Span::styled(
+                    truncate_chars(&text, inner.width as usize),
+                    style,
+                )),
+                Rect::new(inner.x, inner.y + inner.height - 2, inner.width, 1),
+            );
+        }
+    }
+    if inner.height >= 2 {
+        let hint = if editor.editing {
+            " Enter apply · Esc cancel edit · Ctrl+S save"
+        } else {
+            " Enter edit · Ctrl+S save · Esc close · ? help"
+        };
+        frame.render_widget(
+            Paragraph::new(Span::styled(
+                truncate_chars(hint, inner.width as usize),
+                muted_style(),
+            )),
+            Rect::new(inner.x, inner.y + inner.height - 1, inner.width, 1),
+        );
+    }
+}
+
+// ---------- overlay mouse hit-testing ----------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OverlayHit {
+    Palette(usize),
+    Workspace(usize),
+    Theme(usize),
+    Keymap(usize),
+    Overview(usize),
+    GlobalSearch(usize),
+    Profile(usize),
+    Task(usize),
+    ServiceEditor(usize),
+    EnvEditor(usize),
+    TaskEditor(usize),
+    Settings(usize),
+    ScrollPage(i8),
+}
+
+fn scrollbar_hit(popup: Rect, inner: Rect, col: u16, row: u16) -> Option<OverlayHit> {
+    if popup.contains(ratatui::layout::Position::new(col, row))
+        && col + 1 >= popup.x + popup.width.saturating_sub(1)
+        && row >= inner.y
+        && row < inner.y + inner.height
+    {
+        return Some(OverlayHit::ScrollPage(
+            if row < inner.y + inner.height / 2 {
+                -1
+            } else {
+                1
+            },
+        ));
+    }
+    None
+}
+
+pub fn overlay_hit(app: &App, col: u16, row: u16) -> Option<OverlayHit> {
+    let area = Rect::new(0, 0, app.term_size.0, app.term_size.1);
+    if area.width == 0 || area.height == 0 {
+        return None;
+    }
+    if app.mode != Mode::Normal || app.edit_failure.is_some() {
+        return None;
+    }
+    if app.help_open {
+        let max_w = area.width.saturating_sub(2).max(1);
+        let max_h = area.height.saturating_sub(2).max(1);
+        let w = ((u32::from(area.width) * 3 / 5) as u16)
+            .max(32)
+            .min(max_w)
+            .min(110)
+            .min(area.width);
+        let h = ((u32::from(area.height) * 2 / 3) as u16)
+            .max(8)
+            .min(max_h)
+            .min(30)
+            .min(area.height);
+        let popup = centered_popup(area, w, h);
+        let inner = Block::new().borders(Borders::ALL).inner(popup);
+        let body = Rect::new(
+            inner.x,
+            inner.y + 2,
+            inner.width,
+            inner.height.saturating_sub(2),
+        );
+        if body.height > 0 {
+            if let Some(hit) = scrollbar_hit(body, body, col, row) {
+                return Some(hit);
+            }
+        }
+        return None;
+    }
+    if let Some(ed) = &app.task_editor {
+        if app.task_manager_open {
+            let w = area.width.saturating_sub(4).clamp(36, 88);
+            let h = (ed.fields.len() as u16 + 9)
+                .min(area.height.saturating_sub(2))
+                .max(10);
+            let popup = centered_popup(area, w, h);
+            let block = Block::new().borders(Borders::ALL);
+            let inner = block.inner(popup);
+            if let Some(hit) = scrollbar_hit(popup, inner, col, row) {
+                return Some(hit);
+            }
+            let list_h = inner.height.saturating_sub(3) as usize;
+            let selected = ed.selected.min(ed.fields.len().saturating_sub(1));
+            let start = selected
+                .saturating_sub(list_h / 2)
+                .min(ed.fields.len().saturating_sub(list_h));
+            if col >= inner.x
+                && col < inner.x + inner.width
+                && row >= inner.y
+                && row < inner.y + list_h as u16
+            {
+                let pos = start + (row - inner.y) as usize;
+                if pos < ed.fields.len() {
+                    return Some(OverlayHit::TaskEditor(pos));
+                }
+            }
+        }
+        return None;
+    }
+    if let Some(picker) = &app.profile_picker {
+        let (popup, inner, _) = overlay_block(" profile ".into(), String::new(), area);
+        if let Some(hit) = scrollbar_hit(popup, inner, col, row) {
+            return Some(hit);
+        }
+        let total = picker.names.len() + 1;
+        let list_h = inner.height.saturating_sub(1) as usize;
+        let selected = picker.selected.min(total.saturating_sub(1));
+        let start = selected
+            .saturating_sub(list_h / 2)
+            .min(total.saturating_sub(list_h));
+        if col >= inner.x
+            && col < inner.x + inner.width
+            && row >= inner.y
+            && row < inner.y + list_h as u16
+        {
+            let pos = start + (row - inner.y) as usize;
+            if pos < total {
+                return Some(OverlayHit::Profile(pos));
+            }
+        }
+        return None;
+    }
+    if app.task_manager_open {
+        let (popup, inner, block) = task_manager_inner(area);
+        let _ = block;
+        if let Some(hit) = scrollbar_hit(popup, inner, col, row) {
+            return Some(hit);
+        }
+        let list_h = task_list_height(app, inner);
+        if app.tasks.is_empty() {
+            return None;
+        }
+        let selected = app.task_manager_selected.min(app.tasks.len() - 1);
+        let start = selected
+            .saturating_sub(list_h / 2)
+            .min(app.tasks.len().saturating_sub(list_h));
+        if col >= inner.x
+            && col < inner.x + inner.width
+            && row >= inner.y
+            && row < inner.y + list_h as u16
+        {
+            let pos = start + (row - inner.y) as usize;
+            if pos < app.tasks.len() {
+                return Some(OverlayHit::Task(pos));
+            }
+        }
+        return None;
+    }
+    if let Some(ed) = &app.settings_editor {
+        let w = area.width.saturating_sub(4).clamp(40, 96);
+        let h = (ed.fields.len() as u16 + 8)
+            .min(area.height.saturating_sub(2))
+            .max(10);
+        let popup = centered_popup(area, w, h);
+        let inner = Block::new().borders(Borders::ALL).inner(popup);
+        if let Some(hit) = scrollbar_hit(popup, inner, col, row) {
+            return Some(hit);
+        }
+        let list_y = inner.y + 1;
+        let list_h = inner.height.saturating_sub(4) as usize;
+        let selected = ed.selected.min(ed.fields.len().saturating_sub(1));
+        let start = selected
+            .saturating_sub(list_h / 2)
+            .min(ed.fields.len().saturating_sub(list_h));
+        if col >= inner.x
+            && col < inner.x + inner.width
+            && row >= list_y
+            && row < list_y + list_h as u16
+        {
+            let pos = start + (row - list_y) as usize;
+            if pos < ed.fields.len() {
+                return Some(OverlayHit::Settings(pos));
+            }
+        }
+        return None;
+    }
+    if let Some(env) = &app.env_editor {
+        let w = area.width.saturating_sub(4).clamp(40, 104);
+        let h = area.height.saturating_sub(4).clamp(9, 18);
+        let popup = centered_popup(area, w, h);
+        let inner = Block::new().borders(Borders::ALL).inner(popup);
+        if let Some(hit) = scrollbar_hit(popup, inner, col, row) {
+            return Some(hit);
+        }
+        let entries = env.entries().len();
+        let list_y = inner.y + 1;
+        let list_h = inner.height.saturating_sub(3) as usize;
+        let selected = env.selected.min(entries.saturating_sub(1));
+        let start = if entries > list_h && selected >= list_h && list_h > 0 {
+            selected + 1 - list_h
+        } else {
+            0
+        };
+        if entries > 0
+            && col >= inner.x
+            && col < inner.x + inner.width
+            && row >= list_y
+            && row < list_y + list_h as u16
+        {
+            let pos = start + (row - list_y) as usize;
+            if pos < entries {
+                return Some(OverlayHit::EnvEditor(pos));
+            }
+        }
+        return None;
+    }
+    if let Some(ed) = &app.service_editor {
+        let w = area.width.saturating_sub(4).clamp(32, 96);
+        let h = (ed.fields.len() as u16 + 7)
+            .min(area.height.saturating_sub(2))
+            .max(8);
+        let popup = centered_popup(area, w, h);
+        let inner = Block::new().borders(Borders::ALL).inner(popup);
+        if let Some(hit) = scrollbar_hit(popup, inner, col, row) {
+            return Some(hit);
+        }
+        let list_h = inner.height.saturating_sub(3) as usize;
+        let selected = ed.selected.min(ed.fields.len().saturating_sub(1));
+        let start = selected
+            .saturating_sub(list_h / 2)
+            .min(ed.fields.len().saturating_sub(list_h));
+        if col >= inner.x
+            && col < inner.x + inner.width
+            && row >= inner.y
+            && row < inner.y + list_h as u16
+        {
+            let pos = start + (row - inner.y) as usize;
+            if pos < ed.fields.len() {
+                return Some(OverlayHit::ServiceEditor(pos));
+            }
+        }
+        return None;
+    }
+    if let Some(picker) = &app.workspace_picker {
+        let (popup, inner, _) = workspace_popup_rect(area, picker.entries.len());
+        if let Some(hit) = scrollbar_hit(popup, inner, col, row) {
+            return Some(hit);
+        }
+        let visible = picker.visible_indices();
+        if visible.is_empty() {
+            return None;
+        }
+        let list_y = inner.y + 2;
+        let list_h = inner.height.saturating_sub(2) as usize;
+        let selected = picker.selected.min(visible.len().saturating_sub(1));
+        let start = selected
+            .saturating_sub(list_h / 2)
+            .min(visible.len().saturating_sub(list_h));
+        if col >= inner.x
+            && col < inner.x + inner.width
+            && row >= list_y
+            && row < list_y + list_h as u16
+        {
+            let pos = start + (row - list_y) as usize;
+            if pos < visible.len() {
+                return Some(OverlayHit::Workspace(pos));
+            }
+        }
+        return None;
+    }
+    if app.theme_picker.is_some() {
+        let (popup, inner, _) = overlay_block(" theme ".into(), String::new(), area);
+        if let Some(hit) = scrollbar_hit(popup, inner, col, row) {
+            return Some(hit);
+        }
+        let list_h = inner.height.saturating_sub(1) as usize;
+        let current = app.theme_picker.unwrap_or(0) % Theme::ALL.len();
+        let start = current
+            .saturating_sub(list_h / 2)
+            .min(Theme::ALL.len().saturating_sub(list_h));
+        if col >= inner.x
+            && col < inner.x + inner.width
+            && row >= inner.y
+            && row < inner.y + list_h as u16
+        {
+            let idx = start + (row - inner.y) as usize;
+            if idx < Theme::ALL.len() {
+                return Some(OverlayHit::Theme(idx));
+            }
+        }
+        return None;
+    }
+    if let Some(ed) = &app.keymap_editor {
+        let (popup, inner, _) = overlay_block(" key bindings ".into(), String::new(), area);
+        if let Some(hit) = scrollbar_hit(popup, inner, col, row) {
+            return Some(hit);
+        }
+        let rows = keymap_display_rows(ed);
+        let list_y = inner.y + 1;
+        let list_h = inner.height.saturating_sub(2) as usize;
+        let selected_pos = ed
+            .selected
+            .min(ed.visible_actions().len().saturating_sub(1));
+        let selected_row = rows
+            .iter()
+            .position(|r| matches!(r, KeymapRow::Action(pos, _) if *pos == selected_pos))
+            .unwrap_or(0);
+        let start = selected_row
+            .saturating_sub(list_h / 2)
+            .min(rows.len().saturating_sub(list_h));
+        if col >= inner.x
+            && col < inner.x + inner.width
+            && row >= list_y
+            && row < list_y + list_h as u16
+        {
+            let row_idx = start + (row - list_y) as usize;
+            if let Some(KeymapRow::Action(pos, _)) = rows.get(row_idx) {
+                return Some(OverlayHit::Keymap(*pos));
+            }
+        }
+        return None;
+    }
+    if app.overview.is_some() {
+        let (popup, inner, _) = overlay_block(
+            format!(" overview ({} services) ", app.services.len()),
+            String::new(),
+            area,
+        );
+        if let Some(hit) = scrollbar_hit(popup, inner, col, row) {
+            return Some(hit);
+        }
+        let visible = app.overview_indices();
+        if visible.is_empty() {
+            return None;
+        }
+        let selected = app.overview.unwrap_or(app.selected);
+        let sel_pos = visible.iter().position(|&i| i == selected).unwrap_or(0);
+        let cols = overview_columns(area.width);
+        let col_w = (inner.width as usize / cols).max(1);
+        let body_h = inner.height.saturating_sub(2) as usize;
+        let row_start = (sel_pos / cols).saturating_sub(body_h / 2);
+        if col >= inner.x
+            && col < inner.x + inner.width
+            && row >= inner.y
+            && row < inner.y + body_h as u16
+        {
+            let r = row_start + (row - inner.y) as usize;
+            let c = ((col - inner.x) as usize / col_w).min(cols - 1);
+            let pos = r * cols + c;
+            if pos < visible.len() {
+                return Some(OverlayHit::Overview(visible[pos]));
+            }
+        }
+        return None;
+    }
+    if app.palette_open {
+        let w = area.width.saturating_sub(4).clamp(24, 84);
+        let items = app.palette_items();
+        let h = (items.len() as u16 + 4)
+            .min(area.height.saturating_sub(2))
+            .max(5);
+        let popup = centered_popup(area, w, h);
+        let inner = Block::new().borders(Borders::ALL).inner(popup);
+        if let Some(hit) = scrollbar_hit(popup, inner, col, row) {
+            return Some(hit);
+        }
+        let list_y = inner.y + 2;
+        let list_h = inner.height.saturating_sub(2) as usize;
+        if list_h == 0 || items.is_empty() {
+            return None;
+        }
+        let selected = app.palette_selected.min(items.len().saturating_sub(1));
+        let start = selected
+            .saturating_sub(list_h / 2)
+            .min(items.len().saturating_sub(list_h));
+        if col >= inner.x
+            && col < inner.x + inner.width
+            && row >= list_y
+            && row < list_y + list_h as u16
+        {
+            let pos = start + (row - list_y) as usize;
+            if pos < items.len() {
+                return Some(OverlayHit::Palette(pos));
+            }
+        }
+        return None;
+    }
+    if let Some(gs) = &app.global_search {
+        let hits = app.global_search_hits();
+        let (popup, inner, _) = overlay_block(" search all logs ".into(), String::new(), area);
+        if let Some(hit) = scrollbar_hit(popup, inner, col, row) {
+            return Some(hit);
+        }
+        if hits.is_empty() {
+            return None;
+        }
+        let body_y = inner.y + 2;
+        let body_h = inner.height.saturating_sub(3) as usize;
+        if body_h == 0 {
+            return None;
+        }
+        let start = gs
+            .selected
+            .saturating_sub(body_h / 2)
+            .min(hits.len().saturating_sub(body_h));
+        if col >= inner.x
+            && col < inner.x + inner.width
+            && row >= body_y
+            && row < body_y + body_h as u16
+        {
+            let pos = start + (row - body_y) as usize;
+            if pos < hits.len() {
+                return Some(OverlayHit::GlobalSearch(pos));
+            }
+        }
+        return None;
+    }
+    if app.details_open || app.messages_open {
+        let (popup, inner, _) = overlay_block(
+            if app.details_open {
+                " service ".into()
+            } else {
+                " messages ".into()
+            },
+            String::new(),
+            area,
+        );
+        if let Some(hit) = scrollbar_hit(popup, inner, col, row) {
+            return Some(hit);
+        }
+    }
+    None
 }
 
 // ---------- help ----------
@@ -3762,7 +5997,9 @@ fn remap_key_label(key: &str, keymap: &Keymap) -> String {
     match key {
         "q" | "Q" => l("quit"),
         "s" => l("start"),
+        "A" => l("start_deps"),
         "x" => l("stop"),
+        "D" => l("stop_dependents"),
         "r" => l("restart"),
         "X then y" => format!("{} then y", l("kill")),
         "X" => l("kill"),
@@ -3786,6 +6023,14 @@ fn remap_key_label(key: &str, keymap: &Keymap) -> String {
         "c" => l("collapse"),
         "\\" => l("split"),
         "g" => l("overview"),
+        "G" => l("graph"),
+        "P" => l("profile"),
+        "T" => l("tasks"),
+        "," => l("settings"),
+        "~" => l("wrap"),
+        "f" => l("log_filter"),
+        "{ / }" => format!("{} / {}", l("pan_left"), l("pan_right")),
+        "|" => l("split_next"),
         "[ / ]" => format!("{} / {}", l("move_up"), l("move_down")),
         "< / >" => format!("{} / {}", l("prev_severity"), l("next_severity")),
         "1–9" => l("select_index").replace('-', "–"),
@@ -3865,7 +6110,14 @@ fn help_lines(sections: &[&HelpSection], keymap: &Keymap, query: &str) -> Vec<Li
     lines
 }
 
-fn render_help(frame: &mut Frame, area: Rect, keymap: &Keymap, query: &str, scroll: usize) {
+fn render_help(
+    frame: &mut Frame,
+    area: Rect,
+    keymap: &Keymap,
+    query: &str,
+    scroll: usize,
+    context: Option<&str>,
+) {
     if area.width == 0 || area.height == 0 {
         return;
     }
@@ -3885,7 +6137,14 @@ fn render_help(frame: &mut Frame, area: Rect, keymap: &Keymap, query: &str, scro
     let popup = centered_popup(area, w, h);
     frame.render_widget(Clear, popup);
 
-    let sections: [&HelpSection; 3] = [&HELP_GLOBAL, &HELP_SERVICES, &HELP_OUTPUT];
+    let mut sections: Vec<&HelpSection> = Vec::new();
+    if let Some(ctx) = context.and_then(help_context_section) {
+        sections.push(ctx);
+    }
+    sections.push(&HELP_GLOBAL);
+    sections.push(&HELP_SERVICES);
+    sections.push(&HELP_OUTPUT);
+    sections.push(&HELP_OVERLAYS);
     let all_lines = help_lines(&sections, keymap, query);
     let inner_h = h.saturating_sub(2);
     let body_h = inner_h.saturating_sub(2) as usize;
@@ -3965,11 +6224,17 @@ fn render_help(frame: &mut Frame, area: Rect, keymap: &Keymap, query: &str, scro
         return;
     }
     let visible: Vec<Line<'static>> = all_lines
-        .into_iter()
+        .iter()
         .skip(start)
         .take(body.height as usize)
+        .cloned()
         .collect();
-    frame.render_widget(Paragraph::new(Text::from(visible)), body);
+    let total_lines = all_lines.len();
+    frame.render_widget(
+        Paragraph::new(Text::from(visible)),
+        Rect::new(body.x, body.y, body.width.saturating_sub(1), body.height),
+    );
+    render_overlay_scrollbar(frame, body, total_lines, body.height as usize, start);
 }
 
 #[cfg(test)]
@@ -4097,6 +6362,7 @@ mod tests {
             name: name.into(),
             cwd: PathBuf::from("/tmp"),
             cmd: "npm run dev".into(),
+            description: None,
             autostart: false,
             stop_timeout_secs: 15,
             env: Vec::new(),
@@ -4105,6 +6371,15 @@ mod tests {
             depends_on: Vec::new(),
             port: None,
             url: None,
+            restart: crate::config::RestartPolicy::No,
+            restart_delay_ms: 1000,
+            restart_max: 5,
+            restart_reset_secs: 30,
+            health_path: None,
+            health_timeout_ms: crate::config::DEFAULT_HEALTH_TIMEOUT_MS,
+            health_expect: None,
+            wait_for_ready: false,
+            ready_timeout_secs: 30,
         };
         let cfg = Config {
             path: PathBuf::new(),
@@ -4114,11 +6389,14 @@ mod tests {
             stop_timeout_secs: 15,
             preview_lines: 500,
             log_dir: None,
+            log_max_bytes: 0,
+            log_max_files: 3,
             theme: Default::default(),
             theme_overrides: Default::default(),
             severity: Vec::new(),
             notify: false,
             profiles: Default::default(),
+            default_profile: None,
             keymap: Default::default(),
             active_profile: None,
             services: vec![mk("core"), mk("messages-db"), mk("max-bot")],

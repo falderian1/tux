@@ -10,7 +10,7 @@ use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct PaneObs {
@@ -114,6 +114,8 @@ pub struct WindowInfo {
     pub running: bool,
     pub pid: u32,
     pub log_path: String,
+    #[serde(default)]
+    pub started_at_ms: Option<u64>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -160,6 +162,10 @@ enum Request {
     SetLogPath {
         pane_id: String,
         path: String,
+        #[serde(default)]
+        max_bytes: u64,
+        #[serde(default = "default_log_max_files")]
+        max_files: u32,
     },
     SelectWindow {
         window_id: String,
@@ -834,13 +840,21 @@ impl Backend {
         Ok(())
     }
 
-    pub fn ensure_log_pipe(&self, pane_id: &str, log_path: &Path) -> Result<()> {
+    pub fn ensure_log_pipe(
+        &self,
+        pane_id: &str,
+        log_path: &Path,
+        max_bytes: u64,
+        max_files: u32,
+    ) -> Result<()> {
         if let Some(parent) = log_path.parent() {
             fs::create_dir_all(parent)?;
         }
         self.mutation(&Request::SetLogPath {
             pane_id: pane_id.to_string(),
             path: log_path.to_string_lossy().into_owned(),
+            max_bytes,
+            max_files,
         })?;
         self.clear_capture_cache(Some(pane_id));
         Ok(())
@@ -978,6 +992,9 @@ pub struct ManagedWindow {
     env: Vec<(String, String)>,
     shell: String,
     log_path: String,
+    log_max_bytes: u64,
+    log_max_files: u32,
+    started_at_ms: Option<u64>,
     running: Option<ManagedProc>,
 }
 
@@ -1005,6 +1022,7 @@ impl ManagedWindow {
             running,
             pid,
             log_path: self.log_path.clone(),
+            started_at_ms: if running { self.started_at_ms } else { None },
         }
     }
 }
@@ -1170,6 +1188,7 @@ impl Supervisor {
             };
             if outcome.is_some() {
                 w.running = None;
+                w.started_at_ms = None;
             }
         }
     }
@@ -1243,6 +1262,7 @@ impl Supervisor {
                     return (Response::Error("already running".into()), false);
                 }
                 w.running = None;
+                w.started_at_ms = None;
                 w.cwd = cwd;
                 match spawn_service(w, &cmd, tracked, status_path.map(PathBuf::from)) {
                     Ok(()) => (Response::Ok, false),
@@ -1309,7 +1329,12 @@ impl Supervisor {
                 let shutdown = self.sessions.is_empty();
                 (Response::Ok, shutdown)
             }
-            Request::SetLogPath { pane_id, path } => {
+            Request::SetLogPath {
+                pane_id,
+                path,
+                max_bytes,
+                max_files,
+            } => {
                 let Some(w) = self.find_pane_mut(&pane_id) else {
                     return (Response::Error(format!("pane not found: {pane_id}")), false);
                 };
@@ -1320,6 +1345,8 @@ impl Supervisor {
                     let _ = fs::copy(&w.log_path, &path);
                 }
                 w.log_path = path;
+                w.log_max_bytes = max_bytes;
+                w.log_max_files = max_files;
                 (Response::Ok, false)
             }
             Request::SelectWindow { window_id } => {
@@ -1387,6 +1414,9 @@ impl Supervisor {
             env: spec.env,
             shell,
             log_path: log_path.to_string_lossy().into_owned(),
+            log_max_bytes: 0,
+            log_max_files: default_log_max_files(),
+            started_at_ms: None,
             running: None,
         };
         self.windows.push(window);
@@ -1403,6 +1433,7 @@ impl Supervisor {
 }
 
 fn stop_window(w: &mut ManagedWindow) {
+    w.started_at_ms = None;
     if let Some(mut p) = w.running.take() {
         pump_proc(&mut p);
         let _ = unsafe { libc::kill(-p.pgid, libc::SIGTERM) };
@@ -1529,6 +1560,48 @@ fn pty_slave_path(fd: libc::c_int) -> Option<Vec<u8>> {
     Some(path.to_bytes().to_vec())
 }
 
+fn default_log_max_files() -> u32 {
+    crate::config::DEFAULT_LOG_MAX_FILES
+}
+
+fn log_backup_path(path: &Path, n: u32) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(format!(".{n}"));
+    PathBuf::from(os)
+}
+
+fn rotate_log_if_needed(path: &Path, max_bytes: u64, max_files: u32) -> Result<()> {
+    if max_bytes == 0 || max_files == 0 {
+        return Ok(());
+    }
+    let len = match fs::metadata(path) {
+        Ok(meta) => meta.len(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e).with_context(|| format!("cannot inspect {}", path.display())),
+    };
+    if len < max_bytes {
+        return Ok(());
+    }
+    let oldest = log_backup_path(path, max_files);
+    match fs::remove_file(&oldest) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e).with_context(|| format!("cannot remove {}", oldest.display())),
+    }
+    for n in (1..max_files).rev() {
+        let from = log_backup_path(path, n);
+        if from.exists() {
+            let to = log_backup_path(path, n + 1);
+            fs::rename(&from, &to)
+                .with_context(|| format!("cannot rotate {} to {}", from.display(), to.display()))?;
+        }
+    }
+    let first = log_backup_path(path, 1);
+    fs::rename(path, &first)
+        .with_context(|| format!("cannot rotate {} to {}", path.display(), first.display()))?;
+    Ok(())
+}
+
 fn ensure_log_boundary(path: &Path, log: &mut fs::File) {
     let Ok(meta) = fs::metadata(path) else {
         return;
@@ -1556,6 +1629,7 @@ fn spawn_service(
     if let Some(parent) = Path::new(&w.log_path).parent() {
         fs::create_dir_all(parent)?;
     }
+    rotate_log_if_needed(Path::new(&w.log_path), w.log_max_bytes, w.log_max_files)?;
     let mut log = fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -1653,6 +1727,12 @@ fn spawn_service(
         log,
         cmd: cmd.to_string(),
     });
+    w.started_at_ms = Some(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64,
+    );
     Ok(())
 }
 
@@ -1822,7 +1902,9 @@ pub fn reconcile(backend: &Backend, cfg: &Config) -> Result<Reconcile> {
         for (i, svc) in cfg.services.iter().enumerate() {
             if let Some((_, pane)) = &res.ids[i] {
                 let path = service_log_path(log_dir, &cfg.session, &svc.name);
-                if let Err(e) = backend.ensure_log_pipe(pane, &path) {
+                if let Err(e) =
+                    backend.ensure_log_pipe(pane, &path, cfg.log_max_bytes, cfg.log_max_files)
+                {
                     res.warnings.push(format!("log tee {}: {e}", svc.name));
                 }
             }
@@ -2057,6 +2139,43 @@ mod tests {
         assert_eq!(count, 1);
         assert!(!stale.exists());
         assert!(!stale_dir.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn log_rotation_shifts_backups_and_respects_limits() {
+        let dir = std::env::temp_dir().join(format!(
+            "tux-rotate-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("api.log");
+        fs::write(&path, "x".repeat(2048)).unwrap();
+        fs::write(log_backup_path(&path, 1), "old-1").unwrap();
+        fs::write(log_backup_path(&path, 2), "old-2").unwrap();
+        rotate_log_if_needed(&path, 1024, 2).unwrap();
+        assert_eq!(
+            fs::read(log_backup_path(&path, 1)).unwrap(),
+            "x".repeat(2048).as_bytes()
+        );
+        assert_eq!(fs::read(log_backup_path(&path, 2)).unwrap(), b"old-1");
+        assert!(!log_backup_path(&path, 3).exists());
+        assert!(!path.exists());
+
+        fs::write(&path, "small").unwrap();
+        rotate_log_if_needed(&path, 1024, 2).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"small");
+        assert_eq!(
+            fs::read(log_backup_path(&path, 1)).unwrap(),
+            "x".repeat(2048).as_bytes()
+        );
+
+        rotate_log_if_needed(&path, 0, 2).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"small");
         let _ = fs::remove_dir_all(&dir);
     }
 }
