@@ -1,10 +1,11 @@
 # Maintainer: local build
 pkgname=tux-local
 pkgver=0.1.0
-pkgrel=2
-pkgdesc="tmux service manager TUI"
+pkgrel=3
+pkgdesc="local development service manager TUI"
 arch=('x86_64')
-depends=('tmux' 'gcc-libs')
+depends=('gcc-libs')
+checkdepends=('tmux' 'python')
 makedepends=('cargo')
 provides=('tux')
 conflicts=('tux')
