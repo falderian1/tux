@@ -15,10 +15,12 @@ options=('!debug')
 _srcdir="$startdir"
 
 build() {
-  cd "$_srcdir"
-  cargo build --release --locked
+  cd "$startdir"
+  export CARGO_TARGET_DIR="$startdir/target"
+  cargo build --release --locked --bin tux
+  test -x "$startdir/target/release/tux"
 }
 
 package() {
-  install -Dm755 "$_srcdir/target/release/tux" "$pkgdir/usr/bin/tux"
+  install -Dm755 "$startdir/target/release/tux" "$pkgdir/usr/bin/tux"
 }
