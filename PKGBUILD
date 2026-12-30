@@ -1,31 +1,30 @@
 # Maintainer: local build
-# Prebuilt package: installs the GitHub release archive built by GitHub Actions.
-# Source build recipe lives in PKGBUILD.source:
-#
-#   makepkg -si -p PKGBUILD.source
-
 pkgname=tux-local
 pkgver=0.1.0
 pkgrel=4
-pkgdesc='local development service manager TUI (prebuilt)'
+pkgdesc="local development service manager TUI"
 arch=('x86_64')
-url='https://github.com/falderian1/tux'
 depends=('gcc-libs')
+checkdepends=('tmux' 'python')
+makedepends=('cargo')
 provides=('tux')
 conflicts=('tux')
 license=('custom')
-options=('!strip' '!debug')
+options=('!debug')
 
-_asset="tux-$pkgver-x86_64.tar.gz"
-_url="https://github.com/falderian1/tux/releases/download/v$pkgver"
-source=("$_url/$_asset" "$_url/$_asset.sha256")
-sha256sums=('SKIP' 'SKIP')
+_srcdir="$startdir"
 
-prepare() {
-  cd "$srcdir"
-  sha256sum -c "$_asset.sha256"
+if [[ -z ${BUILDDIR:-} || $BUILDDIR == "$startdir" ]]; then
+  BUILDDIR="$startdir/target/makepkg"
+fi
+
+build() {
+  cd "$startdir"
+  export CARGO_TARGET_DIR="$startdir/target"
+  cargo build --release --locked --bin tux
+  test -x "$startdir/target/release/tux"
 }
 
 package() {
-  cp -a "$srcdir/${_asset%.tar.gz}/." "$pkgdir/"
+  install -Dm755 "$startdir/target/release/tux" "$pkgdir/usr/bin/tux"
 }
