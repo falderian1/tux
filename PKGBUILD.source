@@ -14,6 +14,10 @@ options=('!debug')
 
 _srcdir="$startdir"
 
+if [[ -z ${BUILDDIR:-} || $BUILDDIR == "$startdir" ]]; then
+  BUILDDIR="$startdir/target/makepkg"
+fi
+
 build() {
   cd "$startdir"
   export CARGO_TARGET_DIR="$startdir/target"

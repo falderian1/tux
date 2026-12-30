@@ -47,7 +47,7 @@ jobs:
               exit 1
             fi
           done
-          makepkg -p PKGBUILD.source -s --noconfirm --cleanbuild --nocheck
+          makepkg -p PKGBUILD.source -s --noconfirm --nocheck
           pkg=$(ls "$PWD"/*.pkg.tar.zst | head -n 1)
           asset="$REPO-$version-$SUFFIX"
           mkdir -p "$PWD/dist"
